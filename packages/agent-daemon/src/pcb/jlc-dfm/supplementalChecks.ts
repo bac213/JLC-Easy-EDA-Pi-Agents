@@ -537,7 +537,19 @@ export function runSupplementalJlcDfmChecks(
     }
 
     // 4d. IPC-2152 power-rail neck-width check from pcb-brief.yaml & pcb-constraints.yaml
-    const powerNetReq = new Map<string, { currentMa?: number; ruleWidthMm?: number; label: string }>();
+    //     - `constraints.net_rules[].width_mm` OVERRIDES `brief.nets[].trace_width_mm` (then max with real IPC-2152).
+    //     - Short fanout neck segments (length <= 1.2mm connected to a fine-pitch IC pad with neighbor gap <= 0.40mm
+    //       or pitch <= 0.65mm) that still satisfy real IPC-2152 current capacity degrade from `blocker` to `warn`.
+    const powerNetReq = new Map<
+      string,
+      {
+        currentMa?: number;
+        briefWidthMm?: number;
+        constraintWidthMm?: number;
+        constraintMatchScore?: number;
+        label: string;
+      }
+    >();
     for (const n of opts.brief?.nets ?? []) {
       const key = n.name.trim().toUpperCase();
       if (!key) continue;
@@ -545,59 +557,179 @@ export function runSupplementalJlcDfmChecks(
         const prev = powerNetReq.get(key);
         powerNetReq.set(key, {
           currentMa: Math.max(prev?.currentMa ?? 0, n.current_ma ?? 0) || undefined,
-          ruleWidthMm: Math.max(prev?.ruleWidthMm ?? 0, n.trace_width_mm ?? 0) || undefined,
+          briefWidthMm: Math.max(prev?.briefWidthMm ?? 0, n.trace_width_mm ?? 0) || undefined,
           label: n.name,
         });
       }
     }
-    for (const r of opts.constraints?.net_rules ?? []) {
-      const key = r.net.trim().toUpperCase();
-      if (!key || !r.width_mm) continue;
-      const prev = powerNetReq.get(key);
-      powerNetReq.set(key, {
+
+    const matchNetRuleScore = (netUpper: string, patRaw: string): number => {
+      const pat = patRaw.trim().toUpperCase();
+      if (!pat) return -1;
+      if (pat === netUpper) return 10_000 + pat.length;
+      if (pat.endsWith('*')) {
+        const prefix = pat.slice(0, -1);
+        if (prefix && netUpper.startsWith(prefix)) return 1_000 + prefix.length;
+      }
+      if (pat.startsWith('*')) {
+        const suffix = pat.slice(1);
+        if (suffix && netUpper.endsWith(suffix)) return 500 + suffix.length;
+      }
+      return -1;
+    };
+
+    const constraintRules = (opts.constraints?.net_rules ?? []).filter(
+      (r) => r.net?.trim() && typeof r.width_mm === 'number' && Number.isFinite(r.width_mm) && r.width_mm > 0,
+    );
+    // Exact constraint rules create or override entries directly
+    for (const r of constraintRules) {
+      const pat = r.net.trim().toUpperCase();
+      if (pat.includes('*')) continue;
+      const prev = powerNetReq.get(pat);
+      powerNetReq.set(pat, {
         currentMa: prev?.currentMa,
-        ruleWidthMm: Math.max(prev?.ruleWidthMm ?? 0, r.width_mm),
+        briefWidthMm: prev?.briefWidthMm,
+        constraintWidthMm: r.width_mm,
+        constraintMatchScore: 10_000 + pat.length,
         label: prev?.label ?? r.net,
       });
     }
+    // Wildcard constraint rules override brief entries (lower precedence than exact constraint rules)
+    for (const r of constraintRules) {
+      const pat = r.net.trim().toUpperCase();
+      if (!pat.includes('*')) continue;
+      const candidateKeys = new Set<string>([
+        ...powerNetReq.keys(),
+        ...tracks.map((t) => t.net.trim().toUpperCase()).filter(Boolean),
+      ]);
+      for (const netKey of candidateKeys) {
+        const score = matchNetRuleScore(netKey, pat);
+        if (score < 0) continue;
+        const prev = powerNetReq.get(netKey);
+        if ((prev?.constraintMatchScore ?? -1) >= score) continue;
+        powerNetReq.set(netKey, {
+          currentMa: prev?.currentMa,
+          briefWidthMm: prev?.briefWidthMm,
+          constraintWidthMm: r.width_mm,
+          constraintMatchScore: score,
+          label: prev?.label ?? tracks.find((t) => t.net.trim().toUpperCase() === netKey)?.net ?? netKey,
+        });
+      }
+    }
+
+    // Identify fine-pitch IC pads (multi-pin part >= 3 pads where a same-part neighbor pad has pitch <= 0.65mm or edge gap <= 0.40mm)
+    const padsByRef = new Map<string, PadEntry[]>();
+    for (const p of pads) {
+      if (p.partDnp || !p.ref) continue;
+      const list = padsByRef.get(p.ref);
+      if (list) list.push(p);
+      else padsByRef.set(p.ref, [p]);
+    }
+    const finePitchPadsByNet = new Map<string, PadEntry[]>();
+    const allFinePitchPads: PadEntry[] = [];
+    for (const refPads of padsByRef.values()) {
+      if (refPads.length < 3) continue;
+      for (let i = 0; i < refPads.length; i++) {
+        const p = refPads[i];
+        let isFinePitch = false;
+        for (let j = 0; j < refPads.length; j++) {
+          if (i === j) continue;
+          const q = refPads[j];
+          if (!padCoversCopperLayer(p.layer, q.layer) && !padCoversCopperLayer(q.layer, p.layer)) continue;
+          const pitchMm = Math.hypot(p.xMm - q.xMm, p.yMm - q.yMm);
+          if (pitchMm < 0.05) continue;
+          const gapMm = boxToBoxGapMm(p.bounds, q.bounds);
+          if (pitchMm <= 0.65 + 1e-4 || (gapMm >= -0.05 && gapMm <= 0.4 + 1e-4)) {
+            isFinePitch = true;
+            break;
+          }
+        }
+        if (isFinePitch) {
+          allFinePitchPads.push(p);
+          const pk = p.net.trim().toUpperCase();
+          if (pk) {
+            const arr = finePitchPadsByNet.get(pk);
+            if (arr) arr.push(p);
+            else finePitchPadsByNet.set(pk, [p]);
+          }
+        }
+      }
+    }
+
+    const isShortFinePitchFanoutNeck = (t: TrackEntry, netKey: string, ipcWidthMm: number): boolean => {
+      const lengthMm = Math.hypot(t.x2 - t.x1, t.y2 - t.y1);
+      if (lengthMm > 1.2 + 1e-4) return false;
+      // Must still satisfy real IPC-2152 current-carrying width floor
+      if (ipcWidthMm > 0 && t.widthMm < ipcWidthMm - 0.005) return false;
+      const candPads = finePitchPadsByNet.get(netKey);
+      if (!candPads || candPads.length === 0) return false;
+      const tol = t.widthMm / 2 + 0.08;
+      for (const p of candPads) {
+        if (!padCoversCopperLayer(p.layer, t.layer)) continue;
+        const pMinX = nmToMm(p.bounds.minXNm);
+        const pMinY = nmToMm(p.bounds.minYNm);
+        const pMaxX = nmToMm(p.bounds.maxXNm);
+        const pMaxY = nmToMm(p.bounds.maxYNm);
+        const d1 = pointToBoxDistanceMm(t.x1, t.y1, pMinX, pMinY, pMaxX, pMaxY);
+        const d2 = pointToBoxDistanceMm(t.x2, t.y2, pMinX, pMinY, pMaxX, pMaxY);
+        if (d1 <= tol || d2 <= tol) return true;
+      }
+      return false;
+    };
 
     const tempRiseC = opts.ambient_temp_rise_c ?? 10;
     for (const [netKey, req] of powerNetReq.entries()) {
       const netTracks = tracks.filter((t) => t.net.trim().toUpperCase() === netKey);
       if (netTracks.length === 0) continue;
-      // Find narrowest track segment on this power/constrained net
-      let worstTrack: TrackEntry | null = null;
-      let worstRequired = 0;
+      const overrideWidth = req.constraintWidthMm ?? req.briefWidthMm ?? 0;
+
+      // Track worst blocker and worst warn separately so a fine-pitch fanout neck never masks a trunk blocker
+      let worstBlocker: { track: TrackEntry; required: number } | null = null;
+      let worstWarn: { track: TrackEntry; required: number; finePitchNeck: boolean } | null = null;
+
       for (const t of netTracks) {
         const isInternal = t.layer >= 15;
         const oz = isInternal ? innerCopperOz : outerCopperOz;
         const ipcWidth = req.currentMa ? ipc2152MinTraceWidthMm(req.currentMa, oz, isInternal, tempRiseC) : 0;
-        const required = Math.max(req.ruleWidthMm ?? 0, ipcWidth);
+        const required = Math.max(overrideWidth, ipcWidth);
         if (required <= 0) continue;
         if (t.widthMm < required - 0.005) {
-          if (!worstTrack || t.widthMm / required < worstTrack.widthMm / Math.max(worstRequired, 1e-6)) {
-            worstTrack = t;
-            worstRequired = required;
+          const ratio = t.widthMm / required;
+          const finePitchNeck = isShortFinePitchFanoutNeck(t, netKey, ipcWidth);
+          const segSev: DfmSeverity = ratio < 0.85 && !finePitchNeck ? 'blocker' : 'warn';
+          if (segSev === 'blocker') {
+            if (!worstBlocker || ratio < worstBlocker.track.widthMm / Math.max(worstBlocker.required, 1e-6)) {
+              worstBlocker = { track: t, required };
+            }
+          } else {
+            if (!worstWarn || ratio < worstWarn.track.widthMm / Math.max(worstWarn.required, 1e-6)) {
+              worstWarn = { track: t, required, finePitchNeck };
+            }
           }
         }
       }
-      if (worstTrack && worstRequired > 0) {
-        const ratio = worstTrack.widthMm / worstRequired;
-        const sev: DfmSeverity = ratio < 0.85 ? 'blocker' : 'warn';
+      const chosen = worstBlocker
+        ? { track: worstBlocker.track, required: worstBlocker.required, sev: 'blocker' as DfmSeverity, finePitchNeck: false }
+        : worstWarn
+          ? { track: worstWarn.track, required: worstWarn.required, sev: 'warn' as DfmSeverity, finePitchNeck: worstWarn.finePitchNeck }
+          : null;
+      if (chosen && chosen.required > 0) {
         const currStr = req.currentMa ? `${req.currentMa}mA IPC-2152(ΔT=${tempRiseC}°C)` : 'net_rules';
+        const neckNote = chosen.finePitchNeck ? '（细间距IC短扇出颈缩段，满足IPC-2152载流，自动降级warn）' : '';
         violations.push({
-          x: round3((worstTrack.x1 + worstTrack.x2) / 2),
-          y: round3((worstTrack.y1 + worstTrack.y2) / 2),
-          id: worstTrack.id,
+          x: round3((chosen.track.x1 + chosen.track.x2) / 2),
+          y: round3((chosen.track.y1 + chosen.track.y2) / 2),
+          id: chosen.track.id,
           net: req.label,
-          reason: `电源/载流网络 ${req.label} 颈缩线宽 ${worstTrack.widthMm.toFixed(3)}mm < 要求 ${worstRequired.toFixed(3)}mm (${currStr})`,
+          reason: `电源/载流网络 ${req.label} 颈缩线宽 ${chosen.track.widthMm.toFixed(3)}mm < 要求 ${chosen.required.toFixed(3)}mm (${currStr})${neckNote}`,
           type: 'line',
           locateType: 'Line',
-          severity: sev,
+          severity: chosen.sev,
           ruleCode: 'jlc_ipc2152_neck_width',
         });
       }
     }
+    void allFinePitchPads;
 
     const hasBlocker = violations.some((v) => v.severity === 'blocker');
     const hasWarn = violations.some((v) => v.severity === 'warn');

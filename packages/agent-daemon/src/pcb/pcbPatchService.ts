@@ -16,7 +16,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { PcbConstraints } from '@eda-pi/protocol';
 import { readPcbConstraints } from './briefStore.js';
-import { listPcbGuiSessions } from './guiSessions.js';
+import { resolvePcbGuiSession } from './guiSessions.js';
 import type { NativePcbOpInput } from './pcbApplyNativeOps.js';
 import {
   countPatchOperations,
@@ -38,6 +38,9 @@ import {
   type PcbViaModifyOp,
 } from './pcbPatch.js';
 import { requireState, type Scene } from './scene.js';
+import {
+  prepareLanding, confirmLanding, requireLandingResolved, hasLandingChecks, reconcileLanding, type LandingCheck,
+} from './block-first/landingMonitor.js';
 
 export interface PcbPatchCli {
   callCliCommand(path: string, input?: Record<string, unknown>, timeout?: number): Promise<unknown>;
@@ -168,7 +171,7 @@ export function auditCliScriptSource(
     [/\bprocess\b/, '禁止访问 Node process'],
     [/\bchild_process\b/, '禁止访问 child_process'],
     [/\bglobalThis\b|\bwindow\b|\bglobal\b|\bself\b/, '禁止访问全局对象'],
-    [/\b(__rawEda|__CLI__|__guardedEda|__guardNamespace|__wrapPrimitive|__isFloorplan|__isReadOnly|__runner|__useGroup|__groupStarted|__groupId|__commitActiveGroup|__rollbackActiveGroup|__userArgs)\b/, '禁止访问运行时沙箱内部标识符'],
+    [/\b(__rawEda|__CLI__|__guardedEda|__guardNamespace|__wrapPrimitive|__proxyToTarget|__unwrapArg|__unwrapResult|__hasMutablePrimitiveApi|__isFloorplan|__isReadOnly|__runner|__useGroup|__groupStarted|__groupId|__groupOriginDocUuid|__didMutate|__usedRawCopperCreate|__ensureOriginDocForGroup|__restoreDoc|__commitActiveGroup|__rollbackActiveGroup|__userArgs)\b/, '禁止访问运行时沙箱内部标识符'],
     [/\beval\b/, '禁止 eval'],
     [/\bFunction\b/, '禁止 Function 构造器'],
     [/\bReflect\b|\bProxy\b/, '禁止 Reflect / Proxy 元编程绕过'],
@@ -222,6 +225,7 @@ export interface UndoCheckpoint {
 
 export interface PatchApplyResponse {
   ok: boolean;
+  landing_check?: LandingCheck;
   dryRun: boolean;
   checkpointId?: string;
   validation: Omit<PcbPatchValidationResult, 'inversePatch' | 'transformedBoundsByRef'>;
@@ -234,6 +238,14 @@ function normalizeWsKey(workspaceDir?: string): string {
   if (!raw) return 'default';
   const abs = path.resolve(raw).replace(/\\/g, '/').replace(/\/+$/, '');
   return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
+
+export const LEAKED_COMMAND_GROUP_RE = /已有打开的命令组\s+([A-Za-z0-9_.-]+)/;
+
+export function extractLeakedCommandGroupId(err: unknown): string | null {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const m = msg.match(LEAKED_COMMAND_GROUP_RE);
+  return m?.[1] ?? null;
 }
 
 export function isNoPcbOpenError(err: unknown): boolean {
@@ -365,19 +377,19 @@ return { ok: false, switched: false, created, pcbUuid };
 async function pickSinglePcbSession(
   cli: PcbPatchCli,
   preferredSession?: string,
+  workspaceDir?: string,
 ): Promise<{ id: string; title: string }> {
-  const alive = await listPcbGuiSessions(cli);
+  const { picked, alive } = await resolvePcbGuiSession(cli, { preferredSession, workspaceDir });
   requireState(alive.length > 0, '未找到运行中的嘉立创专业版窗口');
   if (preferredSession) {
-    const found = alive.find((s) => s.id === preferredSession);
-    requireState(found, `指定的嘉立创窗口已关闭或不存在：${preferredSession}`);
-    return { id: found.id, title: found.title ?? '' };
+    requireState(picked, `指定的嘉立创窗口已关闭或不存在：${preferredSession}`);
+    return { id: picked.id, title: picked.title ?? '' };
   }
   requireState(
-    alive.length === 1,
+    picked,
     `检测到 ${alive.length} 个嘉立创窗口，请传入 session 指定目标窗口`,
   );
-  return { id: alive[0].id, title: alive[0].title ?? '' };
+  return { id: picked.id, title: picked.title ?? '' };
 }
 
 function resolveSafeExportDir(baseWorkspaceDir: string, requestedOutputDir?: string): string {
@@ -415,16 +427,79 @@ export function createPcbPatchService(
   const undoStacks = new Map<string, UndoCheckpoint[]>();
   const circuitBreaker = new ProblemCircuitBreaker();
 
+  /**
+   * Controlled server-side leaked CommandGroup recovery (NEVER exposed to user CLI scripts).
+   * When EasyEDA Pro throws `已有打开的命令组 <id>`, rolls back the orphaned group on the active
+   * PCB document so subsequent writes are not deadlocked until desktop restart.
+   */
+  async function rollbackLeakedCommandGroupServerSide(
+    sessionId: string,
+    leakedGroupId: string,
+  ): Promise<boolean> {
+    const rollbackCode = `
+const gid = String(__CLI__.args?.leakedGroupId ?? '').trim();
+if (!gid) return { ok: false, reason: 'empty_group_id' };
+if (!eda?.pcb_Document || typeof eda.pcb_Document.rollbackCommandGroup !== 'function') {
+  return { ok: false, reason: 'no_rollback_api' };
+}
+const ok = await eda.pcb_Document.rollbackCommandGroup(gid);
+return { ok: ok !== false, groupId: gid };
+`;
+    const attempt = async (): Promise<boolean> => {
+      const res = (await cli.callCliCommand(
+        'invoke',
+        { session: sessionId, code: rollbackCode, args: { leakedGroupId }, timeout: 12_000 },
+        12_000,
+      )) as { ok?: boolean } | null;
+      return res?.ok === true;
+    };
+    try {
+      if (await attempt()) return true;
+    } catch {
+      /* active tab may be non-PCB; activate PCB tab and retry rollback once */
+    }
+    const ens = await ensureLivePcbTabActive(cli, sessionId, { allowCreate: false });
+    if (!ens.ok) return false;
+    try {
+      return await attempt();
+    } catch {
+      return false;
+    }
+  }
+
+  async function invokeWriteWithLeakedGroupRecovery<T>(
+    sessionId: string,
+    operationLabel: string,
+    fn: () => Promise<T>,
+  ): Promise<{ value: T; recoveredLeakedGroupId?: string }> {
+    try {
+      return { value: await fn() };
+    } catch (err) {
+      const leakedId = extractLeakedCommandGroupId(err);
+      if (!leakedId) throw err;
+      console.warn(
+        `[pcbPatchService] ${operationLabel} encountered leaked EasyEDA CommandGroup "${leakedId}"; executing controlled server-side rollbackCommandGroup and retrying once.`,
+      );
+      await rollbackLeakedCommandGroupServerSide(sessionId, leakedId);
+      const value = await fn();
+      return { value, recoveredLeakedGroupId: leakedId };
+    }
+  }
+
   async function captureLiveSceneUnlocked(
     preferredSession?: string,
-    opts?: { allowMissingOutline?: boolean },
+    opts?: { allowMissingOutline?: boolean; workspaceDir?: string },
   ): Promise<{
     session: string;
     title: string;
     scene: Scene;
     stamp: string;
   }> {
-    const picked = await pickSinglePcbSession(cli, preferredSession);
+    const picked = await pickSinglePcbSession(
+      cli,
+      preferredSession,
+      opts?.workspaceDir ?? svcOpts.defaultWorkspaceDir,
+    );
     const script = await readFile(new URL('capture.iife.js', scriptsBase), 'utf8');
     const code = script + '\nreturn await piLayout.capture(eda, __CLI__.args);';
     const runCaptureOnce = async () =>
@@ -478,7 +553,7 @@ export function createPcbPatchService(
 
   async function captureLiveScene(
     preferredSession?: string,
-    opts?: { allowMissingOutline?: boolean },
+    opts?: { allowMissingOutline?: boolean; workspaceDir?: string },
   ) {
     return lock(() => captureLiveSceneUnlocked(preferredSession, opts), {
       operation: 'pcb_capture',
@@ -549,22 +624,28 @@ export function createPcbPatchService(
 
   async function applyPatch(args: {
     patch: PcbPatch;
+    controlled?:{id:string;expected:Scene;staged_id:string};
     workspaceDir?: string;
     session?: string;
     options?: PcbPatchValidationOptions;
     recordUndo?: boolean;
+    /** Optional solver precondition, evaluated against the captured scene inside the write lock. */
+    sceneMatches?: (scene: Scene) => boolean;
     /** Internal undo recovery escape hatch: allow unwinding a checkpoint even if full scene capture fails. */
     recoveryBypassCapture?: boolean;
   }): Promise<PatchApplyResponse> {
     // Hold canvas lock across capture -> validate -> apply to prevent TOCTOU drift!
     return lock(async () => {
       let targetSession = '';
+      let before:Scene|undefined;
+      const workspace=args.workspaceDir??svcOpts.defaultWorkspaceDir;
       let targetCanvas: Scene['target'] | undefined;
       let lockedRefs = new Set<string>();
       let validation: ReturnType<typeof validatePcbPatchOffline>;
 
       try {
-        const captured = await captureLiveSceneUnlocked(args.session);
+        const captured = await captureLiveSceneUnlocked(args.session, { workspaceDir: args.workspaceDir });
+        before=captured.scene;
         targetSession = captured.session;
         targetCanvas = captured.scene.target;
         lockedRefs = resolveLockedRefs(captured.scene, args.workspaceDir, args.options?.lockedRefs);
@@ -572,10 +653,18 @@ export function createPcbPatchService(
           ...args.options,
           lockedRefs,
         });
+        if (args.sceneMatches && !args.sceneMatches(captured.scene)) {
+          validation.ok = false;
+          validation.errors.unshift('整板状态在求解期间发生变化，已取消写入，请读取最新整板并重新预演。');
+        }
       } catch (capErr) {
         if (args.recoveryBypassCapture !== true) throw capErr;
         // Undo recovery path: never let a live capture edge case deadlock checkpoint rollback!
-        const picked = await pickSinglePcbSession(cli, args.session);
+        const picked = await pickSinglePcbSession(
+          cli,
+          args.session,
+          args.workspaceDir ?? svcOpts.defaultWorkspaceDir,
+        );
         targetSession = picked.id;
         const targetInfo = (await cli.callCliCommand(
           'invoke',
@@ -617,6 +706,7 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
         };
       }
 
+      if (before && !args.recoveryBypassCapture) requireLandingResolved(workspace,before);
       if (!validation.ok) {
         return {
           ok: false,
@@ -636,23 +726,35 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
       // Primitive writes are awaited serially in a single undoable command group.
       // Budget capture separately in the HTTP caller; 813 ops exceeded 60 s on v4.1.
       const applyTimeoutMs = Math.min(240_000, 45_000 + validation.summary.totalOps * 150);
-      const canvasResult = (await cli.callCliCommand(
-        'invoke',
-        {
-          session: targetSession,
-          code,
-          args: {
-            target: targetCanvas,
-            patch: args.patch,
-            lockedRefs: [...lockedRefs],
-            commandGroupTitle: args.patch.label
-              ? `Pi · ${args.patch.label.slice(0, 48)}`
-              : 'Pi · Block-First PcbPatch',
-          },
-          timeout: applyTimeoutMs,
-        },
-        applyTimeoutMs,
-      )) as Record<string, unknown>;
+      const pending=args.controlled && workspace && before?
+        prepareLanding(workspace,before,args.controlled.expected,args.controlled.id,args.controlled.staged_id):undefined;
+      const { value: canvasResult, recoveredLeakedGroupId } =
+        await invokeWriteWithLeakedGroupRecovery(targetSession, 'applyPatch', () =>
+          cli.callCliCommand(
+            'invoke',
+            {
+              session: targetSession,
+              code,
+              args: {
+                target: targetCanvas,
+                patch: args.patch,
+                lockedRefs: [...lockedRefs],
+                commandGroupTitle: args.patch.label
+                  ? `Pi · ${args.patch.label.slice(0, 48)}`
+                  : 'Pi · Block-First PcbPatch',
+              },
+              timeout: applyTimeoutMs,
+            },
+            applyTimeoutMs,
+          ) as Promise<Record<string, unknown>>,
+        );
+      if (recoveredLeakedGroupId && canvasResult && !canvasResult.recoveredLeakedGroupId) {
+        canvasResult.recoveredLeakedGroupId = recoveredLeakedGroupId;
+      } else if (typeof canvasResult?.recoveredLeakedGroupId === 'string') {
+        console.warn(
+          `[pcbPatchService] applyPatch recovered leaked EasyEDA CommandGroup "${canvasResult.recoveredLeakedGroupId}" inside canvas transaction.`,
+        );
+      }
       requireState(canvasResult?.ok === true, 'PcbPatch 提交回执异常，请先核对现场，禁止重复落盘');
 
       const wsKey = normalizeWsKey(args.workspaceDir ?? svcOpts.defaultWorkspaceDir);
@@ -757,10 +859,14 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
         }
       }
 
+      const landing_check=pending && before && workspace?
+        await confirmLanding(workspace,before,pending,checkpointId,async()=>
+          (await captureLiveSceneUnlocked(targetSession,{workspaceDir:workspace})).scene):undefined;
       return {
         ok: true,
         dryRun: false,
         checkpointId,
+        ...(landing_check?{landing_check}:{}),
         validation: {
           ok: true,
           errors: [],
@@ -784,6 +890,25 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
     silkscreenOnly?: boolean;
   }): Promise<PatchApplyResponse & { rolledBackCheckpointIds?: string[]; rolledBackCheckpointId?: string }> {
     const wsKey = normalizeWsKey(args.workspaceDir ?? svcOpts.defaultWorkspaceDir);
+    const workspace = args.workspaceDir ?? svcOpts.defaultWorkspaceDir;
+    if (hasLandingChecks(workspace)) {
+      const emptySummary = countPatchOperations({});
+      try {
+        const cap = await lock(() => captureLiveSceneUnlocked(args.session, { workspaceDir: workspace }));
+        requireLandingResolved(workspace, cap.scene);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errMsg = /暂停|reconcile_landing|校验记录损坏/.test(msg)
+          ? msg
+          : `存在未解除的落盘挂起校验记录且无法回读实板（${msg}），禁止直接撤销；请先用 reconcile_landing 核对实板`;
+        return {
+          ok: false,
+          dryRun: false,
+          validation: { ok: false, errors: [errMsg], warnings: [], summary: emptySummary },
+          error: errMsg,
+        };
+      }
+    }
     const stack = undoStacks.get(wsKey) ?? [];
     requireState(stack.length > 0, '当前工作区没有可回滚的 PcbPatch 检查点');
     const idx = args.checkpointId
@@ -868,12 +993,29 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
       .reverse();
   }
 
+  async function checkLanding(workspaceDir?:string,session?:string,acknowledge?:string) {
+    const ws=workspaceDir??svcOpts.defaultWorkspaceDir;
+    if (!ws) throw new Error('缺少工程目录');
+    return lock(async()=>{
+      const {scene}=await captureLiveSceneUnlocked(session,{workspaceDir:ws});
+      return reconcileLanding(ws,scene,acknowledge)??{status:'clear' as const};
+    });
+  }
+
+  async function checkBeforeWrite(session:string,workspaceDir?:string) {
+    const ws=workspaceDir??svcOpts.defaultWorkspaceDir;
+    if (hasLandingChecks(ws)) requireLandingResolved(ws,(await captureLiveSceneUnlocked(session,{workspaceDir:ws})).scene);
+  }
   async function runNativeOp(args: {
     op: NativePcbOpInput;
     workspaceDir?: string;
     session?: string;
   }): Promise<Record<string, unknown>> {
-    const picked = await pickSinglePcbSession(cli, args.session);
+    const picked = await pickSinglePcbSession(
+      cli,
+      args.session,
+      args.workspaceDir ?? svcOpts.defaultWorkspaceDir,
+    );
     const script = await readFile(new URL('applyNativeOps.iife.js', scriptsBase), 'utf8');
     const code = script + '\nreturn await piLayout.applyNativeOps(eda, __CLI__.args);';
     const opPayload: NativePcbOpInput = { ...args.op };
@@ -891,6 +1033,7 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
       }
     }
     const result = (await lock(async () => {
+      if (opPayload.action==='import_changes') await checkBeforeWrite(picked.id,args.workspaceDir);
       const invokeOnce = () =>
         cli.callCliCommand(
           'invoke',
@@ -1028,6 +1171,7 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
     script: string;
     params?: Record<string, unknown>;
     session?: string;
+    workspaceDir?: string;
     callerRole?: string;
     readOnly?: boolean;
     noCommandGroup?: boolean;
@@ -1041,7 +1185,11 @@ return { project: d.parentProjectUuid, pcb: d.uuid, tab: d.tabId };
     if (!audit.ok) {
       throw new Error(audit.error);
     }
-    const picked = await pickSinglePcbSession(cli, args.session);
+    const picked = await pickSinglePcbSession(
+      cli,
+      args.session,
+      args.workspaceDir ?? svcOpts.defaultWorkspaceDir,
+    );
     const timeoutMs = Math.max(2000, Math.min(45000, Math.round(args.timeoutMs ?? 20000)));
     const wrapTx = args.readOnly !== true && args.noCommandGroup !== true;
     const isReadOnly = args.readOnly === true;
@@ -1063,41 +1211,157 @@ return await (async (__rawEda, __userArgs) => {
   const __READ_METHOD_RE = /^(get|find|list|is|has|check|query|read|zoom|calculate|getState_)/i;
   const __WRITE_METHOD_RE = /^(create|modify|delete|remove|move|rotate|update|add|set|clear|paste|rebuild|import|save|done|setState_|autoRouting|startAutoRouting)/i;
   const __ALWAYS_BLOCKED_METHODS = new Set(['beginCommandGroup', 'commitCommandGroup', 'rollbackCommandGroup']);
+  const __FLUSH_GROUP_EDITOR_METHODS = new Set(['closeDocument', 'openDocument', 'openDocumentByUuid', 'switchDocument', 'activateDocument']);
   let __groupId = null;
+  let __groupOriginDocUuid = null;
+  let __didMutate = false;
+  let __usedRawCopperCreate = false;
+
+  const __ensureOriginDocForGroup = async (originUuid) => {
+    if (!originUuid) return null;
+    if (!__rawEda || !__rawEda.dmt_SelectControl || typeof __rawEda.dmt_SelectControl.getCurrentDocumentInfo !== 'function') {
+      return null;
+    }
+    try {
+      const cur = await __rawEda.dmt_SelectControl.getCurrentDocumentInfo();
+      const curUuid = cur && typeof cur.uuid === 'string' ? cur.uuid.trim() : '';
+      if (curUuid && curUuid !== originUuid) {
+        if (__rawEda.dmt_EditorControl && typeof __rawEda.dmt_EditorControl.openDocument === 'function') {
+          const openRes = await __rawEda.dmt_EditorControl.openDocument(originUuid).catch(() => undefined);
+          if (typeof openRes === 'string' && openRes.trim() && typeof __rawEda.dmt_EditorControl.activateDocument === 'function') {
+            await __rawEda.dmt_EditorControl.activateDocument(openRes.trim()).catch(() => {});
+          }
+          if (typeof __rawEda.dmt_EditorControl.waitForDocumentReady === 'function') {
+            await __rawEda.dmt_EditorControl.waitForDocumentReady(originUuid, 5000).catch(() => {});
+          }
+          return curUuid;
+        }
+      }
+    } catch {}
+    return null;
+  };
+
+  const __restoreDoc = async (docUuid) => {
+    if (!docUuid || !__rawEda || !__rawEda.dmt_EditorControl || typeof __rawEda.dmt_EditorControl.openDocument !== 'function') return;
+    try {
+      const res = await __rawEda.dmt_EditorControl.openDocument(docUuid).catch(() => undefined);
+      if (typeof res === 'string' && res.trim() && typeof __rawEda.dmt_EditorControl.activateDocument === 'function') {
+        await __rawEda.dmt_EditorControl.activateDocument(res.trim()).catch(() => {});
+      }
+    } catch {}
+  };
 
   const __commitActiveGroup = async () => {
     if (!__groupId) return true;
     const gid = __groupId;
+    const originUuid = __groupOriginDocUuid;
     __groupId = null;
-    if (__rawEda && __rawEda.pcb_Document && typeof __rawEda.pcb_Document.commitCommandGroup === 'function') {
-      const ok = await __rawEda.pcb_Document.commitCommandGroup(gid);
-      return ok !== false;
+    __groupOriginDocUuid = null;
+    const prevUuid = await __ensureOriginDocForGroup(originUuid);
+    try {
+      if (__rawEda && __rawEda.pcb_Document && typeof __rawEda.pcb_Document.commitCommandGroup === 'function') {
+        const ok = await __rawEda.pcb_Document.commitCommandGroup(gid);
+        return ok !== false;
+      }
+      return true;
+    } finally {
+      if (prevUuid) await __restoreDoc(prevUuid);
     }
-    return true;
   };
 
   const __rollbackActiveGroup = async () => {
     if (!__groupId) return;
     const gid = __groupId;
+    const originUuid = __groupOriginDocUuid;
     __groupId = null;
-    if (__rawEda && __rawEda.pcb_Document && typeof __rawEda.pcb_Document.rollbackCommandGroup === 'function') {
-      try { await __rawEda.pcb_Document.rollbackCommandGroup(gid); } catch {}
+    __groupOriginDocUuid = null;
+    const prevUuid = await __ensureOriginDocForGroup(originUuid);
+    try {
+      if (__rawEda && __rawEda.pcb_Document && typeof __rawEda.pcb_Document.rollbackCommandGroup === 'function') {
+        try { await __rawEda.pcb_Document.rollbackCommandGroup(gid); } catch {}
+      }
+    } finally {
+      if (prevUuid) await __restoreDoc(prevUuid);
     }
+  };
+
+  const __proxyToTarget = new WeakMap();
+
+  const __unwrapArg = (val) => {
+    if (!val || typeof val !== 'object') return val;
+    if (__proxyToTarget.has(val)) return __proxyToTarget.get(val);
+    if (Array.isArray(val)) return val.map(__unwrapArg);
+    return val;
+  };
+
+  const __unwrapResult = (val, seen = new WeakSet()) => {
+    if (!val || typeof val !== 'object') return val;
+    if (__proxyToTarget.has(val)) return __proxyToTarget.get(val);
+    if (seen.has(val)) return val;
+    seen.add(val);
+    if (Array.isArray(val)) return val.map((item) => __unwrapResult(item, seen));
+    const proto = Object.getPrototypeOf(val);
+    if (proto === Object.prototype || proto === null) {
+      let changed = false;
+      const out = {};
+      for (const k of Object.keys(val)) {
+        const next = __unwrapResult(val[k], seen);
+        if (next !== val[k]) changed = true;
+        out[k] = next;
+      }
+      return changed ? out : val;
+    }
+    return val;
+  };
+
+  const __hasMutablePrimitiveApi = (obj) => {
+    if (typeof obj.done === 'function') return true;
+    for (let cur = obj, depth = 0; cur && cur !== Object.prototype && depth < 4; cur = Object.getPrototypeOf(cur), depth++) {
+      const names = Object.getOwnPropertyNames(cur);
+      for (let i = 0; i < names.length; i++) {
+        if (/^setState_/i.test(names[i]) && typeof obj[names[i]] === 'function') return true;
+      }
+    }
+    return false;
   };
 
   const __wrapPrimitive = (nsName, val) => {
     if (!val || typeof val !== 'object') return val;
     if (Array.isArray(val)) return val.map((item) => __wrapPrimitive(nsName, item));
-    if (!__isReadOnly) return val;
-    return new Proxy(val, {
+    if (__proxyToTarget.has(val)) return val;
+    if (__isReadOnly) {
+      const roProxy = new Proxy(val, {
+        get(target, prop) {
+          if (typeof prop === 'string' && (__WRITE_METHOD_RE.test(prop) || prop === 'done')) {
+            return () => { throw new Error('运行时权限拦截：只读模式禁止调用图元写方法 ' + prop); };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      __proxyToTarget.set(roProxy, val);
+      return roProxy;
+    }
+    if (!__hasMutablePrimitiveApi(val)) return val;
+    const rwProxy = new Proxy(val, {
       get(target, prop) {
-        if (typeof prop === 'string' && (__WRITE_METHOD_RE.test(prop) || prop === 'done')) {
-          return () => { throw new Error('运行时权限拦截：只读模式禁止调用图元写方法 ' + prop); };
-        }
         const v = Reflect.get(target, prop, target);
-        return typeof v === 'function' ? v.bind(target) : v;
+        if (typeof v !== 'function') return v;
+        if (typeof prop === 'string' && (__WRITE_METHOD_RE.test(prop) || prop === 'done')) {
+          return (...mArgs) => {
+            __didMutate = true;
+            const ret = v.apply(target, mArgs.map(__unwrapArg));
+            return ret === target ? rwProxy : ret;
+          };
+        }
+        return (...mArgs) => {
+          const ret = v.apply(target, mArgs.map(__unwrapArg));
+          return ret === target ? rwProxy : ret;
+        };
       },
     });
+    __proxyToTarget.set(rwProxy, val);
+    return rwProxy;
   };
 
   const __guardNamespace = (nsName, nsObj) => {
@@ -1120,14 +1384,21 @@ return await (async (__rawEda, __userArgs) => {
           if (__isReadOnly && !__READ_METHOD_RE.test(method)) {
             throw new Error('运行时权限拦截：只读模式禁止调用 ' + nsName + '.' + method);
           }
-          // Flush active command group BEFORE save() or closeDocument() so EasyEDA Pro
-          // never saves/closes over an uncommitted in-memory transaction!
-          if (__groupId && ((nsName === 'pcb_Document' && method === 'save') || (nsName === 'dmt_EditorControl' && method === 'closeDocument'))) {
+          if (!__isReadOnly && __WRITE_METHOD_RE.test(method)) {
+            __didMutate = true;
+          }
+          if (/^pcb_Primitive(?:Line|Via)$/i.test(nsName) && method === 'create') {
+            __usedRawCopperCreate = true;
+          }
+          // Flush active command group BEFORE save(), closeDocument(), or document/tab switch
+          // so EasyEDA Pro never leaks an uncommitted in-memory transaction across canvases!
+          if (__groupId && ((nsName === 'pcb_Document' && method === 'save') || (nsName === 'dmt_EditorControl' && __FLUSH_GROUP_EDITOR_METHODS.has(method)))) {
             await __commitActiveGroup();
           }
+          const unwrappedArgs = callArgs.map(__unwrapArg);
           let out;
           try {
-            out = await orig.apply(target, callArgs);
+            out = await orig.apply(target, unwrappedArgs);
           } catch (callErr) {
             const callMsg = callErr instanceof Error ? callErr.message : String(callErr ?? '');
             const isNullMap =
@@ -1140,7 +1411,7 @@ return await (async (__rawEda, __userArgs) => {
               await __rawEda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => {});
             }
             try {
-              out = await orig.apply(target, callArgs);
+              out = await orig.apply(target, unwrappedArgs);
             } catch (retryErr) {
               const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr ?? '');
               throw new Error(
@@ -1163,10 +1434,14 @@ return await (async (__rawEda, __userArgs) => {
   });
 
   let __isPcbDocNow = false;
+  let __originDocUuidNow = null;
   if (__useGroup && __rawEda && __rawEda.dmt_SelectControl && typeof __rawEda.dmt_SelectControl.getCurrentDocumentInfo === 'function') {
     try {
       const __docNow = await __rawEda.dmt_SelectControl.getCurrentDocumentInfo();
       __isPcbDocNow = Number(__docNow && __docNow.documentType) === 3;
+      if (__isPcbDocNow && __docNow && typeof __docNow.uuid === 'string' && __docNow.uuid.trim()) {
+        __originDocUuidNow = __docNow.uuid.trim();
+      }
     } catch {}
   } else {
     __isPcbDocNow = true;
@@ -1174,6 +1449,7 @@ return await (async (__rawEda, __userArgs) => {
   if (__useGroup && __isPcbDocNow && __rawEda && __rawEda.pcb_Document && typeof __rawEda.pcb_Document.beginCommandGroup === 'function') {
     const __cg = await __rawEda.pcb_Document.beginCommandGroup('eda_pcb_cli_script');
     __groupId = typeof __cg === 'string' ? __cg : (__cg && typeof __cg.groupId === 'string' ? __cg.groupId : null);
+    if (__groupId) __groupOriginDocUuid = __originDocUuidNow;
   }
   try {
     const __res = await __runner(__guardedEda, __userArgs);
@@ -1183,34 +1459,55 @@ return await (async (__rawEda, __userArgs) => {
         throw new Error('CLI 脚本命令组提交失败（commitCommandGroup 返回 false）');
       }
     }
-    return { ok: true, value: __res === undefined ? null : __res };
+    const __safeRes = __res === undefined ? null : __unwrapResult(__res);
+    const __out = { ok: true, value: __safeRes, didMutate: __didMutate };
+    if (__usedRawCopperCreate) {
+      __out.route_explicit_hint =
+        '提示：检测到 cli_script 直接调用了原生铜皮创建 API（pcb_PrimitiveLine.create / pcb_PrimitiveVia.create）。建议优先改用 eda_pcb_tool_run(mode="tool", tool_id="route.edit_explicit")，自带 localDifftest 短路与自封锁门禁及可回滚事务。';
+    }
+    return __out;
   } catch (err) {
     await __rollbackActiveGroup();
     throw err;
   }
 })(eda, (__CLI__ && __CLI__.args) || {});
 `;
-    const result = (await lock(
-      () =>
-        cli.callCliCommand(
-          'invoke',
-          {
-            session: picked.id,
-            code: wrappedCode,
-            args: args.params ?? {},
-            timeout: timeoutMs,
-          },
-          timeoutMs,
-        ),
+    const { value: result, recoveredLeakedGroupId } = await lock(
+      async () => {
+        if (!isReadOnly) await checkBeforeWrite(picked.id,args.workspaceDir);
+        return invokeWriteWithLeakedGroupRecovery(picked.id, 'runCliScript', () =>
+          cli.callCliCommand(
+            'invoke',
+            {
+              session: picked.id,
+              code: wrappedCode,
+              args: args.params ?? {},
+              timeout: timeoutMs,
+            },
+            timeoutMs,
+          ) as Promise<Record<string, unknown>>,
+        );
+      },
       {
         operation: isReadOnly ? 'cli_script_readonly' : 'cli_script_write',
         acquireTimeoutMs: isReadOnly ? 12_000 : 20_000,
       },
-    )) as Record<string, unknown>;
+    );
+    const didMutate =
+      result && typeof result === 'object' && 'didMutate' in result
+        ? Boolean(result.didMutate)
+        : undefined;
+    const routeExplicitHint =
+      result && typeof result === 'object' && typeof result.route_explicit_hint === 'string'
+        ? result.route_explicit_hint
+        : undefined;
     return {
       ok: true,
       session: picked.id,
       title: picked.title,
+      ...(didMutate !== undefined ? { didMutate } : {}),
+      ...(routeExplicitHint ? { route_explicit_hint: routeExplicitHint } : {}),
+      ...(recoveredLeakedGroupId ? { recovered_leaked_command_group: recoveredLeakedGroupId } : {}),
       result,
     };
   }
@@ -1241,6 +1538,7 @@ return await (async (__rawEda, __userArgs) => {
 
   return {
     captureLiveScene,
+    checkLanding,
     resolveLockedRefs,
     dryRunPatch,
     applyPatch,

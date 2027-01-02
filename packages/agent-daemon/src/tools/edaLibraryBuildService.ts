@@ -1909,12 +1909,26 @@ export async function buildCustomDevice(
 
   const cleanupOrphans = async () => {
     if (createdSymUuid) {
-      await bridge.callEda('lib_Symbol.delete', [createdSymUuid, projectLibUuid], 6000).catch(() => {});
+      const symToDel = createdSymUuid;
       createdSymUuid = undefined;
+      await bridge
+        .callEda('lib_Symbol.delete', [symToDel, editorProjectLibUuid], 6000)
+        .catch(async () => {
+          if (editorProjectLibUuid !== projectLibUuid) {
+            await bridge.callEda('lib_Symbol.delete', [symToDel, projectLibUuid], 6000).catch(() => {});
+          }
+        });
     }
     if (createdFpUuid) {
-      await bridge.callEda('lib_Footprint.delete', [createdFpUuid, projectLibUuid], 6000).catch(() => {});
+      const fpToDel = createdFpUuid;
       createdFpUuid = undefined;
+      await bridge
+        .callEda('lib_Footprint.delete', [fpToDel, editorProjectLibUuid], 6000)
+        .catch(async () => {
+          if (editorProjectLibUuid !== projectLibUuid) {
+            await bridge.callEda('lib_Footprint.delete', [fpToDel, projectLibUuid], 6000).catch(() => {});
+          }
+        });
     }
   };
 
@@ -2075,6 +2089,19 @@ export async function buildCustomDevice(
       await bridge.evalScript(
         `
         const { fpUuid, editorLibUuid, fallbackLibUuid, pads, silkOutline, pin1Dot, silkLabel } = __CLI__.args;
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const getPid = (obj) => {
+          if (!obj || typeof obj !== 'object') return '';
+          const direct = typeof obj.primitiveId === 'string' ? obj.primitiveId : '';
+          if (direct.trim()) return direct.trim();
+          if (typeof obj.getState_PrimitiveId === 'function') {
+            try {
+              const id = obj.getState_PrimitiveId();
+              if (typeof id === 'string' && id.trim()) return id.trim();
+            } catch {}
+          }
+          return '';
+        };
         let tabId = null;
         try {
           tabId = await eda.lib_Footprint.openInEditor(fpUuid, editorLibUuid);
@@ -2087,23 +2114,63 @@ export async function buildCustomDevice(
         try {
           await eda.dmt_EditorControl.activateDocument(tabId);
           await eda.dmt_EditorControl.waitForDocumentReady(tabId, 12000);
-          for (const p of pads) {
-            const created = await eda.pcb_PrimitivePad.create(
-              p.layer,
-              p.padNumber,
-              p.x,
-              p.y,
-              p.rotation,
-              p.shape,
-              '',
-              p.hole,
-              0,
-              0,
-              0,
-              p.metallization,
-              0,
-            );
-            if (!created) throw new Error('pcb_PrimitivePad.create failed for pad ' + p.padNumber);
+          // EasyEDA Pro v4.1.148+ quirk: waitForDocumentReady() can resolve before the library canvas worker
+          // accepts primitive writes (returning empty {} without primitiveId). Settle, verify primitiveIds &
+          // read-back pad count before saving, and retry cleanly with backoff if cold-mount dropped writes.
+          const settleScheduleMs = [300, 600, 900, 1200];
+          let verifiedPadCount = 0;
+          let lastAttemptErr = '';
+          for (let attempt = 0; attempt < settleScheduleMs.length; attempt++) {
+            await sleep(settleScheduleMs[attempt]);
+            try {
+              const cur = await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => null);
+              if (!cur || cur.uuid !== fpUuid) {
+                await eda.dmt_EditorControl.activateDocument(tabId);
+                await sleep(200);
+              }
+            } catch {}
+            if (attempt > 0) {
+              try {
+                const oldPads = await eda.pcb_PrimitivePad.getAllPrimitiveId().catch(() => []);
+                if (Array.isArray(oldPads) && oldPads.length > 0) {
+                  await eda.pcb_PrimitivePad.delete(oldPads).catch(() => {});
+                }
+              } catch {}
+            }
+            let allPadsValid = true;
+            for (const p of pads) {
+              const created = await eda.pcb_PrimitivePad.create(
+                p.layer,
+                p.padNumber,
+                p.x,
+                p.y,
+                p.rotation,
+                p.shape,
+                '',
+                p.hole,
+                0,
+                0,
+                0,
+                p.metallization,
+                0,
+              );
+              if (!getPid(created)) {
+                allPadsValid = false;
+                lastAttemptErr = 'pcb_PrimitivePad.create returned empty primitiveId for pad ' + p.padNumber;
+                break;
+              }
+            }
+            const padIds = await eda.pcb_PrimitivePad.getAllPrimitiveId().catch(() => []);
+            verifiedPadCount = Array.isArray(padIds) ? padIds.length : 0;
+            if (allPadsValid && verifiedPadCount >= pads.length) {
+              break;
+            }
+            if (!lastAttemptErr) {
+              lastAttemptErr = 'pad read-back mismatch: expected ' + pads.length + ', got ' + verifiedPadCount;
+            }
+          }
+          if (verifiedPadCount < pads.length) {
+            throw new Error('封装画布未就绪导致焊盘写入失败: ' + lastAttemptErr);
           }
           if (silkOutline) {
             const x1 = silkOutline.cx - silkOutline.w / 2;
@@ -2142,8 +2209,14 @@ export async function buildCustomDevice(
               // silkscreen text is optional aesthetic polish
             }
           }
-          await eda.pcb_Document.save();
-          return { padCount: pads.length };
+          let saved = await eda.pcb_Document.save();
+          if (saved === false) {
+            await sleep(300);
+            saved = await eda.pcb_Document.save();
+          }
+          if (saved === false) throw new Error('pcb_Document.save returned false for ' + fpUuid);
+          await sleep(200);
+          return { padCount: verifiedPadCount };
         } finally {
           await eda.dmt_EditorControl.closeDocument(tabId).catch(() => {});
         }
@@ -2157,18 +2230,26 @@ export async function buildCustomDevice(
           pin1Dot: pin1DotMil,
           silkLabel: customSpec.silkscreen_label?.trim() || '',
         },
-        25000,
+        35000,
       );
     }
 
     // ── Read back real saved Footprint geometry & run Hard Gate #3 ───────────
-    let rawFpGeom = (await bridge.callEda('lib_Footprint.getGeometry', [fpUuid, fpLibUuid], 8000).catch(
-      () => undefined,
-    )) as Record<string, unknown> | undefined;
-    if (!rawFpGeom && fpLibUuid === projectLibUuid) {
-      rawFpGeom = (await bridge.callEda('lib_Footprint.getGeometry', [fpUuid, 'project'], 8000).catch(
+    const fetchFpGeom = async (): Promise<Record<string, unknown> | undefined> => {
+      let g = (await bridge.callEda('lib_Footprint.getGeometry', [fpUuid, fpLibUuid], 8000).catch(
         () => undefined,
       )) as Record<string, unknown> | undefined;
+      if (!g && fpLibUuid === projectLibUuid) {
+        g = (await bridge.callEda('lib_Footprint.getGeometry', [fpUuid, 'project'], 8000).catch(
+          () => undefined,
+        )) as Record<string, unknown> | undefined;
+      }
+      return g;
+    };
+    let rawFpGeom = await fetchFpGeom();
+    if (!rawFpGeom) {
+      await new Promise((r) => setTimeout(r, 350));
+      rawFpGeom = await fetchFpGeom();
     }
 
     const measuredPads = rawFpGeom
@@ -2235,11 +2316,25 @@ export async function buildCustomDevice(
     }
     createdSymUuid = symUuid;
 
-    // Run openInEditor -> activate -> waitReady -> draw -> save -> close atomically in one evalScript
-    // so EasyEDA Pro never loses active-tab focus between RPC turns.
+    // Run openInEditor -> activate -> waitReady -> settle -> draw -> read-back verify -> save -> close
+    // atomically in one evalScript so EasyEDA Pro never loses active-tab focus or silently saves an empty
+    // symbol when waitForDocumentReady() resolves before the symbol editor canvas finishes mounting (v4.1.148+).
     await bridge.evalScript(
       `
       const { symUuid, editorLibUuid, fallbackLibUuid, rect, pins } = __CLI__.args;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const getPid = (obj) => {
+        if (!obj || typeof obj !== 'object') return '';
+        const direct = typeof obj.primitiveId === 'string' ? obj.primitiveId : '';
+        if (direct.trim()) return direct.trim();
+        if (typeof obj.getState_PrimitiveId === 'function') {
+          try {
+            const id = obj.getState_PrimitiveId();
+            if (typeof id === 'string' && id.trim()) return id.trim();
+          } catch {}
+        }
+        return '';
+      };
       let tabId = null;
       try {
         tabId = await eda.lib_Symbol.openInEditor(symUuid, editorLibUuid);
@@ -2252,33 +2347,95 @@ export async function buildCustomDevice(
       try {
         await eda.dmt_EditorControl.activateDocument(tabId);
         await eda.dmt_EditorControl.waitForDocumentReady(tabId, 12000);
-        await eda.sch_PrimitiveRectangle.create(
-          rect.topLeftX,
-          rect.topLeftY,
-          rect.width,
-          rect.height,
-          0,
-          0,
-          '#880000',
-          '#FFFDF5',
-          1,
-        );
-        for (const p of pins) {
-          const created = await eda.sch_PrimitivePin.create(
-            p.x,
-            p.y,
-            p.number,
-            p.name,
-            p.createRotation,
-            p.length,
-            null,
-            p.shape,
-            p.electricalType,
+        const settleScheduleMs = [300, 600, 900, 1200];
+        let verifiedPinCount = 0;
+        let verifiedRectCount = 0;
+        let lastAttemptErr = '';
+        for (let attempt = 0; attempt < settleScheduleMs.length; attempt++) {
+          await sleep(settleScheduleMs[attempt]);
+          try {
+            const cur = await eda.dmt_SelectControl.getCurrentDocumentInfo().catch(() => null);
+            if (!cur || cur.uuid !== symUuid) {
+              await eda.dmt_EditorControl.activateDocument(tabId);
+              await sleep(200);
+            }
+          } catch {}
+          if (attempt > 0) {
+            try {
+              const oldPins = await eda.sch_PrimitivePin.getAllPrimitiveId().catch(() => []);
+              if (Array.isArray(oldPins) && oldPins.length > 0) {
+                await eda.sch_PrimitivePin.delete(oldPins).catch(() => {});
+              }
+              const oldRects = await eda.sch_PrimitiveRectangle.getAllPrimitiveId().catch(() => []);
+              if (Array.isArray(oldRects) && oldRects.length > 0) {
+                await eda.sch_PrimitiveRectangle.delete(oldRects).catch(() => {});
+              }
+            } catch {}
+          }
+          const rectCreated = await eda.sch_PrimitiveRectangle.create(
+            rect.topLeftX,
+            rect.topLeftY,
+            rect.width,
+            rect.height,
+            0,
+            0,
+            '#880000',
+            '#FFFDF5',
+            1,
           );
-          if (!created) throw new Error('sch_PrimitivePin.create failed for pin ' + p.number);
+          let allValid = Boolean(getPid(rectCreated));
+          if (!allValid) {
+            lastAttemptErr = 'sch_PrimitiveRectangle.create returned empty primitiveId';
+          }
+          if (allValid) {
+            for (const p of pins) {
+              const created = await eda.sch_PrimitivePin.create(
+                p.x,
+                p.y,
+                p.number,
+                p.name,
+                p.createRotation,
+                p.length,
+                null,
+                p.shape,
+                p.electricalType,
+              );
+              if (!getPid(created)) {
+                allValid = false;
+                lastAttemptErr = 'sch_PrimitivePin.create returned empty primitiveId for pin ' + p.number;
+                break;
+              }
+            }
+          }
+          const pinIds = await eda.sch_PrimitivePin.getAllPrimitiveId().catch(() => []);
+          const rectIds = await eda.sch_PrimitiveRectangle.getAllPrimitiveId().catch(() => []);
+          verifiedPinCount = Array.isArray(pinIds) ? pinIds.length : 0;
+          verifiedRectCount = Array.isArray(rectIds) ? rectIds.length : 0;
+          if (allValid && verifiedPinCount >= pins.length && verifiedRectCount >= 1) {
+            break;
+          }
+          if (!lastAttemptErr) {
+            lastAttemptErr =
+              'symbol read-back mismatch: pins=' +
+              verifiedPinCount +
+              '/' +
+              pins.length +
+              ', rects=' +
+              verifiedRectCount +
+              '/1';
+          }
         }
-        await eda.sch_Document.save();
-        return { pinCount: pins.length };
+        if (verifiedPinCount < pins.length || verifiedRectCount < 1) {
+          throw new Error('符号画布未就绪导致图元写入失败: ' + lastAttemptErr);
+        }
+        let saved = await eda.sch_Document.save();
+        if (saved === false) {
+          await sleep(300);
+          saved = await eda.sch_Document.save();
+        }
+        if (saved === false) throw new Error('sch_Document.save returned false for ' + symUuid);
+        await sleep(200);
+        return { pinCount: verifiedPinCount, rectCount: verifiedRectCount };
       } finally {
         await eda.dmt_EditorControl.closeDocument(tabId).catch(() => {});
       }
@@ -2290,20 +2447,28 @@ export async function buildCustomDevice(
         rect: symbolPlan.rect,
         pins: symbolPlan.pins,
       },
-      25000,
+      35000,
     );
 
-    // Read back real symbol geometry & cross-check saved pins vs saved pads
-    let rawSymGeom = (await bridge.callEda('lib_Symbol.getGeometry', [symUuid, projectLibUuid], 8000).catch(
-      () => undefined,
-    )) as Record<string, unknown> | undefined;
-    if (!rawSymGeom) {
-      rawSymGeom = (await bridge.callEda('lib_Symbol.getGeometry', [symUuid, 'project'], 8000).catch(
+    // Read back real symbol geometry & cross-check saved pins vs saved pads (Hard Non-Empty Gate!)
+    const fetchSymGeom = async (): Promise<Record<string, unknown> | undefined> => {
+      let g = (await bridge.callEda('lib_Symbol.getGeometry', [symUuid, projectLibUuid], 8000).catch(
         () => undefined,
       )) as Record<string, unknown> | undefined;
+      if (!g) {
+        g = (await bridge.callEda('lib_Symbol.getGeometry', [symUuid, 'project'], 8000).catch(
+          () => undefined,
+        )) as Record<string, unknown> | undefined;
+      }
+      return g;
+    };
+    let rawSymGeom = await fetchSymGeom();
+    if (!rawSymGeom || !Array.isArray(rawSymGeom.pins) || rawSymGeom.pins.length === 0) {
+      await new Promise((r) => setTimeout(r, 350));
+      rawSymGeom = await fetchSymGeom();
     }
 
-    if (rawSymGeom && Array.isArray(rawSymGeom.pins)) {
+    if (rawSymGeom && Array.isArray(rawSymGeom.pins) && rawSymGeom.pins.length > 0) {
       const savedPins = (rawSymGeom.pins as Array<Record<string, unknown>>).map((p) => ({
         pinNumber: String(p.pinNumber ?? '').trim(),
         pinName: String(p.pinName ?? '').trim(),
@@ -2328,6 +2493,34 @@ export async function buildCustomDevice(
         warnings.push(w.message);
       }
     } else {
+      // Fallback check: verify .esym document source actually persisted PIN records before rejecting as blank shell
+      const rawSymDocSrc = await bridge
+        .callEda('lib_Symbol.getDocumentSource', [symUuid, projectLibUuid], 8000)
+        .catch(() =>
+          bridge.callEda('lib_Symbol.getDocumentSource', [symUuid, 'project'], 8000).catch(() => undefined),
+        );
+      const persistedPinMatches =
+        typeof rawSymDocSrc === 'string' ? (rawSymDocSrc.match(/"type"\s*:\s*"PIN"/g) ?? []).length : 0;
+      if (persistedPinMatches < symbolPlan.pins.length) {
+        await cleanupOrphans();
+        return {
+          ok: false,
+          device_name: deviceName,
+          tier,
+          manufacturing: mfgReport,
+          validation_errors: [
+            {
+              code: 'symbol_empty_after_save',
+              severity: 'error',
+              message: `新建符号 "${symName}" (${symUuid}) 保存后读回为空（getGeometry 无引脚，文档源码仅含 ${persistedPinMatches}/${symbolPlan.pins.length} 条 PIN 记录），已拒绝绑定并自动回滚符号与封装`,
+            },
+          ],
+          error: `符号落盘非空硬门禁拦截（已回滚符号与封装）：符号 "${symName}" (${symUuid}) 未持久化任何有效引脚（预期 ${symbolPlan.pins.length} 脚，实测 ${persistedPinMatches} 脚），请重试 eda_lib_build_device`,
+        };
+      }
+      warnings.push(
+        `lib_Symbol.getGeometry 未返回引脚几何，但文档源码已核实含 ${persistedPinMatches} 条 PIN 记录，继续绑定器件`,
+      );
       for (const w of preMappingIssues.filter((i) => i.severity === 'warning')) {
         warnings.push(w.message);
       }

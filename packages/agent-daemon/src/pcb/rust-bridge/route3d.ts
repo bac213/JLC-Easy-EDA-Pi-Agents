@@ -230,6 +230,8 @@ export interface Route3DRequestInput {
   connections: Route3DConnectionInput[];
   hints?: RouteHint3DInput[];
   mapSpec?: { cellNm: number; parts: CoarsePartBoxInput[] };
+  /** Optional soft wall-clock time budget (ms) passed to Rust router3d so it stops cleanly before external kill. */
+  timeBudgetMs?: number;
 }
 
 export interface Route3DTrackOutput {
@@ -300,14 +302,23 @@ export interface Route3DWorkerResult {
   memoryBytes: number;
   iterationsUsed: number;
   durationMs: number;
+  /** True when Rust router3d stopped gracefully on soft `timeBudgetMs` while preserving routed tracks/vias. */
+  budgetStopped?: boolean;
   coarseMap?: CoarseVoxelMapOutput;
   congestionV2?: CongestionHeatmapV2Output;
   verification?: CopperVerificationV1Output;
 }
 
-function serializeRoute3D(req: Route3DRequestInput): string {
+function serializeRoute3D(req: Route3DRequestInput, softTimeBudgetMs?: number): string {
+  const budgetVal =
+    typeof req.timeBudgetMs === 'number' && Number.isFinite(req.timeBudgetMs) && req.timeBudgetMs > 0
+      ? Math.round(req.timeBudgetMs)
+      : typeof softTimeBudgetMs === 'number' && Number.isFinite(softTimeBudgetMs) && softTimeBudgetMs > 0
+        ? Math.round(softTimeBudgetMs)
+        : undefined;
+  const budgetToken = budgetVal !== undefined ? ` ${budgetVal}` : '';
   const lines: string[] = [
-    `ROUTE3D ${req.gridNm} ${req.trackWidthNm} ${req.clearanceNm} ${req.viaHoleNm} ${req.viaDiameterNm} ${req.allowVias ? 1 : 0} ${req.layers.join(',')}`,
+    `ROUTE3D ${req.gridNm} ${req.trackWidthNm} ${req.clearanceNm} ${req.viaHoleNm} ${req.viaDiameterNm} ${req.allowVias ? 1 : 0} ${req.layers.join(',')}${budgetToken}`,
     `WINDOW ${req.window.minXNm} ${req.window.minYNm} ${req.window.maxXNm} ${req.window.maxYNm}`,
     `USABLE ${req.usable.minXNm} ${req.usable.minYNm} ${req.usable.maxXNm} ${req.usable.maxYNm}`,
   ];
@@ -413,6 +424,7 @@ export function parseRoute3DFrame(lines: readonly string[], durationMs: number):
   let congMeta: Omit<CongestionHeatmapV2Output, 'runs'> | null = null;
   const congRuns: CongestionRunOutput[] = [];
   let verification: CopperVerificationV1Output | undefined = undefined;
+  let budgetStopped = false;
 
   for (let i = 1; i < lines.length; i++) {
     const cols = lines[i].split('\t');
@@ -517,6 +529,8 @@ export function parseRoute3DFrame(lines: readonly string[], durationMs: number):
         ...(sentRuns !== undefined ? { sentRuns } : {}),
         ...(complete !== undefined ? { complete } : {}),
       };
+    } else if (tag === 'BUDGET_STOPPED' && cols.length >= 2) {
+      budgetStopped = cols[1] === '1';
     } else if (tag === 'CONG_V2_RUN' && cols.length >= 8) {
       congRuns.push({
         z: Number(cols[1]),
@@ -565,6 +579,7 @@ export function parseRoute3DFrame(lines: readonly string[], durationMs: number):
     memoryBytes,
     iterationsUsed,
     durationMs,
+    ...(budgetStopped ? { budgetStopped: true } : {}),
     ...(coarseMap ? { coarseMap } : {}),
     ...(congestionV2 ? { congestionV2 } : {}),
     ...(verification ? { verification } : {}),
@@ -582,7 +597,14 @@ export async function route3DWithRustWorker(
   const bin = findEdaCoreBinary(opts.binPath);
   if (!bin) return null;
   const started = Date.now();
-  const payload = serializeRoute3D(req);
-  const lines = await getSharedWorker(bin).sendFrame(payload, opts.timeoutMs ?? 15_000);
+  const effectiveTimeoutMs = opts.timeoutMs ?? 15_000;
+  // Pass an internal soft wall-clock deadline (~82% of outer worker timeout, with >=800ms headroom for
+  // geometry extraction + wire framing) so Rust stops cleanly with best partial routes instead of being killed.
+  const autoSoftBudgetMs =
+    effectiveTimeoutMs >= 1_800
+      ? Math.max(800, Math.min(effectiveTimeoutMs - 800, Math.floor(effectiveTimeoutMs * 0.82)))
+      : undefined;
+  const payload = serializeRoute3D(req, autoSoftBudgetMs);
+  const lines = await getSharedWorker(bin).sendFrame(payload, effectiveTimeoutMs);
   return parseRoute3DFrame(lines, Date.now() - started);
 }

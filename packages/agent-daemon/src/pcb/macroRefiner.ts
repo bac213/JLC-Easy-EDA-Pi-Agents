@@ -51,6 +51,8 @@ export interface RefinerDecoupSpring {
 }
 
 export interface MacroRefinerInput {
+  /** Stable identities for resolving exactly coincident axes. */
+  refs?: readonly string[];
   V: number;
   boardMm: RegionBoxMm;
   cxMm: number;
@@ -709,7 +711,10 @@ export function analyticalRefineMacroV21Damped(input: MacroRefinerInput): MacroR
 
           const wxAx = 1.0 / (1.0 + Math.exp(clamp((ovX - ovY) / 0.3, -30, 30)));
           const wyAx = 1.0 - wxAx;
-          const tie = i > j ? 0.5 : -0.5;
+          const refCmp = input.refs
+            ? input.refs[i].trim().toUpperCase().localeCompare(input.refs[j].trim().toUpperCase())
+            : 0;
+          const tie = (refCmp !== 0 ? refCmp > 0 : i > j) ? 0.5 : -0.5;
           const sx = Math.abs(dx) > 1e-6 ? dx / Math.sqrt(dx * dx + 0.0144) : tie;
           const sy = Math.abs(dy) > 1e-6 ? dy / Math.sqrt(dy * dy + 0.0144) : tie;
           const fx = wxAx * sx * ovFrac * ovX;

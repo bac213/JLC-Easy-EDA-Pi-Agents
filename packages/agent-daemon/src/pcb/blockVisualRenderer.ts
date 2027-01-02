@@ -41,6 +41,8 @@ export interface ColorBlockRenderResult {
   widthPx: number;
   heightPx: number;
   netLegend: Array<{ id: number; net: string; category: string; color: string }>;
+  renderedLayers?: number[];
+  renderMode?: 'split' | 'single_layer' | 'all';
   blockLegend?: Array<{
     blockId: string;
     color: string;
@@ -57,6 +59,243 @@ export interface ColorBlockRenderResult {
     overlapMm: string;
   }>;
   powerRailsSummary?: string;
+}
+
+export interface CopperLayerStyleMeta {
+  layerId: number;
+  code: string;
+  title: string;
+  shortTitle: string;
+  accent: string;
+  color: string;
+  mutedColor: string;
+  dash: number[];
+  coreColor: string | null;
+  isInner: boolean;
+}
+
+const COPPER_LAYER_TABLE: Record<number, CopperLayerStyleMeta> = {
+  1: {
+    layerId: 1,
+    code: 'L1',
+    title: 'TOP (L1 · Active)',
+    shortTitle: 'TOP (L1)',
+    accent: '#1D4ED8',
+    color: '#DC2626',
+    mutedColor: 'rgba(100,116,139,0.45)',
+    dash: [],
+    coreColor: null,
+    isInner: false,
+  },
+  2: {
+    layerId: 2,
+    code: 'L2',
+    title: 'BOTTOM (L2 · Thru-View)',
+    shortTitle: 'BOTTOM (L2)',
+    accent: '#7E22CE',
+    color: '#2563EB',
+    mutedColor: 'rgba(99,102,241,0.42)',
+    dash: [4, 4],
+    coreColor: '#FFFFFF',
+    isInner: false,
+  },
+  15: {
+    layerId: 15,
+    code: 'L15',
+    title: 'INNER1 (L15 · Mid)',
+    shortTitle: 'INNER1 (L15)',
+    accent: '#B45309',
+    color: '#D97706',
+    mutedColor: 'rgba(217,119,6,0.42)',
+    dash: [7, 2.5, 2, 2.5],
+    coreColor: '#FEF08A',
+    isInner: true,
+  },
+  16: {
+    layerId: 16,
+    code: 'L16',
+    title: 'INNER2 (L16 · Mid)',
+    shortTitle: 'INNER2 (L16)',
+    accent: '#047857',
+    color: '#059669',
+    mutedColor: 'rgba(5,150,105,0.42)',
+    dash: [7, 2.5, 2, 2.5, 2, 2.5],
+    coreColor: '#A7F3D0',
+    isInner: true,
+  },
+  17: {
+    layerId: 17,
+    code: 'L17',
+    title: 'INNER3 (L17 · Mid)',
+    shortTitle: 'INNER3 (L17)',
+    accent: '#6D28D9',
+    color: '#7C3AED',
+    mutedColor: 'rgba(124,58,237,0.42)',
+    dash: [5, 3],
+    coreColor: '#E9D5FF',
+    isInner: true,
+  },
+  18: {
+    layerId: 18,
+    code: 'L18',
+    title: 'INNER4 (L18 · Mid)',
+    shortTitle: 'INNER4 (L18)',
+    accent: '#0E7490',
+    color: '#0891B2',
+    mutedColor: 'rgba(8,145,178,0.42)',
+    dash: [5, 3],
+    coreColor: '#CFFAFE',
+    isInner: true,
+  },
+  19: {
+    layerId: 19,
+    code: 'L19',
+    title: 'INNER5 (L19 · Mid)',
+    shortTitle: 'INNER5 (L19)',
+    accent: '#BE185D',
+    color: '#DB2777',
+    mutedColor: 'rgba(219,39,119,0.42)',
+    dash: [3, 3],
+    coreColor: '#FCE7F3',
+    isInner: true,
+  },
+  20: {
+    layerId: 20,
+    code: 'L20',
+    title: 'INNER6 (L20 · Mid)',
+    shortTitle: 'INNER6 (L20)',
+    accent: '#4D7C0F',
+    color: '#65A30D',
+    mutedColor: 'rgba(101,163,13,0.42)',
+    dash: [3, 3],
+    coreColor: '#ECFCCB',
+    isInner: true,
+  },
+};
+
+export function getCopperLayerMeta(layerId: number): CopperLayerStyleMeta {
+  const known = COPPER_LAYER_TABLE[layerId];
+  if (known) return known;
+  const idx = layerId >= 15 ? layerId - 14 : layerId;
+  return {
+    layerId,
+    code: `L${layerId}`,
+    title: `INNER${idx} (L${layerId} · Mid)`,
+    shortTitle: `INNER${idx} (L${layerId})`,
+    accent: '#475569',
+    color: '#0284C7',
+    mutedColor: 'rgba(71,85,105,0.42)',
+    dash: [6, 3],
+    coreColor: '#E2E8F0',
+    isInner: layerId >= 15,
+  };
+}
+
+/**
+ * Parse a user/tool `render_layer` filter into a concrete EasyEDA Pro copper layer ID (`1 | 2 | 15..44`),
+ * or `null` when default split-panel / all-layer rendering is requested.
+ */
+export function parseRenderLayerFilter(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'number' && Number.isInteger(raw)) {
+    if (raw === 1 || raw === 2 || (raw >= 15 && raw <= 44)) return raw;
+    return null;
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (!s || s === 'all' || s === 'split' || s === 'auto' || s === 'multi') return null;
+  if (s === 'top' || s === 't' || s === 'l1' || s === '1' || s === 'top layer') return 1;
+  if (s === 'bottom' || s === 'bot' || s === 'b' || s === 'l2' || s === '2' || s === 'bottom layer') return 2;
+  const innerM = /^(?:inner|in|mid|midlayer|internal)[_\-\s]?(\d+)$/.exec(s);
+  if (innerM) {
+    const n = Number(innerM[1]);
+    if (Number.isInteger(n) && n >= 1 && n <= 30) return 14 + n;
+  }
+  const lM = /^l?(\d+)$/.exec(s);
+  if (lM) {
+    const n = Number(lM[1]);
+    if (n === 1 || n === 2 || (n >= 15 && n <= 44)) return n;
+  }
+  return null;
+}
+
+/** Sort copper layers in physical PCB stackup order: Top(1), Inner1..N(15..44), Bottom(2). */
+export function sortCopperLayersStackup(layers: Iterable<number>): number[] {
+  const uniq = [...new Set(layers)].filter((l) => l === 1 || l === 2 || (l >= 15 && l <= 44));
+  const rank = (l: number) => (l === 1 ? 0 : l === 2 ? 10_000 : l);
+  return uniq.sort((a, b) => rank(a) - rank(b));
+}
+
+function buildSplitPanelGrid(args: {
+  layers: number[];
+  singleMode: boolean;
+  topOffsetPx: number;
+  singlePlotH: number;
+  rowPlotH: number;
+  colGapPx?: number;
+  rowGapPx?: number;
+  leftMarginPx?: number;
+  rightMarginPx?: number;
+}): {
+  widthPx: number;
+  totalPlotsH: number;
+  panels: Array<{
+    layerId: number | null;
+    mode: 'all' | 'layer';
+    plotLeft: number;
+    plotTop: number;
+    plotW: number;
+    plotH: number;
+    title: string;
+    accent: string;
+  }>;
+} {
+  const leftM = args.leftMarginPx ?? 56;
+  const rightM = args.rightMarginPx ?? 24;
+  const colGap = args.colGapPx ?? 64;
+  const rowGap = args.rowGapPx ?? 54;
+  if (args.layers.length <= 1) {
+    const widthPx = 960;
+    const lid = args.layers[0] ?? null;
+    const meta = lid !== null ? getCopperLayerMeta(lid) : null;
+    return {
+      widthPx,
+      totalPlotsH: args.singlePlotH,
+      panels: [
+        {
+          layerId: args.singleMode ? lid : lid,
+          mode: lid !== null ? 'layer' : 'all',
+          plotLeft: leftM,
+          plotTop: args.topOffsetPx,
+          plotW: widthPx - leftM - rightM,
+          plotH: args.singlePlotH,
+          title: meta ? meta.title : 'ALL LAYERS',
+          accent: meta ? meta.accent : '#1D4ED8',
+        },
+      ],
+    };
+  }
+  const widthPx = 1440;
+  const cols = 2;
+  const panelW = Math.floor((widthPx - leftM - rightM - colGap) / cols);
+  const rows = Math.ceil(args.layers.length / cols);
+  const plotH = rows === 1 ? args.singlePlotH : args.rowPlotH;
+  const panels = args.layers.map((lid, idx) => {
+    const r = Math.floor(idx / cols);
+    const c = idx % cols;
+    const meta = getCopperLayerMeta(lid);
+    return {
+      layerId: lid,
+      mode: 'layer' as const,
+      plotLeft: leftM + c * (panelW + colGap),
+      plotTop: args.topOffsetPx + r * (plotH + rowGap),
+      plotW: panelW,
+      plotH,
+      title: meta.title,
+      accent: meta.accent,
+    };
+  });
+  const totalPlotsH = rows * plotH + Math.max(0, rows - 1) * rowGap;
+  return { widthPx, totalPlotsH, panels };
 }
 
 const GND_RE = /^(gnd|agnd|dgnd|pgnd|vss|avss|dvss|gnd\d*|0v|earth|chassis)$/i;
@@ -97,6 +336,7 @@ const ALERT_SHORT_CODE: Record<string, string> = {
   self_gnd_blocking: 'GND-BLK',
   clock_exit_blocked: 'CLK-BLK',
   misaligned: 'ALIGN',
+  row_order_inverted: 'ORD-SWP',
 };
 
 function classifyNetCategory(net: string, signalClass?: string): NetCategory {
@@ -424,6 +664,8 @@ export async function renderLocalBlockColorPng(args: {
   scene: Scene;
   lockedRefs?: ReadonlySet<string>;
   extraAlerts?: ReadonlyArray<BlockJudgeAlert>;
+  /** Optional single-layer filter (`1=Top, 2=Bottom, 15..20=Inner1..Inner6`); omit for default multi-layer split-panel. */
+  renderLayer?: number | null;
 }): Promise<ColorBlockRenderResult | null> {
   try {
     const { createCanvas } = await import('@napi-rs/canvas');
@@ -433,9 +675,21 @@ export async function renderLocalBlockColorPng(args: {
       args.block.variants[0];
     if (!variant || variant.partsRel.length === 0) return null;
 
+    const singleRenderLayer = parseRenderLayerFilter(args.renderLayer);
     const hasTopParts = variant.partsRel.some((p) => p.layer === 1);
     const hasBottomParts = variant.partsRel.some((p) => p.layer === 2);
-    const isDualPanel = hasTopParts && hasBottomParts;
+    const previewTracksAll = variant.previewRoute?.tracks ?? [];
+    const activeLayerSet = new Set<number>();
+    if (hasTopParts || previewTracksAll.some((t) => t.layer === 1)) activeLayerSet.add(1);
+    if (hasBottomParts || previewTracksAll.some((t) => t.layer === 2)) activeLayerSet.add(2);
+    for (const tr of previewTracksAll) {
+      if (tr.layer >= 15 && tr.layer <= 44) activeLayerSet.add(tr.layer);
+    }
+    if (activeLayerSet.size === 0) activeLayerSet.add(hasBottomParts && !hasTopParts ? 2 : 1);
+    const renderedLayers =
+      singleRenderLayer !== null ? [singleRenderLayer] : sortCopperLayersStackup(activeLayerSet);
+    const isMultiPanel = renderedLayers.length > 1;
+    const isDualPanel = isMultiPanel;
 
     // Resolve body lookup & transformed physical pads + footprint NPTH holes
     const partByRef = new Map<string, Body>();
@@ -555,8 +809,20 @@ export async function renderLocalBlockColorPng(args: {
       netLegend.push({ id: i + 1, net: item.net, category: style.label, color: style.color });
     }
 
-    // Measure dynamic multi-row bottom legend so zero nets are ever truncated
-    const widthPx = isDualPanel ? 1440 : 960;
+    // Build split-panel (or single-layer) grid and measure dynamic bottom legend
+    const showTitleBar = isMultiPanel || singleRenderLayer !== null;
+    const grid = buildSplitPanelGrid({
+      layers: renderedLayers,
+      singleMode: singleRenderLayer !== null,
+      topOffsetPx: showTitleBar ? 74 : 48,
+      singlePlotH: isMultiPanel ? 560 : 624,
+      rowPlotH: 430,
+      colGapPx: 64,
+      rowGapPx: 54,
+      leftMarginPx: 56,
+      rightMarginPx: 24,
+    });
+    const widthPx = grid.widthPx;
     const measureCtx = createCanvas(16, 16).getContext('2d');
     const widthByNet = variant.previewRoute?.netWidthsMm ?? {};
     const netTokens = netLegend.map((n) => {
@@ -568,11 +834,10 @@ export async function renderLocalBlockColorPng(args: {
         ? wrapLegendTokens(measureCtx, 'Nets:', netTokens, widthPx - 36, '12px sans-serif')
         : ['Nets: (no internal non-GND signal nets)'];
 
-    const plotTop = isDualPanel ? 74 : 48;
-    const plotH = isDualPanel ? 586 : 624;
+    const plotTop0 = showTitleBar ? 74 : 48;
     const legendTopGap = 14;
-    const legendH = Math.max(isDualPanel ? 86 : 74, 16 + 22 + netLines.length * 18 + 12);
-    const heightPx = plotTop + plotH + legendTopGap + legendH;
+    const legendH = Math.max(isMultiPanel ? 90 : 76, 16 + 22 + netLines.length * 18 + 14);
+    const heightPx = plotTop0 + grid.totalPlotsH + legendTopGap + legendH;
 
     const canvas = createCanvas(widthPx, heightPx);
     const ctx = canvas.getContext('2d');
@@ -581,18 +846,7 @@ export async function renderLocalBlockColorPng(args: {
     ctx.fillStyle = '#F8FAFC';
     ctx.fillRect(0, 0, widthPx, heightPx);
 
-    const panels: Array<{
-      mode: 'all' | 'top' | 'bottom';
-      plotLeft: number;
-      plotW: number;
-      title?: string;
-      accent: string;
-    }> = isDualPanel
-      ? [
-          { mode: 'top', plotLeft: 56, plotW: 650, title: 'TOP (L1)', accent: '#1D4ED8' },
-          { mode: 'bottom', plotLeft: 770, plotW: 650, title: 'BOTTOM (L2 · Thru-View)', accent: '#6D28D9' },
-        ]
-      : [{ mode: 'all', plotLeft: 56, plotW: widthPx - 84, accent: '#1D4ED8' }];
+    const panels = grid.panels;
 
     const padMarginMm = Math.max(1.8, Math.max(variant.aabb.width, variant.aabb.height) * 0.14);
     const minX = variant.aabb.minX - padMarginMm;
@@ -601,7 +855,7 @@ export async function renderLocalBlockColorPng(args: {
     const maxY = variant.aabb.maxY + padMarginMm;
     const spanX = Math.max(4, maxX - minX);
     const spanY = Math.max(4, maxY - minY);
-    const scale = Math.min(panels[0].plotW / spanX, plotH / spanY);
+    const scale = Math.min(panels[0].plotW / spanX, panels[0].plotH / spanY);
     const cxMm = (minX + maxX) / 2;
     const cyMm = (minY + maxY) / 2;
 
@@ -619,9 +873,18 @@ export async function renderLocalBlockColorPng(args: {
         ? ` | Route=${variant.previewRoute.status ?? 'err'}(0/${variant.previewRoute.totalConns})`
         : ` | Route=${variant.previewRoute.routedConns}/${variant.previewRoute.totalConns} ${variant.previewRoute.viaCount}via`
       : '';
-    const dualTag = isDualPanel ? '  [DUAL-SIDE T+B]' : hasBottomParts && !hasTopParts ? '  [BOTTOM L2 · Thru-View]' : '';
+    const layerTag =
+      singleRenderLayer !== null
+        ? `  [SINGLE ${getCopperLayerMeta(singleRenderLayer).shortTitle}]`
+        : renderedLayers.length > 2
+          ? `  [SPLIT ${renderedLayers.map((l) => getCopperLayerMeta(l).code).join('+')}]`
+          : isDualPanel
+            ? '  [DUAL-SIDE T+B]'
+            : hasBottomParts && !hasTopParts
+              ? '  [BOTTOM L2 · Thru-View]'
+              : '';
     ctx.fillText(
-      `BLOCK ${args.block.blockId} [${args.block.strategy ?? 'block'}]${dualTag}  ${variant.aabb.width.toFixed(1)}×${variant.aabb.height.toFixed(1)}mm  fill=${Math.round(variant.fillRatio * 100)}%${judgePart}${routePart}`,
+      `BLOCK ${args.block.blockId} [${args.block.strategy ?? 'block'}]${layerTag}  ${variant.aabb.width.toFixed(1)}×${variant.aabb.height.toFixed(1)}mm  fill=${Math.round(variant.fillRatio * 100)}%${judgePart}${routePart}`,
       panels[0].plotLeft,
       18,
     );
@@ -640,14 +903,18 @@ export async function renderLocalBlockColorPng(args: {
     }
 
     const renderPanel = (panel: (typeof panels)[number]) => {
-      const { mode, plotLeft, plotW } = panel;
+      const { plotLeft, plotTop, plotW, plotH, layerId } = panel;
+      const isInnerPanel = layerId !== null && layerId >= 15;
+      const mode: 'all' | 'top' | 'bottom' | 'inner' =
+        layerId === null ? 'all' : layerId === 1 ? 'top' : layerId === 2 ? 'bottom' : 'inner';
       const toPxX = (xMm: number) => plotLeft + plotW / 2 + (xMm - cxMm) * scale;
       const toPxY = (yMm: number) => plotTop + plotH / 2 - (yMm - cyMm) * scale;
       const activeLayer: 1 | 2 | null = mode === 'top' ? 1 : mode === 'bottom' ? 2 : null;
-      const ghostLayer: 1 | 2 | null = mode === 'top' ? 2 : mode === 'bottom' ? 1 : null;
+      const ghostLayer: 1 | 2 | 'all' | null =
+        mode === 'inner' ? 'all' : mode === 'top' ? 2 : mode === 'bottom' ? 1 : null;
 
-      if (panel.title) {
-        drawPanelTitleBar(ctx, plotLeft, 44, panel.title, panel.accent);
+      if (showTitleBar && panel.title) {
+        drawPanelTitleBar(ctx, plotLeft, plotTop - 28, panel.title, panel.accent);
       }
 
       // Drafting area fill & mm rulers
@@ -660,10 +927,10 @@ export async function renderLocalBlockColorPng(args: {
       ctx.rect(plotLeft, plotTop, plotW, plotH);
       ctx.clip();
 
-      // 0. In dual-panel mode, draw opposite-side parts FIRST as very faint light-gray dotted reference outlines
+      // 0. Draw opposite-side (or all-part for inner panels) faint dotted reference outlines
       if (ghostLayer !== null) {
         for (const rp of renderedParts) {
-          if (rp.rel.layer !== ghostLayer) continue;
+          if (ghostLayer !== 'all' && rp.rel.layer !== ghostLayer) continue;
           const obb = rp.bodyObb;
           const cxPx = toPxX(obb.cx);
           const cyPx = toPxY(obb.cy);
@@ -674,9 +941,9 @@ export async function renderLocalBlockColorPng(args: {
           if (isNonCardinalAngleDeg(obb.angleDeg)) {
             ctx.rotate((-obb.angleDeg * Math.PI) / 180);
           }
-          ctx.fillStyle = 'rgba(226, 232, 240, 0.22)';
+          ctx.fillStyle = isInnerPanel ? 'rgba(226, 232, 240, 0.16)' : 'rgba(226, 232, 240, 0.22)';
           ctx.strokeStyle = '#CBD5E1';
-          ctx.lineWidth = 1.3;
+          ctx.lineWidth = 1.2;
           ctx.setLineDash([3, 3]);
           ctx.fillRect(-w / 2, -h / 2, w, h);
           ctx.strokeRect(-w / 2, -h / 2, w, h);
@@ -684,8 +951,9 @@ export async function renderLocalBlockColorPng(args: {
         }
       }
 
-      // 1. Draw active-side semi-transparent true rotated OBB component outlines
+      // 1. Draw active-side semi-transparent true rotated OBB component outlines (skipped on inner copper panels)
       for (const rp of renderedParts) {
+        if (isInnerPanel) continue;
         if (activeLayer !== null && rp.rel.layer !== activeLayer) continue;
         const obb = rp.bodyObb;
         const cxPx = toPxX(obb.cx);
@@ -754,7 +1022,7 @@ export async function renderLocalBlockColorPng(args: {
 
       // 2. Draw exact rotated physical pad rectangles (active SMD pads + all THT pads)
       for (const rp of renderedParts) {
-        const isActivePart = activeLayer === null || rp.rel.layer === activeLayer;
+        const isActivePart = !isInnerPanel && (activeLayer === null || rp.rel.layer === activeLayer);
         for (const pad of rp.pads) {
           if (!isActivePart && !pad.isPth) continue;
           const px = toPxX(pad.xMm);
@@ -817,26 +1085,24 @@ export async function renderLocalBlockColorPng(args: {
         }
       }
 
-      // 3. Draw real physical-width Rust ROUTE3D preview copper traces + vias
+      // 3. Draw real physical-width Rust ROUTE3D preview copper traces + vias (strict per-layer isolation!)
       if (previewRoute && previewRoute.tracks.length > 0) {
         const longestSegByNet = new Map<string, { len: number; x: number; y: number }>();
         const panelTracks = previewRoute.tracks.filter((tr) => {
-          if (mode === 'all') return true;
-          const isInner = tr.layer >= 15 && tr.layer <= 44;
-          if (isInner) return true;
-          return mode === 'top' ? tr.layer === 1 : tr.layer === 2;
+          if (layerId !== null) return tr.layer === layerId;
+          return true;
         });
-        // Draw inner/background layers first, then active outer layer on top
-        const layerDrawOrder = (l: number) => {
-          if (mode === 'bottom') return l === 2 ? 100 : l >= 15 ? 1 + (l - 15) : 0;
-          return l === 2 ? 0 : l >= 15 ? 1 + (l - 15) : 100;
-        };
-        const orderedTracks = [...panelTracks].sort((a, b) => layerDrawOrder(a.layer) - layerDrawOrder(b.layer));
+        const orderedTracks = [...panelTracks].sort((a, b) => {
+          const rank = (l: number) => (l === 1 ? 100 : l === 2 ? 0 : l);
+          return rank(a.layer) - rank(b.layer);
+        });
         for (const tr of orderedTracks) {
           const meta = netMetaByName.get(tr.net);
-          const color = meta?.color ?? '#0284C7';
+          const lMeta = getCopperLayerMeta(tr.layer);
+          const color = meta?.color ?? lMeta.color;
           const isInner = tr.layer >= 15 && tr.layer <= 44;
-          const isDashedBottom = mode === 'all' && tr.layer === 2;
+          const isDashedBottom = layerId === null && tr.layer === 2;
+          const showCoreStripe = layerId === null ? (isDashedBottom || isInner) : isInner || tr.layer === 2;
           const ax = toPxX(tr.aMm[0]);
           const ay = toPxY(tr.aMm[1]);
           const bx = toPxX(tr.bMm[0]);
@@ -848,26 +1114,19 @@ export async function renderLocalBlockColorPng(args: {
           ctx.lineJoin = 'round';
           ctx.strokeStyle = color;
           ctx.lineWidth = strokePx;
-          ctx.globalAlpha = isDashedBottom ? 0.68 : isInner ? 0.78 : 0.86;
-          if (isDashedBottom) {
-            ctx.setLineDash([Math.max(5, strokePx * 1.4), Math.max(3, strokePx * 0.9)]);
-          } else if (isInner) {
-            ctx.setLineDash([
-              Math.max(8, strokePx * 2.0),
-              Math.max(2.5, strokePx * 0.7),
-              Math.max(2, strokePx * 0.6),
-              Math.max(2.5, strokePx * 0.7),
-            ]);
+          ctx.globalAlpha = isDashedBottom ? 0.72 : 0.88;
+          if (layerId === null && lMeta.dash.length > 0) {
+            ctx.setLineDash(lMeta.dash.map((v) => Math.max(2, v * Math.max(0.8, strokePx / 2.6))));
           }
           ctx.beginPath();
           ctx.moveTo(ax, ay);
           ctx.lineTo(bx, by);
           ctx.stroke();
-          if (isDashedBottom || isInner) {
-            ctx.setLineDash([]);
-            ctx.strokeStyle = isInner ? '#FEF08A' : '#FFFFFF';
-            ctx.lineWidth = Math.max(0.8, strokePx * 0.22);
-            ctx.globalAlpha = 0.7;
+          if (showCoreStripe && lMeta.coreColor) {
+            ctx.setLineDash(tr.layer === 2 ? [4, 4] : lMeta.dash);
+            ctx.strokeStyle = lMeta.coreColor;
+            ctx.lineWidth = Math.max(0.9, strokePx * 0.28);
+            ctx.globalAlpha = 0.82;
             ctx.beginPath();
             ctx.moveTo(ax, ay);
             ctx.lineTo(bx, by);
@@ -912,8 +1171,9 @@ export async function renderLocalBlockColorPng(args: {
         }
       }
 
-      // 3b. Draw internal non-GND MST flylines ONLY for nets without full preview routing
+      // 3b. Draw internal non-GND MST flylines ONLY for nets without full preview routing (outer/all panels only)
       for (const [net, meta] of netMetaByName.entries()) {
+        if (isInnerPanel) continue;
         const hasFullPreview = previewRoutedNets.has(net) && !unresolvedNets.has(net);
         if (hasFullPreview) continue;
         const pads = netPadCoords.get(net);
@@ -1105,17 +1365,17 @@ export async function renderLocalBlockColorPng(args: {
         drawPillBadge(ctx, toPxX((b.minX + b.maxX) / 2), toPxY(b.maxY) - 11, shortTag, '#FF006E', '#FFFFFF', '#FF006E');
       }
 
-      // 6. Component designator labels (active side only in dual-panel mode)
+      // 6. Component designator labels (active side; faint muted labels on inner panels for spatial orientation)
       const placedLabels: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
       for (const rp of renderedParts) {
-        if (activeLayer !== null && rp.rel.layer !== activeLayer) continue;
+        if (!isInnerPanel && activeLayer !== null && rp.rel.layer !== activeLayer) continue;
         const b = rp.rel.localBoundsMm;
         let cx = toPxX((b.minX + b.maxX) / 2);
         let cy = toPxY((b.minY + b.maxY) / 2);
         const boxW = Math.abs(toPxX(b.maxX) - toPxX(b.minX));
         const boxH = Math.abs(toPxY(b.minY) - toPxY(b.maxY));
         const label = rp.rel.layer === 2 ? `${rp.ref}[B]` : rp.ref;
-        const fontSize = rp.isAnchor ? 16 : Math.min(boxW, boxH) >= 34 ? 13 : 11;
+        const fontSize = isInnerPanel ? 10 : rp.isAnchor ? 16 : Math.min(boxW, boxH) >= 34 ? 13 : 11;
         const estW = label.length * fontSize * 0.65 + 4;
         const estH = fontSize + 4;
         const overlapsPlaced = (px: number, py: number) =>
@@ -1138,7 +1398,15 @@ export async function renderLocalBlockColorPng(args: {
           }
         }
         placedLabels.push({ x1: cx - estW / 2, y1: cy - estH / 2, x2: cx + estW / 2, y2: cy + estH / 2 });
-        drawHaloText(ctx, label, cx, cy, `bold ${fontSize}px sans-serif`, '#0F172A', 3.5);
+        drawHaloText(
+          ctx,
+          label,
+          cx,
+          cy,
+          `${isInnerPanel ? '' : 'bold '}${fontSize}px sans-serif`,
+          isInnerPanel ? '#64748B' : '#0F172A',
+          isInnerPanel ? 2.5 : 3.5,
+        );
       }
 
       ctx.restore();
@@ -1196,7 +1464,14 @@ export async function renderLocalBlockColorPng(args: {
     }
 
     const pngBase64 = canvas.toBuffer('image/png').toString('base64');
-    return { pngBase64, widthPx, heightPx, netLegend };
+    return {
+      pngBase64,
+      widthPx,
+      heightPx,
+      netLegend,
+      renderedLayers,
+      renderMode: singleRenderLayer !== null ? 'single_layer' : isMultiPanel ? 'split' : 'all',
+    };
   } catch (err) {
     console.warn('[blockVisualRenderer] renderLocalBlockColorPng failed:', err instanceof Error ? err.message : String(err));
     return null;
@@ -1334,10 +1609,13 @@ export async function renderMacroPackColorPng(args: {
   includeLocalCopper?: boolean;
   /** Show small passive refs inside macro blocks (defaults to `false` in full-board macro view; auto-`true` when zoomed in <= 40mm). */
   includePassiveRefs?: boolean;
+  /** Optional single-layer filter (`1=Top, 2=Bottom, 15..20=Inner1..Inner6`); omit for default multi-layer split-panel. */
+  renderLayer?: number | null;
 }): Promise<ColorBlockRenderResult | null> {
   try {
     const { createCanvas } = await import('@napi-rs/canvas');
 
+    const singleRenderLayer = parseRenderLayerFilter(args.renderLayer);
     const zr = args.zoomRegionMm;
     const hasZoom = Boolean(
       zr &&
@@ -1350,13 +1628,21 @@ export async function renderMacroPackColorPng(args: {
     );
     const rawZoomSpanMm = hasZoom ? Math.max(zr!.maxXMm - zr!.minXMm, zr!.maxYMm - zr!.minYMm) : Infinity;
     const isTightZoom = hasZoom && rawZoomSpanMm <= 40;
-    const showLocalCopper = args.includeLocalCopper ?? isTightZoom;
+    const showLocalCopper = args.includeLocalCopper ?? (isTightZoom || singleRenderLayer !== null);
     const showPassiveRefs = args.includePassiveRefs ?? isTightZoom;
 
-    // Classify per-block assembly sides and detect board-level double-sidedness
+    // Classify per-block assembly sides by physical mounting body (ignoring THT `kind === 'hole'` sub-rects)
     const blockSideTags: Array<'T' | 'B' | 'T+B'> = args.placedBlocks.map((pb) => {
-      const hasBot = pb.collisionRects.some((r) => r.layer === 2);
-      const hasTop = pb.collisionRects.some((r) => r.layer === undefined || r.layer === 1 || r.layer === 3 || r.layer === 12);
+      const hasBot =
+        pb.partsWorld.length > 0
+          ? pb.partsWorld.some((p) => p.layer === 2)
+          : pb.collisionRects.some((r) => r.kind !== 'hole' && r.layer === 2);
+      const hasTop =
+        pb.partsWorld.length > 0
+          ? pb.partsWorld.some((p) => p.layer !== 2)
+          : pb.collisionRects.some(
+              (r) => r.kind !== 'hole' && (r.layer === undefined || r.layer === 1 || r.layer === 3 || r.layer === 12),
+            );
       if (hasBot && hasTop) return 'T+B';
       if (hasBot) return 'B';
       return 'T';
@@ -1364,7 +1650,29 @@ export async function renderMacroPackColorPng(args: {
     const hasAnyTop = blockSideTags.some((s) => s === 'T' || s === 'T+B');
     const hasAnyBot = blockSideTags.some((s) => s === 'B' || s === 'T+B');
     const isDoubleSided = hasAnyTop && hasAnyBot;
-    const isDualPanel = isDoubleSided && !hasZoom;
+    const localInnerLayers = new Set<number>();
+    if (showLocalCopper) {
+      for (const pb of args.placedBlocks) {
+        for (const tr of pb.localTracksWorld ?? []) {
+          if (tr.layer >= 15 && tr.layer <= 44) localInnerLayers.add(tr.layer);
+        }
+      }
+    }
+    const macroLayers =
+      singleRenderLayer !== null
+        ? [singleRenderLayer]
+        : localInnerLayers.size > 0
+          ? sortCopperLayersStackup([
+              1,
+              ...localInnerLayers,
+              ...(hasAnyBot || args.placedBlocks.some((pb) => (pb.localTracksWorld ?? []).some((t) => t.layer === 2))
+                ? [2]
+                : []),
+            ])
+          : isDoubleSided && !hasZoom
+            ? [1, 2]
+            : [];
+    const isDualPanel = macroLayers.length > 1;
 
     // Build block legend entries
     const blockLegend: NonNullable<ColorBlockRenderResult['blockLegend']> = args.placedBlocks.map((pb, i) => {
@@ -1703,8 +2011,38 @@ export async function renderMacroPackColorPng(args: {
       ({ id, blockA, blockB, layer, overlapMm }) => ({ id, blockA, blockB, layer, overlapMm }),
     );
 
+    const showTitleBar = isDualPanel || singleRenderLayer !== null;
+    const macroGrid =
+      macroLayers.length > 0
+        ? buildSplitPanelGrid({
+            layers: macroLayers,
+            singleMode: singleRenderLayer !== null,
+            topOffsetPx: showTitleBar ? 74 : 50,
+            singlePlotH: isDualPanel ? 586 : 658,
+            rowPlotH: 440,
+            colGapPx: 64,
+            rowGapPx: 54,
+            leftMarginPx: 56,
+            rightMarginPx: 24,
+          })
+        : {
+            widthPx: 1040,
+            totalPlotsH: 658,
+            panels: [
+              {
+                layerId: null,
+                mode: 'all' as const,
+                plotLeft: 58,
+                plotTop: 50,
+                plotW: 1040 - 86,
+                plotH: 658,
+                title: '',
+                accent: '#1D4ED8',
+              },
+            ],
+          };
     // Measure dynamic multi-row bottom legend (ZERO truncation for all blocks & all labeled bundles!)
-    const widthPx = isDualPanel ? 1440 : 1040;
+    const widthPx = macroGrid.widthPx;
     const measureCtx = createCanvas(16, 16).getContext('2d');
     const blockRows = wrapBlockSwatchRows(
       measureCtx,
@@ -1755,11 +2093,10 @@ export async function renderMacroPackColorPng(args: {
       (collisionLines.length > 0 ? 4 + collisionLines.length * rowHText : 0) +
       10;
 
-    const plotTop = isDualPanel ? 74 : 50;
-    const plotH = isDualPanel ? 586 : 658;
+    const plotTop0 = showTitleBar ? 74 : 50;
     const legendTopGap = 14;
     const legendH = Math.max(isDualPanel ? 86 : 78, neededLegendH);
-    const heightPx = plotTop + plotH + legendTopGap + legendH;
+    const heightPx = plotTop0 + macroGrid.totalPlotsH + legendTopGap + legendH;
 
     const canvas = createCanvas(widthPx, heightPx);
     const ctx = canvas.getContext('2d');
@@ -1767,18 +2104,7 @@ export async function renderMacroPackColorPng(args: {
     ctx.fillStyle = '#E2E8F0';
     ctx.fillRect(0, 0, widthPx, heightPx);
 
-    const panels: Array<{
-      mode: 'all' | 'top' | 'bottom';
-      plotLeft: number;
-      plotW: number;
-      title?: string;
-      accent: string;
-    }> = isDualPanel
-      ? [
-          { mode: 'top', plotLeft: 56, plotW: 650, title: 'TOP (L1)', accent: '#1D4ED8' },
-          { mode: 'bottom', plotLeft: 770, plotW: 650, title: 'BOTTOM (L2 · Thru-View)', accent: '#6D28D9' },
-        ]
-      : [{ mode: 'all', plotLeft: 58, plotW: widthPx - 86, accent: '#1D4ED8' }];
+    const panels = macroGrid.panels;
 
     // Compute world viewport bounds (either tight zoom clamp or full board + placed blocks)
     let minX = args.boardBoundsNm.minXNm / 1e6;
@@ -1808,7 +2134,7 @@ export async function renderMacroPackColorPng(args: {
       maxY += pad;
     }
     const minSpan = hasZoom ? 2 : 10;
-    const scale = Math.min(panels[0].plotW / Math.max(minSpan, maxX - minX), plotH / Math.max(minSpan, maxY - minY));
+    const scale = Math.min(panels[0].plotW / Math.max(minSpan, maxX - minX), panels[0].plotH / Math.max(minSpan, maxY - minY));
     const cxMm = (minX + maxX) / 2;
     const cyMm = (minY + maxY) / 2;
 
@@ -1822,7 +2148,14 @@ export async function renderMacroPackColorPng(args: {
     const zoomTag = hasZoom && zr
       ? `MACRO ZOOM [${zr.minXMm.toFixed(1)}..${zr.maxXMm.toFixed(1)}, ${zr.minYMm.toFixed(1)}..${zr.maxYMm.toFixed(1)}mm]`
       : `MACRO PACK  Board ${bw.toFixed(1)}×${bh.toFixed(1)}mm`;
-    const dualTag = isDualPanel ? '  [DUAL-SIDE TOP/BOT]' : '';
+    const dualTag =
+      singleRenderLayer !== null
+        ? `  [SINGLE ${getCopperLayerMeta(singleRenderLayer).shortTitle}]`
+        : macroLayers.length > 2
+          ? `  [SPLIT ${macroLayers.map((l) => getCopperLayerMeta(l).code).join('+')}]`
+          : isDualPanel
+            ? '  [DUAL-SIDE TOP/BOT]'
+            : '';
     ctx.fillText(
       `${zoomTag}${dualTag}  Blocks=${args.placedBlocks.length}${args.headerNote ? `  | ${args.headerNote}` : ''}`,
       panels[0].plotLeft,
@@ -1845,19 +2178,22 @@ export async function renderMacroPackColorPng(args: {
     }
 
     const renderMacroPanel = (panel: (typeof panels)[number]) => {
-      const { mode, plotLeft, plotW } = panel;
+      const { plotLeft, plotTop, plotW, plotH, layerId } = panel;
+      const mode: 'all' | 'top' | 'bottom' | 'inner' =
+        layerId === null ? 'all' : layerId === 1 ? 'top' : layerId === 2 ? 'bottom' : 'inner';
       const plotRight = plotLeft + plotW;
       const plotBottom = plotTop + plotH;
       const toPxX = (xMm: number) => plotLeft + plotW / 2 + (xMm - cxMm) * scale;
       const toPxY = (yMm: number) => plotTop + plotH / 2 - (yMm - cyMm) * scale;
       const isRectActiveOnPanel = (layer?: number): boolean => {
         if (mode === 'all') return true;
+        if (mode === 'inner') return layer === 3 || layer === 12;
         if (layer === undefined || layer === 3 || layer === 12) return true;
         return mode === 'top' ? layer === 1 : layer === 2;
       };
 
-      if (panel.title) {
-        drawPanelTitleBar(ctx, plotLeft, 44, panel.title, panel.accent);
+      if (showTitleBar && panel.title) {
+        drawPanelTitleBar(ctx, plotLeft, plotTop - 28, panel.title, panel.accent);
       }
 
       // Outer drafting viewport
@@ -2074,19 +2410,20 @@ export async function renderMacroPackColorPng(args: {
             ctx.lineCap = 'round';
             ctx.lineJoin = 'round';
             const filteredTracks = localTracksWorld.filter((tr) => {
-              if (mode === 'all') return true;
-              if (tr.layer >= 15 && tr.layer <= 44) return true;
-              return mode === 'top' ? tr.layer === 1 : tr.layer === 2;
+              if (layerId !== null) return tr.layer === layerId;
+              return true;
             });
             const sortedTracks = [...filteredTracks].sort(
-              (a, b) => (a.layer === 2 ? 0 : 1) - (b.layer === 2 ? 0 : 1),
+              (a, b) => (a.layer === 2 ? 0 : a.layer === 1 ? 100 : a.layer) - (b.layer === 2 ? 0 : b.layer === 1 ? 100 : b.layer),
             );
             for (const tr of sortedTracks) {
               if (tr.pointsMm.length < 2) continue;
-              const isBot = tr.layer === 2;
-              ctx.strokeStyle = isBot ? '#2563EB' : '#DC2626';
-              ctx.globalAlpha = isBot ? (mode === 'bottom' ? 0.78 : 0.55) : 0.72;
+              const lMeta = getCopperLayerMeta(tr.layer);
+              ctx.strokeStyle = lMeta.color;
+              ctx.globalAlpha = tr.layer === 2 ? (mode === 'bottom' ? 0.82 : 0.62) : 0.8;
               ctx.lineWidth = Math.max(1.2, tr.widthMm * scale);
+              if (layerId === null && lMeta.dash.length > 0) ctx.setLineDash(lMeta.dash);
+              else ctx.setLineDash([]);
               ctx.beginPath();
               tr.pointsMm.forEach(([px, py], idx) => {
                 const x = toPxX(px);
@@ -2096,6 +2433,7 @@ export async function renderMacroPackColorPng(args: {
               });
               ctx.stroke();
             }
+            ctx.setLineDash([]);
             for (const v of localViasWorld) {
               const vx = toPxX(v.xMm);
               const vy = toPxY(v.yMm);
@@ -2118,6 +2456,7 @@ export async function renderMacroPackColorPng(args: {
 
       // 5. Purified bundled inter-block flylines (minor unlabeled links first, then top-16 labeled bundles)
       const bundleVisibleOnPanel = (b: PairBundleRecord): boolean => {
+        if (mode === 'inner') return false;
         if (mode !== 'bottom') return true;
         return blockSideTags[b.aIdx] !== 'T' || blockSideTags[b.bIdx] !== 'T';
       };
@@ -2335,6 +2674,8 @@ export async function renderMacroPackColorPng(args: {
       widthPx,
       heightPx,
       netLegend,
+      renderedLayers: macroLayers.length > 0 ? macroLayers : [1],
+      renderMode: singleRenderLayer !== null ? 'single_layer' : macroLayers.length > 1 ? 'split' : 'all',
       blockLegend,
       collisionLegend,
       ...(powerRailsSummary ? { powerRailsSummary } : {}),
@@ -2348,21 +2689,26 @@ export async function renderMacroPackColorPng(args: {
 /**
  * Render an In-Situ Regional Rework Sandbox (`place.rework_region`) preview PNG.
  * Shows the zoomed surgical window + 3.5 mm live exterior context:
- * - Frozen exterior parts & surviving exterior copper tracks in muted slate;
- * - Cyan dashed `reworkBox` perimeter + gold diamonds at Boundary Anchor Terminals (`E_out`);
+ * - Frozen exterior parts & surviving exterior copper tracks strictly filtered per copper layer;
+ * - Cyan dashed `reworkBox` perimeter + gold diamonds at per-layer Boundary Anchor Terminals (`E_out`);
  * - Movable rework parts in high-contrast Top/Bottom colors with scaled pads & RefDes;
- * - Newly routed tracks (real physical widths, Top solid / Bottom dashed-white-core) & vias;
- * - Fluorescent magenta dashed ratlines for any remaining unresolved connections & congestion hotspots.
- * Automatically renders side-by-side `TOP (L1) | BOTTOM (L2 · Thru-View)` when Bottom activity exists.
+ * - Newly routed tracks (real physical widths, strict per-layer isolation) + surviving & new vias;
+ * - Fluorescent magenta dashed ratlines for remaining unresolved connections & congestion hotspots.
+ * Automatically renders strict per-layer split panels (`TOP L1 / INNER1 L15 / INNER2 L16 / BOTTOM L2`, 2-col grid)
+ * so inner layers NEVER bleed onto TOP/BOTTOM, OR renders a single requested copper layer when `renderLayer` is set.
  */
 export async function renderRegionReworkPng(args: {
   visual: RegionReworkVisualPayload;
   headerNote?: string;
+  /** Optional single-layer filter (`1=Top, 2=Bottom, 15..20=Inner1..Inner6`); omit for default multi-layer split-panel. */
+  renderLayer?: number | null;
 }): Promise<ColorBlockRenderResult | null> {
   try {
     const { createCanvas } = await import('@napi-rs/canvas');
     const { visual } = args;
     const { virtualScene, reworkBoxNm, movableRefKeys, boundaryAnchors, addedTracks, addedVias, unresolvedRatlines, hotspots } = visual;
+
+    const singleRenderLayer = parseRenderLayerFilter(args.renderLayer);
 
     // Viewport: reworkBox + 3.5 mm real neighbor context, clamped softly to board + 1.5 mm
     const apronNm = 3_500_000;
@@ -2384,11 +2730,37 @@ export async function renderRegionReworkPng(args: {
       b.minXNm <= viewBoxNm.maxXNm &&
       b.maxYNm >= viewBoxNm.minYNm &&
       b.minYNm <= viewBoxNm.maxYNm;
+    const segHitsView = (axNm: number, ayNm: number, bxNm: number, byNm: number) =>
+      Math.max(axNm, bxNm) >= viewBoxNm.minXNm &&
+      Math.min(axNm, bxNm) <= viewBoxNm.maxXNm &&
+      Math.max(ayNm, byNm) >= viewBoxNm.minYNm &&
+      Math.min(ayNm, byNm) <= viewBoxNm.maxYNm;
 
     const visibleParts = virtualScene.parts.filter((p) => boxHit(p.bounds) && (p.addIntoBom !== false || p.pins.length > 0));
-    const hasBottomParts = visibleParts.some((p) => p.layer === 2 && movableRefKeys.has(normalizeRefKey(p.ref)));
-    const hasBottomNewTracks = addedTracks.some((t) => t.layer === 2);
-    const isDualPanel = hasBottomParts || hasBottomNewTracks;
+    const visibleExteriorTracks = (virtualScene.tracks ?? []).filter((tr) =>
+      segHitsView(tr.a.xNm, tr.a.yNm, tr.b.xNm, tr.b.yNm),
+    );
+    const visibleExteriorVias = (virtualScene.vias ?? []).filter(
+      (v) =>
+        v.xNm >= viewBoxNm.minXNm &&
+        v.xNm <= viewBoxNm.maxXNm &&
+        v.yNm >= viewBoxNm.minYNm &&
+        v.yNm <= viewBoxNm.maxYNm,
+    );
+
+    // Collect every active copper layer in viewport (Top=1, Inner1..6=15..20, Bottom=2) for default split-panel rendering!
+    const activeLayerSet = new Set<number>();
+    if (visibleParts.some((p) => p.layer !== 2)) activeLayerSet.add(1);
+    if (visibleParts.some((p) => p.layer === 2 && movableRefKeys.has(normalizeRefKey(p.ref)))) activeLayerSet.add(2);
+    for (const tr of addedTracks) activeLayerSet.add(tr.layer);
+    for (const tr of visibleExteriorTracks) activeLayerSet.add(tr.layer);
+    for (const anc of boundaryAnchors) activeLayerSet.add(anc.layer);
+    for (const h of hotspots) activeLayerSet.add(h.layer);
+    if (activeLayerSet.size === 0) activeLayerSet.add(1);
+
+    const renderedLayers =
+      singleRenderLayer !== null ? [singleRenderLayer] : sortCopperLayersStackup(activeLayerSet);
+    const isMultiPanel = renderedLayers.length > 1;
 
     // Assign discrete semantic colors to active nets
     const activeNetSet = new Set<string>();
@@ -2406,7 +2778,18 @@ export async function renderRegionReworkPng(args: {
       netLegend.push({ id: i + 1, net: activeNets[i].net, category: style.label, color: style.color });
     }
 
-    const widthPx = isDualPanel ? 1440 : 960;
+    const grid = buildSplitPanelGrid({
+      layers: renderedLayers,
+      singleMode: singleRenderLayer !== null,
+      topOffsetPx: 74,
+      singlePlotH: isMultiPanel ? 560 : 620,
+      rowPlotH: 430,
+      colGapPx: 64,
+      rowGapPx: 54,
+      leftMarginPx: 56,
+      rightMarginPx: 24,
+    });
+    const widthPx = grid.widthPx;
     const measureCtx = createCanvas(16, 16).getContext('2d');
     const netLines =
       netLegend.length > 0
@@ -2419,11 +2802,10 @@ export async function renderRegionReworkPng(args: {
           )
         : ['Rework Nets: (geometry-only / no signal tracks)'];
 
-    const plotTop = isDualPanel ? 74 : 50;
-    const plotH = isDualPanel ? 580 : 620;
+    const plotTop0 = 74;
     const legendTopGap = 14;
-    const legendH = Math.max(82, 34 + netLines.length * 18 + (visual.collisionErrors.length > 0 ? 22 : 0));
-    const heightPx = plotTop + plotH + legendTopGap + legendH;
+    const legendH = Math.max(88, 38 + netLines.length * 18 + (visual.collisionErrors.length > 0 ? 22 : 0));
+    const heightPx = plotTop0 + grid.totalPlotsH + legendTopGap + legendH;
 
     const canvas = createCanvas(widthPx, heightPx);
     const ctx = canvas.getContext('2d');
@@ -2435,36 +2817,34 @@ export async function renderRegionReworkPng(args: {
     ctx.font = 'bold 14px sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    const header =
+    const layerHeaderTag =
+      singleRenderLayer !== null
+        ? `Single Layer: ${getCopperLayerMeta(singleRenderLayer).shortTitle}`
+        : `Layers(${renderedLayers.length}): ${renderedLayers.map((l) => getCopperLayerMeta(l).code).join(' | ')}`;
+    const baseHeader =
       args.headerNote ??
       `In-Situ Rework Sandbox | Box (${(reworkBoxNm.minXNm / 1e6).toFixed(1)},${(reworkBoxNm.minYNm / 1e6).toFixed(1)})..(${(reworkBoxNm.maxXNm / 1e6).toFixed(1)},${(reworkBoxNm.maxYNm / 1e6).toFixed(1)}) mm | Unresolved: ${unresolvedRatlines.length}`;
-    ctx.fillText(header, 16, 20);
+    ctx.fillText(`${baseHeader} | ${layerHeaderTag}`, 16, 20);
 
-    const panels: Array<{ mode: 'top' | 'bottom' | 'single'; left: number; w: number; title: string; accent: string }> =
-      isDualPanel
-        ? [
-            { mode: 'top', left: 56, w: Math.floor((widthPx - 56 - 24 - 64) / 2), title: 'TOP (L1 · Active)', accent: '#1D4ED8' },
-            { mode: 'bottom', left: 56 + Math.floor((widthPx - 56 - 24 - 64) / 2) + 64, w: Math.floor((widthPx - 56 - 24 - 64) / 2), title: 'BOTTOM (L2 · Thru-View)', accent: '#7E22CE' },
-          ]
-        : [{ mode: 'single', left: 56, w: widthPx - 56 - 24, title: 'IN-SITU REWORK (ALL LAYERS)', accent: '#0284C7' }];
+    for (const panel of grid.panels) {
+      const layerId = panel.layerId ?? 1;
+      const lMeta = getCopperLayerMeta(layerId);
+      const isInnerPanel = lMeta.isInner;
+      drawPanelTitleBar(ctx, panel.plotLeft, panel.plotTop - 26, panel.title, panel.accent);
 
-    for (const panel of panels) {
-      if (isDualPanel) {
-        drawPanelTitleBar(ctx, panel.left, plotTop - 22, panel.title, panel.accent);
-      }
-      const scale = Math.min((panel.w - 16) / spanX, (plotH - 16) / spanY);
+      const scale = Math.min((panel.plotW - 16) / spanX, (panel.plotH - 16) / spanY);
       const drawW = spanX * scale;
       const drawH = spanY * scale;
-      const offX = panel.left + (panel.w - drawW) * 0.5;
-      const offY = plotTop + (plotH - drawH) * 0.5;
+      const offX = panel.plotLeft + (panel.plotW - drawW) * 0.5;
+      const offY = panel.plotTop + (panel.plotH - drawH) * 0.5;
       const toPxX = (xMm: number) => offX + (xMm - viewMinX) * scale;
       const toPxY = (yMm: number) => offY + (viewMaxY - yMm) * scale;
 
       ctx.save();
       ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(panel.left, plotTop, panel.w, plotH);
+      ctx.fillRect(panel.plotLeft, panel.plotTop, panel.plotW, panel.plotH);
       ctx.beginPath();
-      ctx.rect(panel.left, plotTop, panel.w, plotH);
+      ctx.rect(panel.plotLeft, panel.plotTop, panel.plotW, panel.plotH);
       ctx.clip();
 
       // 1. Board outline
@@ -2484,15 +2864,14 @@ export async function renderRegionReworkPng(args: {
       } else {
         const bx = toPxX(virtualScene.board.minXNm / 1e6);
         const by = toPxY(virtualScene.board.maxYNm / 1e6);
-        const bw = (virtualScene.board.maxXNm - virtualScene.board.minXNm) / 1e6 * scale;
-        const bh = (virtualScene.board.maxYNm - virtualScene.board.minYNm) / 1e6 * scale;
+        const bw = ((virtualScene.board.maxXNm - virtualScene.board.minXNm) / 1e6) * scale;
+        const bh = ((virtualScene.board.maxYNm - virtualScene.board.minYNm) / 1e6) * scale;
         ctx.strokeRect(bx, by, bw, bh);
       }
 
-      // 2. Congestion hotspots (soft amber-rose wash)
+      // 2. Congestion hotspots (strictly filtered to this panel's copper layer!)
       for (const h of hotspots) {
-        if (panel.mode === 'top' && h.layer === 2) continue;
-        if (panel.mode === 'bottom' && h.layer === 1) continue;
+        if (h.layer !== layerId) continue;
         const hx = toPxX(h.boundsNm.minXNm / 1e6);
         const hy = toPxY(h.boundsNm.maxYNm / 1e6);
         const hw = Math.max(8, ((h.boundsNm.maxXNm - h.boundsNm.minXNm) / 1e6) * scale);
@@ -2500,19 +2879,18 @@ export async function renderRegionReworkPng(args: {
         drawHatchedRect(ctx, hx, hy, hw, hh, 'rgba(255,0,110,0.12)', 'rgba(255,0,110,0.45)', '#FF006E', widthPx, heightPx);
       }
 
-      // 3. Frozen exterior surviving tracks (muted slate/blue)
-      for (const tr of virtualScene.tracks ?? []) {
-        if (panel.mode === 'top' && tr.layer === 2) continue;
-        if (panel.mode === 'bottom' && tr.layer === 1) continue;
+      // 3. Frozen exterior surviving tracks (strictly filtered to `tr.layer === layerId`!)
+      for (const tr of visibleExteriorTracks) {
+        if (tr.layer !== layerId) continue;
         const ax = toPxX(tr.a.xNm / 1e6);
         const ay = toPxY(tr.a.yNm / 1e6);
         const bx = toPxX(tr.b.xNm / 1e6);
         const by = toPxY(tr.b.yNm / 1e6);
         ctx.save();
-        ctx.strokeStyle = tr.layer === 2 ? 'rgba(99,102,241,0.38)' : 'rgba(100,116,139,0.45)';
+        ctx.strokeStyle = lMeta.mutedColor;
         ctx.lineWidth = Math.max(1.2, (tr.widthNm / 1e6) * scale);
         ctx.lineCap = 'round';
-        if (tr.layer === 2) ctx.setLineDash([4, 3]);
+        if (lMeta.dash.length > 0) ctx.setLineDash(lMeta.dash);
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.lineTo(bx, by);
@@ -2520,13 +2898,11 @@ export async function renderRegionReworkPng(args: {
         ctx.restore();
       }
 
-      // 4. Parts (frozen exterior muted gray; movable rework parts vivid Top/Bottom)
+      // 4. Parts (on inner panels draw faint ghost bodies + THT pads only; on outer panels draw active-side vivid + opp-side faint)
       for (const part of visibleParts) {
         const isMovable = movableRefKeys.has(normalizeRefKey(part.ref));
         const isOnActiveSide =
-          panel.mode === 'single' ||
-          (panel.mode === 'top' && part.layer !== 2) ||
-          (panel.mode === 'bottom' && part.layer === 2);
+          !isInnerPanel && ((layerId === 1 && part.layer !== 2) || (layerId === 2 && part.layer === 2));
         const px = toPxX(part.bounds.minXNm / 1e6);
         const py = toPxY(part.bounds.maxYNm / 1e6);
         const pw = Math.max(4, ((part.bounds.maxXNm - part.bounds.minXNm) / 1e6) * scale);
@@ -2534,12 +2910,12 @@ export async function renderRegionReworkPng(args: {
 
         ctx.save();
         if (!isMovable) {
-          ctx.fillStyle = isOnActiveSide ? 'rgba(148,163,184,0.22)' : 'rgba(148,163,184,0.08)';
-          ctx.strokeStyle = '#64748B';
-          ctx.lineWidth = 1.2;
+          ctx.fillStyle = isOnActiveSide ? 'rgba(148,163,184,0.22)' : 'rgba(148,163,184,0.07)';
+          ctx.strokeStyle = isInnerPanel ? '#CBD5E1' : '#64748B';
+          ctx.lineWidth = isInnerPanel ? 0.9 : 1.2;
           ctx.setLineDash([4, 3]);
         } else if (!isOnActiveSide) {
-          ctx.fillStyle = 'rgba(148,163,184,0.10)';
+          ctx.fillStyle = 'rgba(148,163,184,0.08)';
           ctx.strokeStyle = '#94A3B8';
           ctx.lineWidth = 1.0;
           ctx.setLineDash([3, 3]);
@@ -2561,14 +2937,10 @@ export async function renderRegionReworkPng(args: {
         ctx.strokeRect(px, py, pw, ph);
         ctx.restore();
 
-        // Pads
+        // Pads: strictly this panel's layer or through-hole (12 / 3)
         for (const pin of part.pins) {
-          const pinActive =
-            panel.mode === 'single' ||
-            pin.layer === 12 ||
-            pin.layer === 3 ||
-            (panel.mode === 'top' && pin.layer !== 2) ||
-            (panel.mode === 'bottom' && pin.layer === 2);
+          const isThru = pin.layer === 12 || pin.layer === 3 || Boolean(pin.holeWidthNm && pin.holeWidthNm > 0);
+          const pinActive = isThru || (!isInnerPanel && ((layerId === 1 && pin.layer !== 2) || (layerId === 2 && pin.layer === 2)));
           if (!pinActive) continue;
           const bx = toPxX(pin.bounds.minXNm / 1e6);
           const by = toPxY(pin.bounds.maxYNm / 1e6);
@@ -2583,24 +2955,23 @@ export async function renderRegionReworkPng(args: {
         }
 
         // RefDes label
-        if (isOnActiveSide) {
+        if (isOnActiveSide || (isInnerPanel && isMovable)) {
           drawHaloText(
             ctx,
             part.ref,
             px + pw * 0.5,
             py + ph * 0.5,
-            isMovable ? 'bold 11px sans-serif' : '10px sans-serif',
-            isMovable ? '#0F172A' : '#475569',
-            3,
+            isInnerPanel ? '10px sans-serif' : isMovable ? 'bold 11px sans-serif' : '10px sans-serif',
+            isInnerPanel ? '#64748B' : isMovable ? '#0F172A' : '#475569',
+            isInnerPanel ? 2 : 3,
           );
         }
       }
 
-      // 5. Newly routed tracks
+      // 5. Newly routed tracks (strictly `tr.layer === layerId`!)
       for (const tr of addedTracks) {
-        if (panel.mode === 'top' && tr.layer === 2) continue;
-        if (panel.mode === 'bottom' && tr.layer === 1) continue;
-        const color = netColorByName.get(tr.net) ?? (tr.layer === 2 ? '#2563EB' : '#DC2626');
+        if (tr.layer !== layerId) continue;
+        const color = netColorByName.get(tr.net) ?? lMeta.color;
         const lw = Math.max(1.8, tr.widthMm * scale);
         ctx.save();
         ctx.strokeStyle = color;
@@ -2614,16 +2985,34 @@ export async function renderRegionReworkPng(args: {
           else ctx.lineTo(toPxX(x), toPxY(y));
         }
         ctx.stroke();
-        if (tr.layer === 2) {
-          ctx.strokeStyle = '#FFFFFF';
-          ctx.lineWidth = Math.max(1, lw * 0.35);
-          ctx.setLineDash([4, 4]);
+        if (lMeta.coreColor) {
+          ctx.strokeStyle = lMeta.coreColor;
+          ctx.lineWidth = Math.max(1, lw * 0.3);
+          ctx.setLineDash(lMeta.dash.length > 0 ? lMeta.dash : [4, 4]);
           ctx.stroke();
         }
         ctx.restore();
       }
 
-      // 6. Vias (surviving + newly added)
+      // 6a. Surviving exterior vias (muted slate ring so inner-layer stubs always show their via anchors!)
+      for (const via of visibleExteriorVias) {
+        const vx = toPxX(via.xNm / 1e6);
+        const vy = toPxY(via.yNm / 1e6);
+        const rOuter = Math.max(2.6, ((via.diameterNm / 1e6) * 0.5) * scale);
+        const rInner = Math.max(1.1, ((via.holeNm / 1e6) * 0.5) * scale);
+        ctx.save();
+        ctx.fillStyle = 'rgba(100,116,139,0.75)';
+        ctx.beginPath();
+        ctx.arc(vx, vy, rOuter, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(vx, vy, rInner, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // 6b. Newly added vias (vivid amber ring with dark drill hole)
       for (const via of addedVias) {
         const vx = toPxX(via.xMm);
         const vy = toPxY(via.yMm);
@@ -2641,7 +3030,7 @@ export async function renderRegionReworkPng(args: {
         ctx.restore();
       }
 
-      // 7. ReworkBox dashed cyan perimeter + gold Boundary Anchor diamonds
+      // 7. ReworkBox dashed cyan perimeter + gold Boundary Anchor diamonds (strictly `anc.layer === layerId`!)
       ctx.save();
       ctx.strokeStyle = '#0284C7';
       ctx.lineWidth = 2.0;
@@ -2654,8 +3043,7 @@ export async function renderRegionReworkPng(args: {
       ctx.restore();
 
       for (const anc of boundaryAnchors) {
-        if (panel.mode === 'top' && anc.layer === 2) continue;
-        if (panel.mode === 'bottom' && anc.layer === 1) continue;
+        if (anc.layer !== layerId) continue;
         const ax = toPxX(anc.pt.xNm / 1e6);
         const ay = toPxY(anc.pt.yNm / 1e6);
         ctx.save();
@@ -2673,21 +3061,23 @@ export async function renderRegionReworkPng(args: {
         ctx.restore();
       }
 
-      // 8. Remaining unresolved ratlines (fluorescent magenta dashed)
-      for (const ur of unresolvedRatlines) {
-        ctx.save();
-        ctx.strokeStyle = '#FF006E';
-        ctx.lineWidth = 2.2;
-        ctx.setLineDash([6, 4]);
-        ctx.beginPath();
-        ctx.moveTo(toPxX(ur.fromPt.xNm / 1e6), toPxY(ur.fromPt.yNm / 1e6));
-        ctx.lineTo(toPxX(ur.toPt.xNm / 1e6), toPxY(ur.toPt.yNm / 1e6));
-        ctx.stroke();
-        ctx.restore();
+      // 8. Remaining unresolved ratlines (magenta dashed — outer panels or single-layer mode)
+      if (!isInnerPanel || singleRenderLayer !== null) {
+        for (const ur of unresolvedRatlines) {
+          ctx.save();
+          ctx.strokeStyle = '#FF006E';
+          ctx.lineWidth = 2.2;
+          ctx.setLineDash([6, 4]);
+          ctx.beginPath();
+          ctx.moveTo(toPxX(ur.fromPt.xNm / 1e6), toPxY(ur.fromPt.yNm / 1e6));
+          ctx.lineTo(toPxX(ur.toPt.xNm / 1e6), toPxY(ur.toPt.yNm / 1e6));
+          ctx.stroke();
+          ctx.restore();
+        }
       }
 
       ctx.restore();
-      drawRulers(ctx, panel.left, plotTop, panel.w, plotH, viewMinX, viewMaxX, viewMinY, viewMaxY, toPxX, toPxY);
+      drawRulers(ctx, panel.plotLeft, panel.plotTop, panel.plotW, panel.plotH, viewMinX, viewMaxX, viewMinY, viewMaxY, toPxX, toPxY);
     }
 
     // Bottom legend
@@ -2705,7 +3095,7 @@ export async function renderRegionReworkPng(args: {
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillText(
-      'Legend: Dashed Cyan = Rework Box | Gold Diamond = Boundary Anchor | Gray = Frozen Exterior | Magenta Dashed = Unresolved Ratline',
+      `Legend: Strict Per-Layer Split (${renderedLayers.map((l) => getCopperLayerMeta(l).shortTitle).join(' / ')}) | Dashed Cyan = Rework Box | Gold Diamond = Layer Anchor | Magenta Dashed = Unresolved`,
       18,
       legendY0 + 16,
     );
@@ -2725,9 +3115,460 @@ export async function renderRegionReworkPng(args: {
       widthPx,
       heightPx,
       netLegend,
+      renderedLayers,
+      renderMode: singleRenderLayer !== null ? 'single_layer' : isMultiPanel ? 'split' : 'all',
     };
   } catch (err) {
     console.warn('[blockVisualRenderer] renderRegionReworkPng failed:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+/**
+ * Dedicated Read-Only Multi-Layer Split-Panel & Single-Layer Copper Inspector (`analyze.render_layer`).
+ *
+ * Default: renders every active copper layer in physical stackup order (`L1, L15..L20, L2`) in a crisp
+ * 2-column split grid with strict per-layer isolation.
+ * Single-layer mode (`renderLayer: 1 | 2 | 15..20`): renders ONLY the requested copper layer at high resolution.
+ */
+export async function renderCopperLayerViewPng(args: {
+  scene: Scene;
+  /** Optional single-layer filter (`1=Top, 2=Bottom, 15..20=Inner1..Inner6`); omit for default multi-layer split-panel. */
+  renderLayer?: number | null;
+  /** Optional explicit layer list for split mode (e.g. `[15, 16]` to compare inner layers side-by-side). */
+  layers?: number[];
+  /** Optional viewport crop `[minXMm, minYMm, maxXMm, maxYMm]`. */
+  bboxMm?: [number, number, number, number];
+  /** Optional focus component refs (auto-computes padded viewport & highlights them). */
+  refs?: string[];
+  /** Optional highlighted nets (rendered vivid with pill badges; other nets muted). */
+  nets?: string[];
+  /** Show GND pours/fills as translucent tint on their owning copper layer (default: true). */
+  includePours?: boolean;
+  headerNote?: string;
+}): Promise<ColorBlockRenderResult | null> {
+  try {
+    const { createCanvas } = await import('@napi-rs/canvas');
+    const { scene } = args;
+    const singleRenderLayer = parseRenderLayerFilter(args.renderLayer);
+    const focusRefKeys = new Set((args.refs ?? []).map((r) => normalizeRefKey(r)).filter(Boolean));
+    const focusNetKeys = new Set((args.nets ?? []).map((n) => n.trim().toUpperCase()).filter(Boolean));
+    const includePours = args.includePours !== false;
+
+    // 1. Resolve viewport in mm
+    let viewMinX = scene.board.minXNm / 1e6;
+    let viewMaxX = scene.board.maxXNm / 1e6;
+    let viewMinY = scene.board.minYNm / 1e6;
+    let viewMaxY = scene.board.maxYNm / 1e6;
+    if (args.bboxMm && args.bboxMm.length === 4 && args.bboxMm.every(Number.isFinite)) {
+      viewMinX = Math.min(args.bboxMm[0], args.bboxMm[2]);
+      viewMaxX = Math.max(args.bboxMm[0], args.bboxMm[2]);
+      viewMinY = Math.min(args.bboxMm[1], args.bboxMm[3]);
+      viewMaxY = Math.max(args.bboxMm[1], args.bboxMm[3]);
+    } else if (focusRefKeys.size > 0 || focusNetKeys.size > 0) {
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      for (const p of scene.parts) {
+        const hitRef = focusRefKeys.has(normalizeRefKey(p.ref));
+        const hitNet =
+          focusNetKeys.size > 0 && p.pins.some((pin) => focusNetKeys.has((pin.net ?? '').trim().toUpperCase()));
+        if (!hitRef && !hitNet) continue;
+        x0 = Math.min(x0, p.bounds.minXNm / 1e6);
+        y0 = Math.min(y0, p.bounds.minYNm / 1e6);
+        x1 = Math.max(x1, p.bounds.maxXNm / 1e6);
+        y1 = Math.max(y1, p.bounds.maxYNm / 1e6);
+      }
+      if (focusNetKeys.size > 0) {
+        for (const tr of scene.tracks ?? []) {
+          if (!focusNetKeys.has((tr.net ?? '').trim().toUpperCase())) continue;
+          x0 = Math.min(x0, tr.a.xNm / 1e6, tr.b.xNm / 1e6);
+          y0 = Math.min(y0, tr.a.yNm / 1e6, tr.b.yNm / 1e6);
+          x1 = Math.max(x1, tr.a.xNm / 1e6, tr.b.xNm / 1e6);
+          y1 = Math.max(y1, tr.a.yNm / 1e6, tr.b.yNm / 1e6);
+        }
+      }
+      if (Number.isFinite(x0) && Number.isFinite(x1)) {
+        const pad = Math.max(3.5, Math.max(x1 - x0, y1 - y0) * 0.14);
+        viewMinX = Math.max(scene.board.minXNm / 1e6 - 2, x0 - pad);
+        viewMaxX = Math.min(scene.board.maxXNm / 1e6 + 2, x1 + pad);
+        viewMinY = Math.max(scene.board.minYNm / 1e6 - 2, y0 - pad);
+        viewMaxY = Math.min(scene.board.maxYNm / 1e6 + 2, y1 + pad);
+      }
+    } else {
+      const pad = Math.max(2, Math.max(viewMaxX - viewMinX, viewMaxY - viewMinY) * 0.04);
+      viewMinX -= pad;
+      viewMaxX += pad;
+      viewMinY -= pad;
+      viewMaxY += pad;
+    }
+
+    const spanX = Math.max(4, viewMaxX - viewMinX);
+    const spanY = Math.max(4, viewMaxY - viewMinY);
+    const viewBoxNm: BoundsNm = {
+      minXNm: Math.round(viewMinX * 1e6),
+      minYNm: Math.round(viewMinY * 1e6),
+      maxXNm: Math.round(viewMaxX * 1e6),
+      maxYNm: Math.round(viewMaxY * 1e6),
+    };
+    const boxHit = (b: BoundsNm) =>
+      b.maxXNm >= viewBoxNm.minXNm &&
+      b.minXNm <= viewBoxNm.maxXNm &&
+      b.maxYNm >= viewBoxNm.minYNm &&
+      b.minYNm <= viewBoxNm.maxYNm;
+    const segHit = (ax: number, ay: number, bx: number, by: number) =>
+      Math.max(ax, bx) >= viewBoxNm.minXNm &&
+      Math.min(ax, bx) <= viewBoxNm.maxXNm &&
+      Math.max(ay, by) >= viewBoxNm.minYNm &&
+      Math.min(ay, by) <= viewBoxNm.maxYNm;
+
+    const visibleParts = scene.parts.filter((p) => boxHit(p.bounds) && (p.addIntoBom !== false || p.pins.length > 0));
+    const visibleTracks = (scene.tracks ?? []).filter((t) => segHit(t.a.xNm, t.a.yNm, t.b.xNm, t.b.yNm));
+    const visibleVias = (scene.vias ?? []).filter(
+      (v) =>
+        v.xNm >= viewBoxNm.minXNm &&
+        v.xNm <= viewBoxNm.maxXNm &&
+        v.yNm >= viewBoxNm.minYNm &&
+        v.yNm <= viewBoxNm.maxYNm,
+    );
+    const visiblePours = includePours
+      ? (scene.pours ?? []).filter((p) => boxHit(p.bounds))
+      : [];
+
+    // 2. Resolve copper layers to render
+    let renderedLayers: number[];
+    if (singleRenderLayer !== null) {
+      renderedLayers = [singleRenderLayer];
+    } else if (Array.isArray(args.layers) && args.layers.length > 0) {
+      renderedLayers = sortCopperLayersStackup(args.layers);
+    } else {
+      const layerSet = new Set<number>();
+      for (const l of (scene.copperLayers ?? []) as ReadonlyArray<number | { id: number }>) {
+        const lid = typeof l === 'number' ? l : l && typeof l.id === 'number' ? l.id : NaN;
+        if (Number.isFinite(lid)) layerSet.add(lid);
+      }
+      for (const t of visibleTracks) layerSet.add(t.layer);
+      for (const p of visiblePours) layerSet.add(p.layer);
+      if (layerSet.size === 0) {
+        layerSet.add(1);
+        layerSet.add(2);
+      }
+      renderedLayers = sortCopperLayersStackup(layerSet);
+    }
+    if (renderedLayers.length === 0) renderedLayers = [1];
+
+    // 3. Semantic colors for highlighted / top active nets
+    const netCountMap = new Map<string, number>();
+    for (const tr of visibleTracks) {
+      const n = (tr.net ?? '').trim();
+      if (!n || isGndNet(n)) continue;
+      if (focusNetKeys.size > 0 && !focusNetKeys.has(n.toUpperCase())) continue;
+      netCountMap.set(n, (netCountMap.get(n) ?? 0) + 1);
+    }
+    if (focusNetKeys.size > 0) {
+      for (const n of args.nets ?? []) {
+        const clean = n.trim();
+        if (clean && !netCountMap.has(clean)) netCountMap.set(clean, 0);
+      }
+    }
+    const topNets = [...netCountMap.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 20);
+    const netColorByUpper = new Map<string, { id: number; color: string }>();
+    const netLegend: ColorBlockRenderResult['netLegend'] = [];
+    for (let i = 0; i < topNets.length; i++) {
+      const [net] = topNets[i];
+      const cat = classifyNetCategory(net);
+      const style = NET_CATEGORY_STYLE[cat];
+      netColorByUpper.set(net.toUpperCase(), { id: i + 1, color: style.color });
+      netLegend.push({ id: i + 1, net, category: style.label, color: style.color });
+    }
+
+    const isMultiPanel = renderedLayers.length > 1;
+    const grid = buildSplitPanelGrid({
+      layers: renderedLayers,
+      singleMode: singleRenderLayer !== null,
+      topOffsetPx: 74,
+      singlePlotH: isMultiPanel ? 560 : 640,
+      rowPlotH: 430,
+      colGapPx: 64,
+      rowGapPx: 54,
+      leftMarginPx: 56,
+      rightMarginPx: 24,
+    });
+    const widthPx = grid.widthPx;
+    const measureCtx = createCanvas(16, 16).getContext('2d');
+    const netLines =
+      netLegend.length > 0
+        ? wrapLegendTokens(
+            measureCtx,
+            focusNetKeys.size > 0 ? 'Focus Nets:' : 'Top Nets:',
+            netLegend.map((n) => `${n.id}:${n.net}`),
+            widthPx - 36,
+            '12px sans-serif',
+          )
+        : ['Nets: (no signal tracks in viewport)'];
+
+    const plotTop0 = 74;
+    const legendTopGap = 14;
+    const legendH = Math.max(82, 38 + netLines.length * 18);
+    const heightPx = plotTop0 + grid.totalPlotsH + legendTopGap + legendH;
+
+    const canvas = createCanvas(widthPx, heightPx);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, 0, widthPx, heightPx);
+
+    // Header
+    ctx.fillStyle = '#0F172A';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const layerTag =
+      singleRenderLayer !== null
+        ? `SINGLE LAYER ${getCopperLayerMeta(singleRenderLayer).shortTitle}`
+        : `SPLIT LAYERS (${renderedLayers.map((l) => getCopperLayerMeta(l).code).join(' | ')})`;
+    const headerText =
+      args.headerNote ??
+      `PCB COPPER VIEW | ${layerTag} | Viewport (${viewMinX.toFixed(1)},${viewMinY.toFixed(1)})..(${viewMaxX.toFixed(1)},${viewMaxY.toFixed(1)}) mm | Tracks:${visibleTracks.length} Vias:${visibleVias.length}`;
+    ctx.fillText(headerText, 16, 20);
+
+    for (const panel of grid.panels) {
+      const layerId = panel.layerId ?? 1;
+      const lMeta = getCopperLayerMeta(layerId);
+      const isInnerPanel = lMeta.isInner;
+      const layerTracks = visibleTracks.filter((t) => t.layer === layerId);
+      drawPanelTitleBar(
+        ctx,
+        panel.plotLeft,
+        panel.plotTop - 26,
+        `${panel.title}  [${layerTracks.length} segs]`,
+        panel.accent,
+      );
+
+      const scale = Math.min((panel.plotW - 16) / spanX, (panel.plotH - 16) / spanY);
+      const drawW = spanX * scale;
+      const drawH = spanY * scale;
+      const offX = panel.plotLeft + (panel.plotW - drawW) * 0.5;
+      const offY = panel.plotTop + (panel.plotH - drawH) * 0.5;
+      const toPxX = (xMm: number) => offX + (xMm - viewMinX) * scale;
+      const toPxY = (yMm: number) => offY + (viewMaxY - yMm) * scale;
+
+      ctx.save();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(panel.plotLeft, panel.plotTop, panel.plotW, panel.plotH);
+      ctx.beginPath();
+      ctx.rect(panel.plotLeft, panel.plotTop, panel.plotW, panel.plotH);
+      ctx.clip();
+
+      // 1. Board outline
+      ctx.strokeStyle = '#9333EA';
+      ctx.lineWidth = 2.0;
+      if (scene.boardPolygon && scene.boardPolygon.length >= 3) {
+        ctx.beginPath();
+        scene.boardPolygon.forEach((p, idx) => {
+          const px = toPxX(p.xNm / 1e6);
+          const py = toPxY(p.yNm / 1e6);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.stroke();
+      } else {
+        ctx.strokeRect(
+          toPxX(scene.board.minXNm / 1e6),
+          toPxY(scene.board.maxYNm / 1e6),
+          ((scene.board.maxXNm - scene.board.minXNm) / 1e6) * scale,
+          ((scene.board.maxYNm - scene.board.minYNm) / 1e6) * scale,
+        );
+      }
+
+      // 2. Translucent copper pours on this exact layer
+      for (const pour of visiblePours) {
+        if (pour.layer !== layerId) continue;
+        ctx.save();
+        ctx.fillStyle = lMeta.isInner ? 'rgba(217,119,6,0.09)' : layerId === 2 ? 'rgba(37,99,235,0.08)' : 'rgba(220,38,38,0.08)';
+        ctx.strokeStyle = lMeta.mutedColor;
+        ctx.lineWidth = 1.0;
+        const rx = toPxX(pour.bounds.minXNm / 1e6);
+        const ry = toPxY(pour.bounds.maxYNm / 1e6);
+        const rw = ((pour.bounds.maxXNm - pour.bounds.minXNm) / 1e6) * scale;
+        const rh = ((pour.bounds.maxYNm - pour.bounds.minYNm) / 1e6) * scale;
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.strokeRect(rx, ry, rw, rh);
+        ctx.restore();
+      }
+
+      // 3. Parts & pads (strict layer visibility)
+      const showRefLabels = visibleParts.length <= 45;
+      for (const part of visibleParts) {
+        const isFocusPart = focusRefKeys.has(normalizeRefKey(part.ref));
+        const isOnActiveSide =
+          !isInnerPanel && ((layerId === 1 && part.layer !== 2) || (layerId === 2 && part.layer === 2));
+        const px = toPxX(part.bounds.minXNm / 1e6);
+        const py = toPxY(part.bounds.maxYNm / 1e6);
+        const pw = Math.max(3, ((part.bounds.maxXNm - part.bounds.minXNm) / 1e6) * scale);
+        const ph = Math.max(3, ((part.bounds.maxYNm - part.bounds.minYNm) / 1e6) * scale);
+        ctx.save();
+        if (isFocusPart) {
+          ctx.fillStyle = isOnActiveSide ? 'rgba(59,130,246,0.22)' : 'rgba(59,130,246,0.08)';
+          ctx.strokeStyle = '#1D4ED8';
+          ctx.lineWidth = isOnActiveSide ? 1.8 : 1.0;
+          if (!isOnActiveSide) ctx.setLineDash([3, 3]);
+        } else {
+          ctx.fillStyle = isOnActiveSide ? 'rgba(148,163,184,0.16)' : 'rgba(148,163,184,0.05)';
+          ctx.strokeStyle = isOnActiveSide ? '#94A3B8' : '#CBD5E1';
+          ctx.lineWidth = isOnActiveSide ? 1.0 : 0.7;
+          ctx.setLineDash([3, 3]);
+        }
+        ctx.fillRect(px, py, pw, ph);
+        ctx.strokeRect(px, py, pw, ph);
+        ctx.restore();
+
+        for (const pin of part.pins) {
+          const isThru = pin.layer === 12 || pin.layer === 3 || Boolean(pin.holeWidthNm && pin.holeWidthNm > 0);
+          if (!isThru && (isInnerPanel || !isOnActiveSide)) continue;
+          const bx = toPxX(pin.bounds.minXNm / 1e6);
+          const by = toPxY(pin.bounds.maxYNm / 1e6);
+          const bw = Math.max(2, ((pin.bounds.maxXNm - pin.bounds.minXNm) / 1e6) * scale);
+          const bh = Math.max(2, ((pin.bounds.maxYNm - pin.bounds.minYNm) / 1e6) * scale);
+          const netU = (pin.net ?? '').trim().toUpperCase();
+          const hitNet = netColorByUpper.get(netU);
+          ctx.fillStyle = isGndNet(pin.net)
+            ? '#334155'
+            : hitNet && (focusNetKeys.size === 0 || focusNetKeys.has(netU))
+              ? hitNet.color
+              : '#94A3B8';
+          ctx.fillRect(bx, by, bw, bh);
+        }
+
+        if ((showRefLabels && isOnActiveSide) || isFocusPart) {
+          drawHaloText(
+            ctx,
+            part.ref,
+            px + pw * 0.5,
+            py + ph * 0.5,
+            isFocusPart ? 'bold 10.5px sans-serif' : '9.5px sans-serif',
+            isInnerPanel ? '#64748B' : '#0F172A',
+            2.2,
+          );
+        }
+      }
+
+      // 4. Copper tracks strictly on `layerId` (muted non-focus first, vivid focus/top-nets on top)
+      const longestByNet = new Map<string, { len: number; x: number; y: number; id: number; color: string }>();
+      for (const tr of layerTracks) {
+        const netU = (tr.net ?? '').trim().toUpperCase();
+        const isFocus = focusNetKeys.size === 0 || focusNetKeys.has(netU);
+        const netMeta = netColorByUpper.get(netU);
+        const ax = toPxX(tr.a.xNm / 1e6);
+        const ay = toPxY(tr.a.yNm / 1e6);
+        const bx = toPxX(tr.b.xNm / 1e6);
+        const by = toPxY(tr.b.yNm / 1e6);
+        const lw = Math.max(1.3, (tr.widthNm / 1e6) * scale);
+
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = isFocus ? Math.max(1.8, lw) : lw;
+        ctx.strokeStyle = isFocus
+          ? focusNetKeys.size > 0 && netMeta
+            ? netMeta.color
+            : isGndNet(tr.net)
+              ? '#475569'
+              : lMeta.color
+          : 'rgba(148,163,184,0.35)';
+        ctx.globalAlpha = isFocus ? 0.92 : 0.55;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+        if (isFocus && lMeta.coreColor) {
+          ctx.strokeStyle = lMeta.coreColor;
+          ctx.lineWidth = Math.max(0.8, lw * 0.26);
+          ctx.setLineDash(lMeta.dash.length > 0 ? lMeta.dash : [4, 4]);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        if (isFocus && netMeta) {
+          const len = Math.hypot(bx - ax, by - ay);
+          const cur = longestByNet.get(netU);
+          if (!cur || len > cur.len) {
+            longestByNet.set(netU, { len, x: (ax + bx) * 0.5, y: (ay + by) * 0.5, id: netMeta.id, color: netMeta.color });
+          }
+        }
+      }
+
+      // 5. Through-vias
+      for (const via of visibleVias) {
+        const vx = toPxX(via.xNm / 1e6);
+        const vy = toPxY(via.yNm / 1e6);
+        const rOuter = Math.max(2.2, ((via.diameterNm / 1e6) * 0.5) * scale);
+        const rInner = Math.max(1.0, ((via.holeNm / 1e6) * 0.5) * scale);
+        const netU = (via.net ?? '').trim().toUpperCase();
+        const isFocus = focusNetKeys.size === 0 || focusNetKeys.has(netU);
+        ctx.save();
+        ctx.fillStyle = isFocus ? '#B45309' : 'rgba(100,116,139,0.55)';
+        ctx.beginPath();
+        ctx.arc(vx, vy, rOuter, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#0F172A';
+        ctx.beginPath();
+        ctx.arc(vx, vy, rInner, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // 6. Numbered pill badges on longest focus-net segments (when zoomed or nets focused)
+      if (focusNetKeys.size > 0 || spanX <= 60) {
+        for (const badge of longestByNet.values()) {
+          if (badge.len >= 18) {
+            drawPillBadge(ctx, badge.x, badge.y, String(badge.id), badge.color);
+          }
+        }
+      }
+
+      ctx.restore();
+      drawRulers(ctx, panel.plotLeft, panel.plotTop, panel.plotW, panel.plotH, viewMinX, viewMaxX, viewMinY, viewMaxY, toPxX, toPxY);
+    }
+
+    // Bottom legend
+    const legendY0 = heightPx - legendH;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillRect(0, legendY0, widthPx, legendH);
+    ctx.strokeStyle = '#CBD5E1';
+    ctx.beginPath();
+    ctx.moveTo(0, legendY0);
+    ctx.lineTo(widthPx, legendY0);
+    ctx.stroke();
+
+    ctx.fillStyle = '#334155';
+    ctx.font = '11.5px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(
+      `Layers: ${renderedLayers.map((l) => `${getCopperLayerMeta(l).shortTitle}`).join(' | ')}  ·  Mode: ${singleRenderLayer !== null ? 'Single Layer' : 'Split Panel'}`,
+      18,
+      legendY0 + 16,
+    );
+    let cy = legendY0 + 36;
+    for (const line of netLines) {
+      ctx.fillText(line, 18, cy);
+      cy += 18;
+    }
+
+    return {
+      pngBase64: canvas.toBuffer('image/png').toString('base64'),
+      widthPx,
+      heightPx,
+      netLegend,
+      renderedLayers,
+      renderMode: singleRenderLayer !== null ? 'single_layer' : isMultiPanel ? 'split' : 'all',
+    };
+  } catch (err) {
+    console.warn('[blockVisualRenderer] renderCopperLayerViewPng failed:', err instanceof Error ? err.message : String(err));
     return null;
   }
 }

@@ -12,7 +12,11 @@
  * - Compiles the winning assembly into ONE unified `PcbPatch` ready for atomic commit.
  */
 import type { PcbBrief, PcbConstraints } from '@eda-pi/protocol';
+import { getNeuralModelRegistry } from '../ml/modelRegistry.js';
+import { mmToMil, parseEasyEdaPolygonSourceNm } from './boardGeometry.js';
 import { resolveNetRoutingRule } from './localStageService.js';
+import { inheritCopper } from './block-first/copperBudget.js';
+import { comparePacks, packCost, type Competition } from './block-first/macroCompetition.js';
 import { runMacroFloorplanAdvisorDetailed } from './macroFloorplanAdvisor.js';
 import type { BoundsNm } from './padBounds.js';
 import {
@@ -22,7 +26,6 @@ import {
   computeAabbMm,
   computeNonRectPairOverlapMtv,
   computeRectsUnionAreaMm2,
-  filterSafeInheritedCopper,
   renderNonRectBlocksAscii,
   transformBlockVariant,
   type BlockAabbMm,
@@ -65,8 +68,15 @@ export interface BlockMacroPackOptions {
   legalizeOnly?: boolean;
   /** Include verified internal local tracks/vias in the compiled `PcbPatch` (default true). */
   includeLocalCopper?: boolean;
-  /** Optional board size override in mm when packing BEFORE drawing the final outline. */
-  virtualBoardMm?: { width: number; height: number; originX?: number; originY?: number };
+  /** Optional board size override in mm when packing BEFORE drawing the final outline (or virtual outline comparison). */
+  virtualBoardMm?: {
+    width: number;
+    height: number;
+    originX?: number;
+    originY?: number;
+    cornerRadiusMm?: number;
+    preserveHoles?: boolean;
+  };
   /** Optional fixed seed origins per blockId (e.g. from neural `Macro` prior or user hint). */
   seedOriginsMm?: Record<string, { xMm: number; yMm: number }>;
   /** Optional preferred initial rotation per blockId (e.g. from neural `Macro` pose_logits). */
@@ -87,6 +97,17 @@ export interface BlockMacroPackOptions {
   pinnedBlockIds?: ReadonlyArray<string>;
   /** Assembly side policy forwarded to `runMacroFloorplanAdvisorDetailed`. */
   assemblySides?: 'single_top' | 'double_sided';
+  /**
+   * Automatically apply fine in-board micro-nudges (<= 8 mm, 0.25 mm steps) to resolve light residual
+   * collisions on unpinned blocks after coarse legalization (default `true`). Pass `false` to disable.
+   */
+  autoNudge?: boolean;
+  /**
+   * Dynamically expand inter-block routing streets between heavily coupled block pairs (`>= 4` shared
+   * non-GND bus nets) when board area has slack (default `true` for non-legalizeOnly spacious packs).
+   * Pass `true` to force even under `legalizeOnly`, or `false` to keep a uniform `interBlockGapMm`.
+   */
+  dynamicStreets?: boolean;
 }
 
 export interface BlockDisplacementInfo {
@@ -117,6 +138,17 @@ export interface BlockBoardViolationInfo {
   clampDyMm: number;
 }
 
+export interface BacksideBlockCandidate {
+  blockId: string;
+  priority: 'high' | 'medium';
+  areaMm2: number;
+  freeTopMm2: number;
+  freeTopPct: number;
+  pinCount: number;
+  thtPartCount: number;
+  reason: string;
+}
+
 export interface BlockSideUtilization {
   topRealAreaMm2: number;
   bottomRealAreaMm2: number;
@@ -125,9 +157,15 @@ export interface BlockSideUtilization {
   topBlocks: string[];
   bottomBlocks: string[];
   mixedBlocks: string[];
+  backsideCandidates?: BacksideBlockCandidate[];
 }
 
 export interface MacroPriorSummary {
+  /** used = candidate generated. selected = accepted by the pack selector, before landing. */
+  selected: boolean;
+  model?: { id:string; provider:string; manifestSha256?:string; maskedRetry?:boolean };
+  failure?:string;
+  decision?: Awaited<ReturnType<typeof comparePacks>>['decision'];
   used: boolean;
   status: string;
   latencyMs?: number;
@@ -163,6 +201,8 @@ export interface BlockMacroPackResult {
   asciiMap: string;
   legend: Array<{ symbol: string; blockId: string; rot: number; fillRatio: number; aabbMm: string }>;
   displacements: BlockDisplacementInfo[];
+  autoNudgedBlocks?: Array<{ blockId: string; dxMm: number; dyMm: number }>;
+  allocatedStreets?: Array<{ blockA: string; blockB: string; sharedNets: number; streetMm: number }>;
   collisionPairs: BlockCollisionPairInfo[];
   boardViolationBlocks: BlockBoardViolationInfo[];
   sideUtilization: BlockSideUtilization;
@@ -181,6 +221,129 @@ export interface BlockMacroPackResult {
 const r3 = (n: number) => Math.round(n * 1000) / 1000;
 const r4 = (n: number) => Math.round(n * 10000) / 10000;
 const UNPINNED_EDGE_OVERHANG_MM = 1.5;
+
+const HMI_TOP_REF_RE = /^(?:DS|OLED|LCD|DISP|LED|SW|KEY|BTN)\d+/i;
+const HMI_TOP_BLOCK_RE = /(?:display|screen|lcd|oled|panel|keypad|button|front_ui)/i;
+const BULKY_BACKSIDE_REF_RE = /^(?:BT|BATT|BAT|BZ|BUZZ|SPK|RLY|K)\d+/i;
+const BULKY_BACKSIDE_BLOCK_RE = /(?:batt|battery|holder|cell|backup|buzzer|relay)/i;
+
+/**
+ * Identify Top-side blocks that are strong candidates to flip as a whole onto Bottom (`layer: 2`)
+ * under `assemblySides === 'double_sided'` — especially bulky battery holders / low-pin-density
+ * mechanical or THT blocks whose 3D body occupies huge Top area while leaving only tiny THT pad keepouts.
+ */
+export function analyzeBacksideBlockCandidates(args: {
+  scene: Scene;
+  blocks: ReadonlyArray<
+    | Pick<PlacedModuleBlock, 'blockId' | 'pinned' | 'collisionRects' | 'partsWorld' | 'edgePreference'>
+    | ModuleBlock
+  >;
+  boardAreaMm2: number;
+  assemblySides?: 'single_top' | 'double_sided';
+  topPct?: number;
+  hasCongestionOrCollision?: boolean;
+}): BacksideBlockCandidate[] {
+  if (args.assemblySides !== 'double_sided') return [];
+  const boardArea = Math.max(1, args.boardAreaMm2);
+  const partByRef = new Map<string, Body>();
+  for (const p of args.scene.parts) partByRef.set(normalizeRefKey(p.ref), p);
+
+  const candidates: BacksideBlockCandidate[] = [];
+  for (const raw of args.blocks) {
+    const isPlaced = 'partsWorld' in raw;
+    const blockId = raw.blockId;
+    const pinned = isPlaced ? raw.pinned : Boolean(raw.pinnedWorldPosMm);
+    if (pinned) continue;
+    const edgePref = raw.edgePreference ?? null;
+    const title = isPlaced ? '' : (raw.title ?? '');
+    const activeVar = isPlaced
+      ? undefined
+      : (raw.variants.find((v) => v.variantId === raw.activeVariantId) ?? raw.variants[0]);
+    const rects = isPlaced ? raw.collisionRects : (activeVar?.collisionRects ?? []);
+    const partEntries = isPlaced
+      ? raw.partsWorld.map((p) => ({ ref: p.ref, layer: p.layer }))
+      : (activeVar?.partsRel.map((p) => ({ ref: p.ref, layer: p.layer })) ?? []);
+    if (partEntries.length === 0 || rects.length === 0) continue;
+
+    // Only consider blocks currently mounted on Top (skip already-bottom or mixed blocks)
+    const hasTopPart = partEntries.some((p) => p.layer !== 2);
+    const hasBotPart = partEntries.some((p) => p.layer === 2);
+    if (!hasTopPart || hasBotPart) continue;
+
+    // Skip blocks with user-facing Top HMI (7-segment displays, OLED/LCD, LEDs, front switches)
+    // or locked/edge-overhanging mating connectors (e.g. USB-C flush on board edge).
+    const bodies = partEntries
+      .map((p) => partByRef.get(normalizeRefKey(p.ref)))
+      .filter((b): b is Body => Boolean(b));
+    if (bodies.some((b) => b.fixed)) continue;
+    const hasHmiTopPart =
+      partEntries.some((p) => HMI_TOP_REF_RE.test(p.ref)) ||
+      (HMI_TOP_BLOCK_RE.test(`${blockId} ${title}`) && !BULKY_BACKSIDE_BLOCK_RE.test(`${blockId} ${title}`));
+    if (hasHmiTopPart) continue;
+    const isExplicitBulkyBattery =
+      partEntries.some((p) => BULKY_BACKSIDE_REF_RE.test(p.ref)) ||
+      BULKY_BACKSIDE_BLOCK_RE.test(`${blockId} ${title}`);
+    const hasEdgeOverhang =
+      !isExplicitBulkyBattery &&
+      (Boolean(edgePref) || rects.some((rc) => rc.allowEdgeOverhang === true));
+    if (hasEdgeOverhang) continue;
+
+    const topBodyRects = rects.filter((rc) => rc.kind !== 'hole' && (rc.layer ?? 3) !== 2);
+    const thtHoleRects = rects.filter((rc) => rc.kind === 'hole' && (rc.layer ?? 3) === 3);
+    const areaMm2 = r3(computeRectsUnionAreaMm2(topBodyRects));
+    if (areaMm2 < 300) continue;
+    const holeAreaMm2 = r3(computeRectsUnionAreaMm2(thtHoleRects));
+    const freeTopMm2 = r3(Math.max(0, areaMm2 - holeAreaMm2));
+    const freeTopPct = r3((freeTopMm2 / boardArea) * 100);
+    if (freeTopMm2 < 250) continue;
+
+    const pinCount = bodies.reduce((s, b) => s + b.pins.length, 0);
+    const thtPartCount = bodies.filter(
+      (b) => b.pins.some((p) => p.layer === 12 || p.layer === 3) || (b.holes ?? []).some((h) => h.kind !== 'copper'),
+    ).length;
+    const pinDensity = pinCount / Math.max(1, areaMm2);
+
+    const isBulkyBatteryOrMech =
+      partEntries.some((p) => BULKY_BACKSIDE_REF_RE.test(p.ref)) ||
+      BULKY_BACKSIDE_BLOCK_RE.test(`${blockId} ${title}`) ||
+      (areaMm2 >= 1200 && pinDensity <= 0.025 && thtPartCount > 0);
+
+    if (isBulkyBatteryOrMech) {
+      candidates.push({
+        blockId,
+        priority: 'high',
+        areaMm2,
+        freeTopMm2,
+        freeTopPct,
+        pinCount,
+        thtPartCount,
+        reason: `大面积电池座/通孔结构块（占正面 ${freeTopPct.toFixed(1)}%，仅 ${pinCount} 个通孔焊盘穿板），整块翻背可释放约 ${Math.round(freeTopMm2)} mm² 正面空间`,
+      });
+    } else if (
+      ((args.topPct ?? 0) >= 38 || args.hasCongestionOrCollision) &&
+      freeTopMm2 >= 500
+    ) {
+      candidates.push({
+        blockId,
+        priority: 'medium',
+        areaMm2,
+        freeTopMm2,
+        freeTopPct,
+        pinCount,
+        thtPartCount,
+        reason: `双面板正面占用偏高，整块翻背可释放约 ${Math.round(freeTopMm2)} mm²（${freeTopPct.toFixed(1)}%）正面布线走廊`,
+      });
+    }
+  }
+
+  candidates.sort(
+    (a, b) =>
+      (a.priority === 'high' ? 0 : 1) - (b.priority === 'high' ? 0 : 1) ||
+      b.freeTopMm2 - a.freeTopMm2 ||
+      a.blockId.localeCompare(b.blockId),
+  );
+  return candidates;
+}
 
 interface MutableBlockState {
   block: ModuleBlock;
@@ -408,16 +571,39 @@ function resolveTargetBoard(
     const minYNm = Math.round(oy * 1e6);
     const maxXNm = Math.round((ox + w) * 1e6);
     const maxYNm = Math.round((oy + h) * 1e6);
+    const cornerR =
+      typeof opts.virtualBoardMm.cornerRadiusMm === 'number' &&
+      Number.isFinite(opts.virtualBoardMm.cornerRadiusMm) &&
+      opts.virtualBoardMm.cornerRadiusMm > 0.05
+        ? Math.min(opts.virtualBoardMm.cornerRadiusMm, Math.min(w, h) * 0.45)
+        : 0;
+    const roundedPoly =
+      cornerR > 0
+        ? parseEasyEdaPolygonSourceNm([
+            'R',
+            mmToMil(ox),
+            mmToMil(oy + h),
+            mmToMil(w),
+            mmToMil(h),
+            0,
+            mmToMil(cornerR),
+          ])?.points
+        : undefined;
+    const boardPolygonNm =
+      roundedPoly && roundedPoly.length >= 4
+        ? roundedPoly
+        : [
+            { xNm: minXNm, yNm: minYNm },
+            { xNm: maxXNm, yNm: minYNm },
+            { xNm: maxXNm, yNm: maxYNm },
+            { xNm: minXNm, yNm: maxYNm },
+          ];
+    const cornerCutArea = cornerR > 0 ? (4 - Math.PI) * cornerR * cornerR : 0;
     return {
       boardBoundsNm: { minXNm, minYNm, maxXNm, maxYNm },
-      boardPolygonNm: [
-        { xNm: minXNm, yNm: minYNm },
-        { xNm: maxXNm, yNm: minYNm },
-        { xNm: maxXNm, yNm: maxYNm },
-        { xNm: minXNm, yNm: maxYNm },
-      ],
-      boardHolesNm: [],
-      boardAreaMm2: r3(w * h),
+      boardPolygonNm,
+      boardHolesNm: opts.virtualBoardMm.preserveHoles ? (scene.boardHoles ?? []) : [],
+      boardAreaMm2: r3(Math.max(1, w * h - cornerCutArea)),
     };
   }
 
@@ -493,6 +679,7 @@ function evaluatePlacedLayout(
   gapMm: number,
   edgeClearanceMm: number,
   staticObstacles: { rects: ReadonlyArray<BlockRectMm>; aabb: BlockAabbMm } | null = null,
+  pairGapFn?: (i: number, j: number) => number,
 ): {
   interBlockCollisions: number;
   overlapAreaMm2: number;
@@ -512,7 +699,7 @@ function evaluatePlacedLayout(
         placed[i].aabb,
         placed[j].collisionRects,
         placed[j].aabb,
-        gapMm,
+        pairGapFn ? pairGapFn(i, j) : gapMm,
         { layerAware: true },
       );
       if (ov.colliding) {
@@ -711,6 +898,54 @@ export function packNonRectModuleBlocks(
 
   const links = buildInterBlockLinks(states);
 
+  // Dynamic Bus-Demand Inter-Block Routing Streets:
+  // When board area has slack (< 62% occupied) or `opts.dynamicStreets === true`, allocate wider routing
+  // corridors between pairs of blocks sharing >= 4 non-GND nets (`gapMm + min(5.0, (N - 2) * 0.22 * slack)`),
+  // turning unused board space into parallel bus rivers while gracefully relaxing back to `gapMm` if tight.
+  const isGndLikeNet = (net: string): boolean =>
+    /^(?:GND|AGND|DGND|PGND|VSS|AVSS|DVSS|EARTH|CHASSIS|0V)(?:$|[_+-])/i.test(net.trim());
+  const sharedNonGndCount = new Map<string, number>();
+  const pairKey = (i: number, j: number) => (i < j ? `${i}:${j}` : `${j}:${i}`);
+  {
+    const netsByBlock = states.map((st) => {
+      const s = new Set<string>();
+      for (const p of st.variant.ports) {
+        const n = (p.net ?? '').trim().toUpperCase();
+        if (n && !isGndLikeNet(n)) s.add(n);
+      }
+      return s;
+    });
+    for (let i = 0; i < states.length; i++) {
+      for (let j = i + 1; j < states.length; j++) {
+        let cnt = 0;
+        for (const n of netsByBlock[i]) {
+          if (netsByBlock[j].has(n)) cnt += 1;
+        }
+        if (cnt > 0) sharedNonGndCount.set(pairKey(i, j), cnt);
+      }
+    }
+  }
+  const initBlocksRealAreaMm2 = states.reduce((s, st) => s + st.variant.realAreaMm2, 0);
+  const rawAreaRatio = initBlocksRealAreaMm2 / Math.max(1, board.boardAreaMm2);
+  const dynamicStreetsEnabled =
+    opts.dynamicStreets === true ||
+    (opts.dynamicStreets !== false && !legalizeOnly && rawAreaRatio < 0.62);
+  const slackScale =
+    rawAreaRatio < 0.62
+      ? Math.max(0.25, Math.min(1.0, (0.62 - rawAreaRatio) / 0.22))
+      : opts.dynamicStreets === true
+        ? 0.65
+        : 0;
+  const targetStreetGapMm = (i: number, j: number): number => {
+    if (!dynamicStreetsEnabled) return gapMm;
+    if (states[i].pinned && states[j].pinned) return gapMm;
+    const shared = sharedNonGndCount.get(pairKey(i, j)) ?? 0;
+    if (shared < 4) return gapMm;
+    const extra = Math.min(5.0, (shared - 2) * 0.22) * slackScale;
+    return r3(gapMm + extra);
+  };
+  let pairGapMm: (i: number, j: number) => number = targetStreetGapMm;
+
   // Build static obstacle rects for all active scene.parts NOT owned by any block (e.g. locked connectors!)
   // Uses exact mixed SMD+THT layered collision splitting so Top USB-C static obstacles don't falsely block Bottom!
   const ownedRefs = new Set<string>();
@@ -865,7 +1100,7 @@ export function packNonRectModuleBlocks(
             curPlaced[i].aabb,
             curPlaced[j].collisionRects,
             curPlaced[j].aabb,
-            gapMm,
+            pairGapMm(i, j),
             { layerAware: true },
           );
           if (!ov.colliding) continue;
@@ -981,7 +1216,7 @@ export function packNonRectModuleBlocks(
             curPlaced[i].aabb,
             curPlaced[j].collisionRects,
             curPlaced[j].aabb,
-            gapMm,
+            pairGapMm(i, j),
             { layerAware: true },
           );
           if (!ov.colliding) continue;
@@ -1025,6 +1260,7 @@ export function packNonRectModuleBlocks(
           gapMm,
           edgeClearanceMm,
           staticObstacles,
+          pairGapMm,
         ).totalCost;
         let bestVar = origVar;
         let bestRot = origRot;
@@ -1049,6 +1285,7 @@ export function packNonRectModuleBlocks(
               gapMm,
               edgeClearanceMm,
               staticObstacles,
+              pairGapMm,
             );
             if (ev.totalCost + 1e-4 < bestScore) {
               bestScore = ev.totalCost;
@@ -1068,26 +1305,67 @@ export function packNonRectModuleBlocks(
   }
   }
 
-  // Phase B: Final Interlocking Tetris Legalizer — if any pair still collides or hits a hole,
-  // sweep fine local grid offsets around the colliding block's target (preserving non-rect interlocking!).
+  // Helper: pure translation of pre-rotated `collisionRects` & `aabb` (avoids re-rotating ports/tracks/vias inside tight repair loops)
+  const translatePreRotated = (
+    baseRects: ReadonlyArray<BlockRectMm>,
+    baseAabb: BlockAabbMm,
+    dx: number,
+    dy: number,
+  ): { rects: BlockRectMm[]; aabb: BlockAabbMm } => ({
+    rects: baseRects.map((rc) => ({
+      ...rc,
+      minX: rc.minX + dx,
+      minY: rc.minY + dy,
+      maxX: rc.maxX + dx,
+      maxY: rc.maxY + dy,
+      ...(rc.obb ? { obb: { ...rc.obb, cx: rc.obb.cx + dx, cy: rc.obb.cy + dy } } : {}),
+    })),
+    aabb: {
+      minX: baseAabb.minX + dx,
+      minY: baseAabb.minY + dy,
+      maxX: baseAabb.maxX + dx,
+      maxY: baseAabb.maxY + dy,
+      width: baseAabb.width,
+      height: baseAabb.height,
+    },
+  });
+
+  // Phase B: Final Interlocking Tetris Legalizer — distance-ordered coarse-to-fine sweep with
+  // strict wall-clock budget so tight/infeasible single-side layouts NEVER starve the event loop!
+  const REPAIR_TOTAL_BUDGET_MS = 2_500;
+  const REPAIR_PER_BLOCK_BUDGET_MS = 450;
+  const repairWallStart = Date.now();
+
   const tryRepairBlock = (idx: number) => {
     const st = states[idx];
     if (st.pinned) return;
+    if (Date.now() - repairWallStart >= REPAIR_TOTAL_BUDGET_MS) return;
+    const blockDeadline = Math.min(
+      repairWallStart + REPAIR_TOTAL_BUDGET_MS,
+      Date.now() + REPAIR_PER_BLOCK_BUDGET_MS,
+    );
     const rots: BlockRotationDeg[] = allowRotation ? [st.rot, 0, 90, 180, 270] : [st.rot];
     const uniqueRots = [...new Set(rots)];
     const origX = st.x;
     const origY = st.y;
     const origRot = st.rot;
     const origVar = st.variant;
-    const others = materialize().filter((_, k) => k !== idx);
+    const othersWithIdx = materialize()
+      .map((pb, k) => ({ pb, k }))
+      .filter(({ k }) => k !== idx);
 
     let bestLegal: { x: number; y: number; rot: BlockRotationDeg; variant: ModuleBlockVariant; dist: number } | null = null;
-    const stepMm = Math.max(1.0, Math.min(2.5, Math.min(bW, bH) / 24));
+    // Adaptive coarse step (2.5..8.0 mm, <= ~32x24 grid); sub-millimeter precision is handled by Phase B2 fine nudge.
+    const stepMm = Math.max(2.5, Math.min(8.0, Math.max(bW, bH) / 34));
     const repairVariants = allowVariantSwitch ? st.block.variants : [st.variant];
 
-    for (const variant of repairVariants) {
+    outerVariant: for (const variant of repairVariants) {
       for (const rot of uniqueRots) {
-        // Use exact off-center AABB offsets around origin (0, 0) rather than assuming symmetric w/2!
+        if (Date.now() >= blockDeadline) break outerVariant;
+        const rotPenalty = rot === origRot ? 0 : 1.5;
+        if (bestLegal && rotPenalty >= bestLegal.dist) continue;
+
+        // Pre-rotate ONCE at (0, 0); every grid candidate only translates `collisionRects` & `aabb`!
         const probe0 = transformBlockVariant(st.block, variant, 0, 0, rot);
         const overhangOpts = resolveOverhangOpts(probe0.collisionRects, st.pinned);
         const overhangPad = overhangOpts?.allowPinnedOverhangMm ?? 0;
@@ -1104,54 +1382,74 @@ export function packNonRectModuleBlocks(
         for (let gy = yStart; gy < yEnd - 1e-4; gy += stepMm) ys.push(gy);
         ys.push(yEnd);
 
+        // Sort grid positions by Euclidean distance from (origX, origY) so the FIRST legal hit
+        // is guaranteed optimal for this rotation and allows immediate early termination!
+        const gridPts: Array<{ gx: number; gy: number; d: number }> = [];
         for (const gx of xs) {
           for (const gy of ys) {
-            const cand = transformBlockVariant(st.block, variant, gx, gy, rot);
-            const inB = checkNonRectInsideBoard(
-              cand.collisionRects,
-              board.boardBoundsNm,
-              board.boardPolygonNm,
-              board.boardHolesNm,
-              edgeClearanceMm,
-              overhangOpts,
-            );
-            if (!inB.inside) continue;
-            let collides = false;
+            const d = Math.hypot(gx - origX, gy - origY) + rotPenalty;
+            if (!bestLegal || d < bestLegal.dist) {
+              gridPts.push({ gx, gy, d });
+            }
+          }
+        }
+        gridPts.sort((a, b) => a.d - b.d);
+
+        let checked = 0;
+        for (const pt of gridPts) {
+          if (bestLegal && pt.d >= bestLegal.dist) break;
+          if ((++checked & 31) === 0 && Date.now() >= blockDeadline) break outerVariant;
+
+          const { rects: candRects, aabb: candAabb } = translatePreRotated(
+            probe0.collisionRects,
+            probe0.aabb,
+            pt.gx,
+            pt.gy,
+          );
+          let collides = false;
+          if (
+            staticObstacles &&
+            computeNonRectPairOverlapMtv(
+              candRects,
+              candAabb,
+              staticObstacles.rects,
+              staticObstacles.aabb,
+              gapMm,
+              { layerAware: true },
+            ).colliding
+          ) {
+            collides = true;
+          }
+          for (const { pb: o, k: otherIdx } of othersWithIdx) {
+            if (collides) break;
             if (
-              staticObstacles &&
               computeNonRectPairOverlapMtv(
-                cand.collisionRects,
-                cand.aabb,
-                staticObstacles.rects,
-                staticObstacles.aabb,
-                gapMm,
+                candRects,
+                candAabb,
+                o.collisionRects,
+                o.aabb,
+                pairGapMm(idx, otherIdx),
                 { layerAware: true },
               ).colliding
             ) {
               collides = true;
-            }
-            for (const o of others) {
-              if (collides) break;
-              if (
-                computeNonRectPairOverlapMtv(
-                  cand.collisionRects,
-                  cand.aabb,
-                  o.collisionRects,
-                  o.aabb,
-                  gapMm,
-                  { layerAware: true },
-                ).colliding
-              ) {
-                collides = true;
-                break;
-              }
-            }
-            if (collides) continue;
-            const dist = Math.hypot(gx - origX, gy - origY) + (rot === origRot ? 0 : 1.5);
-            if (!bestLegal || dist < bestLegal.dist) {
-              bestLegal = { x: r4(gx), y: r4(gy), rot, variant, dist };
+              break;
             }
           }
+          if (collides) continue;
+
+          const inB = checkNonRectInsideBoard(
+            candRects,
+            board.boardBoundsNm,
+            board.boardPolygonNm,
+            board.boardHolesNm,
+            edgeClearanceMm,
+            overhangOpts,
+          );
+          if (!inB.inside) continue;
+
+          bestLegal = { x: r4(pt.gx), y: r4(pt.gy), rot, variant, dist: pt.d };
+          break; // Sorted by distance -> first legal hit is strictly nearest for this rotation!
         }
       }
     }
@@ -1169,6 +1467,7 @@ export function packNonRectModuleBlocks(
     }
   };
 
+  const autoNudgeEnabled = opts.autoNudge !== false;
   let finalPlaced = materialize();
   let evalRes = evaluatePlacedLayout(
     finalPlaced,
@@ -1179,8 +1478,10 @@ export function packNonRectModuleBlocks(
     gapMm,
     edgeClearanceMm,
     staticObstacles,
+    pairGapMm,
   );
-  if (evalRes.interBlockCollisions > 0 || evalRes.boardViolations > 0) {
+  const preAutoNudgePos = states.map((st) => ({ x: st.x, y: st.y }));
+  if (autoNudgeEnabled && (evalRes.interBlockCollisions > 0 || evalRes.boardViolations > 0)) {
     for (let i = 0; i < states.length; i++) {
       const pb = finalPlaced[i];
       const badBoard = !checkNonRectInsideBoard(
@@ -1209,7 +1510,7 @@ export function packNonRectModuleBlocks(
             pb.aabb,
             other.collisionRects,
             other.aabb,
-            gapMm,
+            pairGapMm(i, j),
             { layerAware: true },
           ).colliding,
       );
@@ -1227,8 +1528,333 @@ export function packNonRectModuleBlocks(
       gapMm,
       edgeClearanceMm,
       staticObstacles,
+      pairGapMm,
     );
+
+    // Phase B2: Fine concentric & cooperative micro-nudge legalizer (<= 8 mm, 0.25 mm steps)
+    // Resolves tight slots that coarse `tryRepairBlock` stepMm (up to 2.5 mm) jumps over, while
+    // strictly honoring pinned blocks and board/cutout containment.
+    if (evalRes.interBlockCollisions > 0 || evalRes.boardViolations > 0) {
+      const MAX_FINE_NUDGE_MM = 8.0;
+      const FINE_RADII = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+      const FINE_DIRS: ReadonlyArray<[number, number]> = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+        [0.7071, 0.7071],
+        [-0.7071, 0.7071],
+        [0.7071, -0.7071],
+        [-0.7071, -0.7071],
+      ];
+
+      const FINE_NUDGE_DEADLINE = Date.now() + 1_200;
+      const evalSingleBlockOverlap = (
+        idx: number,
+        cx: number,
+        cy: number,
+        placedSnapshot: ReadonlyArray<PlacedModuleBlock>,
+        baseProbe0?: { rects: ReadonlyArray<BlockRectMm>; aabb: BlockAabbMm; overhangOpts: ReturnType<typeof resolveOverhangOpts> },
+      ): { inside: boolean; overlapAreaMm2: number; collisions: number } => {
+        const st = states[idx];
+        const { rects: candRects, aabb: candAabb } = baseProbe0
+          ? translatePreRotated(baseProbe0.rects, baseProbe0.aabb, cx, cy)
+          : (() => {
+              const c = transformBlockVariant(st.block, st.variant, cx, cy, st.rot);
+              return { rects: c.collisionRects, aabb: c.aabb };
+            })();
+        const overhangOpts = baseProbe0
+          ? baseProbe0.overhangOpts
+          : resolveOverhangOpts(candRects, st.pinned);
+        const inB = checkNonRectInsideBoard(
+          candRects,
+          board.boardBoundsNm,
+          board.boardPolygonNm,
+          board.boardHolesNm,
+          edgeClearanceMm,
+          overhangOpts,
+        );
+        if (!inB.inside) return { inside: false, overlapAreaMm2: Infinity, collisions: Infinity };
+        let overlapAreaMm2 = 0;
+        let collisions = 0;
+        if (staticObstacles) {
+          const ovObs = computeNonRectPairOverlapMtv(
+            candRects,
+            candAabb,
+            staticObstacles.rects,
+            staticObstacles.aabb,
+            gapMm,
+            { layerAware: true },
+          );
+          if (ovObs.colliding) {
+            collisions += 1;
+            overlapAreaMm2 += Math.max(0.01, ovObs.overlapAreaMm2);
+          }
+        }
+        for (let k = 0; k < placedSnapshot.length; k++) {
+          if (k === idx) continue;
+          const o = placedSnapshot[k];
+          const ov = computeNonRectPairOverlapMtv(
+            candRects,
+            candAabb,
+            o.collisionRects,
+            o.aabb,
+            pairGapMm(idx, k),
+            { layerAware: true },
+          );
+          if (ov.colliding) {
+            collisions += 1;
+            overlapAreaMm2 += Math.max(0.01, ov.overlapAreaMm2);
+          }
+        }
+        return { inside: true, overlapAreaMm2, collisions };
+      };
+
+      for (let nudgeRound = 0; nudgeRound < 3; nudgeRound++) {
+        if (Date.now() >= FINE_NUDGE_DEADLINE) break;
+        let movedAny = false;
+        finalPlaced = materialize();
+        for (let i = 0; i < states.length; i++) {
+          if (Date.now() >= FINE_NUDGE_DEADLINE) break;
+          const st = states[i];
+          if (st.pinned) continue;
+          const probe0 = transformBlockVariant(st.block, st.variant, 0, 0, st.rot);
+          const baseProbe0 = {
+            rects: probe0.collisionRects,
+            aabb: probe0.aabb,
+            overhangOpts: resolveOverhangOpts(probe0.collisionRects, st.pinned),
+          };
+          const curStatus = evalSingleBlockOverlap(i, st.x, st.y, finalPlaced, baseProbe0);
+          if (curStatus.inside && curStatus.collisions === 0) continue;
+
+          // Accumulate MTV hint direction from colliding partners
+          let mtvX = 0;
+          let mtvY = 0;
+          const curPb = finalPlaced[i];
+          if (staticObstacles) {
+            const ovObs = computeNonRectPairOverlapMtv(
+              curPb.collisionRects,
+              curPb.aabb,
+              staticObstacles.rects,
+              staticObstacles.aabb,
+              gapMm,
+              { layerAware: true },
+            );
+            if (ovObs.colliding) {
+              mtvX += ovObs.mtvXMm;
+              mtvY += ovObs.mtvYMm;
+            }
+          }
+          for (let j = 0; j < finalPlaced.length; j++) {
+            if (j === i) continue;
+            const ov = computeNonRectPairOverlapMtv(
+              curPb.collisionRects,
+              curPb.aabb,
+              finalPlaced[j].collisionRects,
+              finalPlaced[j].aabb,
+              pairGapMm(i, j),
+              { layerAware: true },
+            );
+            if (ov.colliding) {
+              mtvX += ov.mtvXMm;
+              mtvY += ov.mtvYMm;
+            }
+          }
+
+          const candidates: Array<{ x: number; y: number; dist: number }> = [];
+          const mtvLen = Math.hypot(mtvX, mtvY);
+          if (mtvLen > 1e-4 && mtvLen <= MAX_FINE_NUDGE_MM) {
+            for (const mult of [1.02, 1.15, 1.35]) {
+              const stepLen = mtvLen * mult;
+              if (stepLen <= MAX_FINE_NUDGE_MM) {
+                candidates.push({
+                  x: r4(st.x + mtvX * mult),
+                  y: r4(st.y + mtvY * mult),
+                  dist: stepLen,
+                });
+              }
+            }
+          }
+          for (const radius of FINE_RADII) {
+            for (const [dx, dy] of FINE_DIRS) {
+              candidates.push({
+                x: r4(st.x + dx * radius),
+                y: r4(st.y + dy * radius),
+                dist: radius,
+              });
+            }
+          }
+
+          let bestZero: { x: number; y: number; dist: number } | null = null;
+          let bestImproved: { x: number; y: number; overlapAreaMm2: number; dist: number } | null = null;
+          for (const c of candidates) {
+            if (Date.now() >= FINE_NUDGE_DEADLINE) break;
+            if (Math.hypot(c.x - preAutoNudgePos[i].x, c.y - preAutoNudgePos[i].y) > MAX_FINE_NUDGE_MM + 1e-4) {
+              continue;
+            }
+            const ev = evalSingleBlockOverlap(i, c.x, c.y, finalPlaced, baseProbe0);
+            if (!ev.inside) continue;
+            if (ev.collisions === 0) {
+              if (!bestZero || c.dist < bestZero.dist) {
+                bestZero = c;
+              }
+            } else if (ev.overlapAreaMm2 + 1e-3 < curStatus.overlapAreaMm2) {
+              if (
+                !bestImproved ||
+                ev.overlapAreaMm2 < bestImproved.overlapAreaMm2 - 1e-3 ||
+                (Math.abs(ev.overlapAreaMm2 - bestImproved.overlapAreaMm2) <= 1e-3 && c.dist < bestImproved.dist)
+              ) {
+                bestImproved = { x: c.x, y: c.y, overlapAreaMm2: ev.overlapAreaMm2, dist: c.dist };
+              }
+            }
+          }
+
+          if (bestZero) {
+            st.x = bestZero.x;
+            st.y = bestZero.y;
+            movedAny = true;
+            finalPlaced = materialize();
+          } else if (bestImproved) {
+            st.x = bestImproved.x;
+            st.y = bestImproved.y;
+            movedAny = true;
+            finalPlaced = materialize();
+          }
+        }
+
+        // Cooperative pair nudge for remaining unpinned-vs-unpinned tight squeezes
+        for (let i = 0; i < states.length; i++) {
+          if (states[i].pinned) continue;
+          for (let j = i + 1; j < states.length; j++) {
+            if (states[j].pinned) continue;
+            const ov = computeNonRectPairOverlapMtv(
+              finalPlaced[i].collisionRects,
+              finalPlaced[i].aabb,
+              finalPlaced[j].collisionRects,
+              finalPlaced[j].aabb,
+              pairGapMm(i, j),
+              { layerAware: true },
+            );
+            if (!ov.colliding) continue;
+            const prevIX = states[i].x;
+            const prevIY = states[i].y;
+            const prevJX = states[j].x;
+            const prevJY = states[j].y;
+            const nextIX = r4(prevIX + ov.mtvXMm * 0.55);
+            const nextIY = r4(prevIY + ov.mtvYMm * 0.55);
+            const nextJX = r4(prevJX - ov.mtvXMm * 0.55);
+            const nextJY = r4(prevJY - ov.mtvYMm * 0.55);
+            if (
+              Math.hypot(nextIX - preAutoNudgePos[i].x, nextIY - preAutoNudgePos[i].y) > MAX_FINE_NUDGE_MM ||
+              Math.hypot(nextJX - preAutoNudgePos[j].x, nextJY - preAutoNudgePos[j].y) > MAX_FINE_NUDGE_MM
+            ) {
+              continue;
+            }
+            const beforeEval = evaluatePlacedLayout(
+              finalPlaced,
+              links,
+              board.boardBoundsNm,
+              board.boardPolygonNm,
+              board.boardHolesNm,
+              gapMm,
+              edgeClearanceMm,
+              staticObstacles,
+              pairGapMm,
+            );
+            states[i].x = nextIX;
+            states[i].y = nextIY;
+            states[j].x = nextJX;
+            states[j].y = nextJY;
+            projectInsideBoard(states[i]);
+            projectInsideBoard(states[j]);
+            const afterPlaced = materialize();
+            const afterEval = evaluatePlacedLayout(
+              afterPlaced,
+              links,
+              board.boardBoundsNm,
+              board.boardPolygonNm,
+              board.boardHolesNm,
+              gapMm,
+              edgeClearanceMm,
+              staticObstacles,
+              pairGapMm,
+            );
+            if (
+              afterEval.boardViolations <= beforeEval.boardViolations &&
+              (afterEval.interBlockCollisions < beforeEval.interBlockCollisions ||
+                (afterEval.interBlockCollisions === beforeEval.interBlockCollisions &&
+                  afterEval.totalCost + 1e-3 < beforeEval.totalCost))
+            ) {
+              finalPlaced = afterPlaced;
+              movedAny = true;
+            } else {
+              states[i].x = prevIX;
+              states[i].y = prevIY;
+              states[j].x = prevJX;
+              states[j].y = prevJY;
+            }
+          }
+        }
+
+        evalRes = evaluatePlacedLayout(
+          finalPlaced,
+          links,
+          board.boardBoundsNm,
+          board.boardPolygonNm,
+          board.boardHolesNm,
+          gapMm,
+          edgeClearanceMm,
+          staticObstacles,
+          pairGapMm,
+        );
+        if ((evalRes.interBlockCollisions === 0 && evalRes.boardViolations === 0) || !movedAny) {
+          break;
+        }
+      }
+    }
   }
+
+  // Graceful dynamic-street relaxation: dynamic routing streets should NEVER turn a feasible physical
+  // layout (`gapMm`) into a collision failure. If expanded streets still show residual collisions,
+  // re-evaluate at physical `gapMm` (and run one fallback repair pass if still colliding).
+  if (dynamicStreetsEnabled && (evalRes.interBlockCollisions > 0 || evalRes.boardViolations > 0)) {
+    pairGapMm = () => gapMm;
+    evalRes = evaluatePlacedLayout(
+      finalPlaced,
+      links,
+      board.boardBoundsNm,
+      board.boardPolygonNm,
+      board.boardHolesNm,
+      gapMm,
+      edgeClearanceMm,
+      staticObstacles,
+      pairGapMm,
+    );
+    if (autoNudgeEnabled && (evalRes.interBlockCollisions > 0 || evalRes.boardViolations > 0)) {
+      for (let i = 0; i < states.length; i++) {
+        tryRepairBlock(i);
+      }
+      finalPlaced = materialize();
+      evalRes = evaluatePlacedLayout(
+        finalPlaced,
+        links,
+        board.boardBoundsNm,
+        board.boardPolygonNm,
+        board.boardHolesNm,
+        gapMm,
+        edgeClearanceMm,
+        staticObstacles,
+        pairGapMm,
+      );
+    }
+  }
+  const autoNudgedBlocks = states
+    .map((st, idx) => {
+      const dxMm = r4(st.x - preAutoNudgePos[idx].x);
+      const dyMm = r4(st.y - preAutoNudgePos[idx].y);
+      return Math.hypot(dxMm, dyMm) >= 0.01 ? { blockId: st.block.blockId, dxMm, dyMm } : null;
+    })
+    .filter((x): x is { blockId: string; dxMm: number; dyMm: number } => x !== null);
 
   // Round final unpinned coordinates cleanly to 0.05 mm grid
   for (const st of states) {
@@ -1249,6 +1875,7 @@ export function packNonRectModuleBlocks(
       gapMm,
       edgeClearanceMm,
       staticObstacles,
+      pairGapMm,
     );
     if (
       snapEval.interBlockCollisions > evalRes.interBlockCollisions ||
@@ -1311,7 +1938,9 @@ export function packNonRectModuleBlocks(
       (pb) => pb.localTracksWorld.length > 0 || pb.localViasWorld.length > 0,
     );
     if (hasAnyLocalCopper) {
-      const filtered = filterSafeInheritedCopper({
+      const movePartsCount = finalPlaced.reduce((acc, pb) => acc + pb.partsWorld.length, 0);
+      const maxTotalCopperOps = Math.max(200, 4000 - movePartsCount);
+      const filtered = inheritCopper({
         scene,
         placedBlocks: finalPlaced,
         boardBoundsNm: board.boardBoundsNm,
@@ -1326,10 +1955,14 @@ export function packNonRectModuleBlocks(
               }).clearanceMm
           : undefined,
         enforceBoardContainment: !opts.virtualBoardMm,
-      });
+      }, undefined, maxTotalCopperOps);
       effectivePlaced = filtered.placedBlocks;
       inheritedCopper = filtered.summary;
       for (const drop of filtered.summary.droppedNets) {
+        if (drop.segmentLimit) {
+          warnings.push(`块 ${drop.blockId} 网络 ${drop.net} ${drop.reason}`);
+          continue;
+        }
         warnings.push(
           `块 ${drop.blockId} 网络 ${drop.net} 块内预布线因全板避让校验未通过已自动降级为 Stage 3 补线：${drop.reason}`,
         );
@@ -1468,15 +2101,34 @@ export function packNonRectModuleBlocks(
   }
   topRealAreaMm2 = r3(topRealAreaMm2);
   bottomRealAreaMm2 = r3(bottomRealAreaMm2);
+  const topPct = board.boardAreaMm2 > 1e-3 ? r3((topRealAreaMm2 / board.boardAreaMm2) * 100) : 0;
+  const bottomPct = board.boardAreaMm2 > 1e-3 ? r3((bottomRealAreaMm2 / board.boardAreaMm2) * 100) : 0;
+  const backsideCandidates = analyzeBacksideBlockCandidates({
+    scene,
+    blocks: effectivePlaced,
+    boardAreaMm2: board.boardAreaMm2,
+    assemblySides: opts.assemblySides ?? opts.constraints?.assembly_sides,
+    topPct,
+    hasCongestionOrCollision: evalRes.interBlockCollisions > 0 || evalRes.boardViolations > 0,
+  });
   const sideUtilization: BlockSideUtilization = {
     topRealAreaMm2,
     bottomRealAreaMm2,
-    topPct: board.boardAreaMm2 > 1e-3 ? r3((topRealAreaMm2 / board.boardAreaMm2) * 100) : 0,
-    bottomPct: board.boardAreaMm2 > 1e-3 ? r3((bottomRealAreaMm2 / board.boardAreaMm2) * 100) : 0,
+    topPct,
+    bottomPct,
     topBlocks,
     bottomBlocks,
     mixedBlocks,
+    ...(backsideCandidates.length > 0 ? { backsideCandidates } : {}),
   };
+  const topHighBackside = backsideCandidates.filter((c) => c.priority === 'high');
+  const noBottomPartsYet = bottomBlocks.length === 0 && mixedBlocks.length === 0;
+  if (topHighBackside.length > 0 && (noBottomPartsYet || bottomPct < 15)) {
+    const first = topHighBackside[0];
+    warnings.unshift(
+      `双面装配空间优化建议：模块 [${topHighBackside.map((c) => c.blockId).join(', ')}] 当前仍在正面（背面模块数=${bottomBlocks.length}，背面占用 ${bottomPct.toFixed(1)}%）。${first.reason}——可在 eda_pcb_block_pack 传 block_sides: { "${first.blockId}": "bottom" } 或 eda_pcb_block_build(block_id="${first.blockId}", default_layer=2) 整块翻背！`,
+    );
+  }
 
   const patch = compilePlacedBlocksToPcbPatch(effectivePlaced, {
     label: `block-pack-${effectivePlaced.length}`,
@@ -1485,6 +2137,33 @@ export function packNonRectModuleBlocks(
   const sceneHasPours = (scene.obstacles ?? []).some((o) => o.type === 'Pour' || o.type === 'Poured');
   if (sceneHasPours && ((patch.addTracks?.length ?? 0) > 0 || (patch.addVias?.length ?? 0) > 0)) {
     patch.rebuildCopper = true;
+  }
+
+  const allocatedStreets: Array<{ blockA: string; blockB: string; sharedNets: number; streetMm: number }> = [];
+  if (dynamicStreetsEnabled) {
+    for (let i = 0; i < effectivePlaced.length; i++) {
+      for (let j = i + 1; j < effectivePlaced.length; j++) {
+        const targetGap = targetStreetGapMm(i, j);
+        if (targetGap <= gapMm + 0.05) continue;
+        const shared = sharedNonGndCount.get(pairKey(i, j)) ?? 0;
+        const meetsStreet = !computeNonRectPairOverlapMtv(
+          effectivePlaced[i].collisionRects,
+          effectivePlaced[i].aabb,
+          effectivePlaced[j].collisionRects,
+          effectivePlaced[j].aabb,
+          targetGap,
+          { layerAware: true },
+        ).colliding;
+        if (meetsStreet) {
+          allocatedStreets.push({
+            blockA: effectivePlaced[i].blockId,
+            blockB: effectivePlaced[j].blockId,
+            sharedNets: shared,
+            streetMm: targetGap,
+          });
+        }
+      }
+    }
   }
 
   return {
@@ -1505,6 +2184,8 @@ export function packNonRectModuleBlocks(
     asciiMap: ascii,
     legend,
     displacements,
+    ...(autoNudgedBlocks.length > 0 ? { autoNudgedBlocks } : {}),
+    ...(allocatedStreets.length > 0 ? { allocatedStreets } : {}),
     collisionPairs,
     boardViolationBlocks,
     sideUtilization,
@@ -1657,14 +2338,6 @@ function buildMacroInpaintingScene(
   return { macroScene, moduleMap, edgePreferences, pinnedRefs, inpaintedPinnedBlocks };
 }
 
-function scorePackForComparison(res: BlockMacroPackResult): number {
-  return (
-    res.metrics.interBlockCollisions * 5000 +
-    res.metrics.boardViolations * 8000 +
-    res.metrics.totalWirelengthMm +
-    res.metrics.crossingCount * 12
-  );
-}
 
 /**
  * Seamless neural-accelerated Stage 2 Macro Packer:
@@ -1679,8 +2352,11 @@ export async function packNonRectModuleBlocksWithMacroPrior(
   scene: Scene,
   blocks: ReadonlyArray<ModuleBlock>,
   opts: BlockMacroPackOptions = {},
+  comparison: Competition = {},
 ): Promise<BlockMacroPackResult> {
   const requestedStyle = opts.style ?? 'auto';
+  let model: MacroPriorSummary['model'];
+  let failure:string|undefined;
   const wantMacro = opts.useMacroPrior !== false && requestedStyle !== 'compact_flow';
 
   let macroStatus = wantMacro ? 'skipped' : 'disabled';
@@ -1707,8 +2383,12 @@ export async function packNonRectModuleBlocksWithMacroPrior(
       };
       const detailed = await runMacroFloorplanAdvisorDetailed(macroScene, macroAdvisorOpts);
       macroStatus = detailed.status;
+      if (!detailed.ok) failure=detailed.reason?.slice(0,240);
       if (detailed.ok && detailed.advice) {
         macroLatencyMs = detailed.advice.latencyMs;
+        model = {id:detailed.advice.modelId,provider:detailed.advice.providerUsed,
+          maskedRetry:!!detailed.advice.warnings?.some(w=>w.includes('macro_empty_schematic_cpu_retry')),
+          manifestSha256:getNeuralModelRegistry().getManifestEntry('macro')?.sha256};
         // Build per-block relative part pose lookup so we compute RELATIVE block rotation delta
         // (avoiding double-rotation!) and exact implied block origin (accounting for asymmetric partsRel!).
         const blockMeta = new Map<
@@ -1785,13 +2465,14 @@ export async function packNonRectModuleBlocksWithMacroPrior(
           }
           // 2. Compute implied block AABB origin by subtracting rotated local part offset from pred coord
           if (!macroSeedOrigins[bId]) {
+            const effectiveRot: BlockRotationDeg = opts.allowRotation === false ? 0 : chosenRot;
             let sumX = 0;
             let sumY = 0;
             let sumW = 0;
             for (const p of acc.preds) {
               const rel = acc.partRelByKey.get(p.refKey);
               const w = rel?.weight ?? 1;
-              const [rx, ry] = rel ? rotatePt(rel.xMm, rel.yMm, chosenRot) : [0, 0];
+              const [rx, ry] = rel ? rotatePt(rel.xMm, rel.yMm, effectiveRot) : [0, 0];
               sumX += (p.xMm - rx) * w;
               sumY += (p.yMm - ry) * w;
               sumW += w;
@@ -1802,23 +2483,45 @@ export async function packNonRectModuleBlocksWithMacroPrior(
           }
         }
       }
-    } catch {
+    } catch (err) {
       macroStatus = 'unavailable';
+      failure = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
     }
   }
 
-  // Macro weight authority: legalize Macro's predicted poses with minimal displacement (NO aggressive
-  // 45-step spring crushing that overrides Macro's layout!). Only fall back to spring-based compact_flow
-  // when Macro is unavailable, physically uncontainable, or explicitly requested by caller.
-  const macroCandidate =
+  // Under auto both sets of seeds receive the same optimization. Keep the
+  // explicit macro_prior style's minimal-displacement behavior when legal,
+  // and fall back to full legalization from the same macro seeds if minimal-displacement leaves collisions.
+  let macroCandidate =
     macroSeedOrigins && Object.keys(macroSeedOrigins).length > 0
       ? packNonRectModuleBlocks(scene, blocks, {
           ...opts,
           seedOriginsMm: macroSeedOrigins,
           seedRotationsDeg: macroSeedRotations,
-          legalizeOnly: opts.legalizeOnly !== false,
+          legalizeOnly: opts.legalizeOnly ?? (requestedStyle === 'macro_prior'),
         })
       : null;
+  if (
+    macroCandidate &&
+    !macroCandidate.ok &&
+    opts.legalizeOnly === undefined &&
+    requestedStyle === 'macro_prior' &&
+    macroSeedOrigins
+  ) {
+    const fullMacro = packNonRectModuleBlocks(scene, blocks, {
+      ...opts,
+      seedOriginsMm: macroSeedOrigins,
+      seedRotationsDeg: macroSeedRotations,
+      legalizeOnly: false,
+    });
+    if (
+      fullMacro.ok ||
+      fullMacro.metrics.interBlockCollisions + fullMacro.metrics.boardViolations <
+        macroCandidate.metrics.interBlockCollisions + macroCandidate.metrics.boardViolations
+    ) {
+      macroCandidate = fullMacro;
+    }
+  }
 
   // Compute compact_flow comparison/fallback only when not explicitly pinned to macro_prior
   const compactCandidate =
@@ -1826,46 +2529,14 @@ export async function packNonRectModuleBlocksWithMacroPrior(
       ? null
       : packNonRectModuleBlocks(scene, blocks, opts);
 
-  const compactCost = compactCandidate ? scorePackForComparison(compactCandidate) : Infinity;
-  const macroCost = macroCandidate ? scorePackForComparison(macroCandidate) : Infinity;
-
-  let chosen: BlockMacroPackResult = (compactCandidate ?? macroCandidate)!;
-  let styleChosen: 'macro_prior' | 'compact_flow' = compactCandidate ? 'compact_flow' : 'macro_prior';
-  if (macroCandidate) {
-    if (requestedStyle === 'macro_prior' || !compactCandidate) {
-      chosen = macroCandidate;
-      styleChosen = 'macro_prior';
-    } else if (requestedStyle === 'compact_flow') {
-      chosen = compactCandidate;
-      styleChosen = 'compact_flow';
-    } else {
-      // Weight-first under `auto`: whenever Macro's minimal-displacement legalized layout is physically
-      // legal (0 collisions, 0 board violations), Macro leads! Else if compact_flow is legal, pick
-      // compact_flow; else pick whichever has strictly fewer (interBlockCollisions + boardViolations),
-      // tie-breaking by `scorePackForComparison`.
-      const macroLegal = macroCandidate.ok;
-      const compactLegal = compactCandidate.ok;
-      if (macroLegal) {
-        chosen = macroCandidate;
-        styleChosen = 'macro_prior';
-      } else if (compactLegal) {
-        chosen = compactCandidate;
-        styleChosen = 'compact_flow';
-      } else {
-        const macroViol =
-          macroCandidate.metrics.interBlockCollisions + macroCandidate.metrics.boardViolations;
-        const compactViol =
-          compactCandidate.metrics.interBlockCollisions + compactCandidate.metrics.boardViolations;
-        if (macroViol < compactViol || (macroViol === compactViol && macroCost <= compactCost)) {
-          chosen = macroCandidate;
-          styleChosen = 'macro_prior';
-        } else {
-          chosen = compactCandidate;
-          styleChosen = 'compact_flow';
-        }
-      }
-    }
-  }
+  const compactCost = compactCandidate ? packCost(compactCandidate) : Infinity;
+  const macroCost = macroCandidate ? packCost(macroCandidate) : Infinity;
+  const verdict = macroCandidate && compactCandidate
+    ? await comparePacks(scene, opts, macroCandidate, compactCandidate, comparison)
+    : undefined;
+  const styleChosen = verdict?.style ?? (compactCandidate ? 'compact_flow' : 'macro_prior');
+  const chosen = (styleChosen === 'macro_prior' ? macroCandidate : compactCandidate)!;
+  const ok = chosen.ok && (verdict?.decision.eligible ?? true);
 
   const alternatives: MacroPriorSummary['alternatives'] = [
     ...(macroCandidate
@@ -1898,8 +2569,13 @@ export async function packNonRectModuleBlocksWithMacroPrior(
 
   return {
     ...chosen,
+    ok,
     macroPrior: {
       used: Boolean(macroCandidate),
+      selected: ok && styleChosen === 'macro_prior',
+      ...(model ? {model} : {}),
+      ...(failure ? {failure} : {}),
+      ...(verdict ? {decision:verdict.decision} : {}),
       status: macroStatus,
       ...(macroLatencyMs !== undefined ? { latencyMs: macroLatencyMs } : {}),
       inpaintedPinnedBlocks,

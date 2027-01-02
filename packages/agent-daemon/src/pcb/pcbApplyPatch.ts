@@ -299,7 +299,9 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
 
   const doc = eda.pcb_Document;
   const canGroup = typeof doc?.beginCommandGroup === 'function';
+  const LEAKED_CMD_GROUP_RE = /已有打开的命令组\s+([A-Za-z0-9_.-]+)/;
   let groupId: string | undefined;
+  let recoveredLeakedGroupId: string | undefined;
   let committing = false;
 
   const createdTrackIds: string[] = [];
@@ -337,7 +339,31 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
 
   try {
     if (canGroup) {
-      groupId = (await doc.beginCommandGroup(input.commandGroupTitle ?? 'Pi · Block-First PcbPatch'))?.groupId;
+      const groupTitle = input.commandGroupTitle ?? 'Pi · Block-First PcbPatch';
+      try {
+        groupId = (await doc.beginCommandGroup(groupTitle))?.groupId;
+      } catch (cgErr) {
+        const msg = cgErr instanceof Error ? cgErr.message : String(cgErr ?? '');
+        const leakedMatch = msg.match(LEAKED_CMD_GROUP_RE);
+        if (leakedMatch && typeof doc.rollbackCommandGroup === 'function') {
+          const leakedId = leakedMatch[1];
+          await assertCanvas(eda, target);
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn(
+              `[pcbApplyPatch] Detected leaked CommandGroup "${leakedId}"; executing controlled rollbackCommandGroup and retrying once.`,
+            );
+          }
+          try {
+            await doc.rollbackCommandGroup(leakedId);
+          } catch {
+            /* best-effort rollback of leaked command group before single retry */
+          }
+          recoveredLeakedGroupId = leakedId;
+          groupId = (await doc.beginCommandGroup(groupTitle))?.groupId;
+        } else {
+          throw cgErr;
+        }
+      }
       requireState(groupId, '无法开启嘉立创命令组事务');
     }
 
@@ -1192,6 +1218,7 @@ export async function applyPatch(eda: EDA, input: ApplyPatchBundleInput) {
       modifiedSilkTexts,
       ...(silkWarnings.length ? { silkWarnings } : {}),
       ...(actualSilkTextBboxesMm.length ? { actualSilkTextBboxesMm } : {}),
+      ...(recoveredLeakedGroupId ? { recoveredLeakedGroupId } : {}),
       copperRebuilt,
     };
   } catch (err) {

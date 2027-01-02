@@ -1,4 +1,4 @@
-export { listPcbGuiSessions } from './guiSessions.js';
+export { clearPcbGuiSessionCache, listPcbGuiSessions, resolvePcbGuiSession } from './guiSessions.js';
 export {
   SnapCollisionError,
   drawing,

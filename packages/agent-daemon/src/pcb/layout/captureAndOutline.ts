@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { type BoardOutlineShape, type BoardSizeRecommendation, estimateRecommendedBoardSizesMm } from '../boardGeometry.js';
-import { listPcbGuiSessions } from '../guiSessions.js';
+import { saveEditorRulesCache } from '../designRules.js';
+import { resolvePcbGuiSession } from '../guiSessions.js';
+import { hasLandingChecks } from '../block-first/landingMonitor.js';
 import { ensureLivePcbTabActive, isNoPcbOpenError } from '../pcbPatchService.js';
 import { requireState, type Scene } from '../scene.js';
 import { type Cli, type Lock, scripts } from './typesAndDrawing.js';
@@ -13,14 +15,10 @@ export async function capturePcbSceneReadOnly(
   cli: Cli,
   lock: Lock,
   preferredSession?: string,
+  workspaceDir?: string,
 ): Promise<{ session: string; title: string; scene: Scene; stamp: string }> {
-  const alive = await listPcbGuiSessions(cli);
+  const { picked, alive } = await resolvePcbGuiSession(cli, { preferredSession, workspaceDir });
   requireState(alive.length > 0, '未找到运行中的嘉立创专业版窗口');
-  const picked = preferredSession
-    ? alive.find((s) => s.id === preferredSession)
-    : alive.length === 1
-      ? alive[0]
-      : undefined;
   requireState(
     picked,
     preferredSession
@@ -65,6 +63,9 @@ export async function capturePcbSceneReadOnly(
     }
   })) as { scene: Scene; stamp: string };
   requireState(data?.scene?.target?.tab && /^[0-9a-f]{64}$/.test(data.stamp), '画布快照不完整');
+  if (data.scene.editorRules && workspaceDir) {
+    saveEditorRulesCache(workspaceDir, data.scene.editorRules);
+  }
   return { session: picked.id, title: picked.title, scene: data.scene, stamp: data.stamp };
 }
 
@@ -93,13 +94,9 @@ export async function probePcbWithoutOutline(
   cli: Cli,
   lock: Lock,
   preferredSession?: string,
+  workspaceDir?: string,
 ): Promise<PcbUnoutlinedProbeResult | null> {
-  const alive = await listPcbGuiSessions(cli);
-  const picked = preferredSession
-    ? alive.find((s) => s.id === preferredSession)
-    : alive.length === 1
-      ? alive[0]
-      : undefined;
+  const { picked } = await resolvePcbGuiSession(cli, { preferredSession, workspaceDir });
   if (!picked) return null;
 
   const code = `
@@ -211,6 +208,7 @@ export interface ApplyPcbBoardOutlineRequest {
   lineWidthMm?: number;
   replaceExisting?: boolean;
   preferredSession?: string;
+  workspaceDir?: string;
 }
 
 /**
@@ -222,13 +220,14 @@ export async function applyPcbBoardOutline(
   lock: Lock,
   req: ApplyPcbBoardOutlineRequest,
 ): Promise<Record<string, unknown>> {
-  const alive = await listPcbGuiSessions(cli);
+  if (hasLandingChecks(req.workspaceDir)) {
+    throw new Error('联合布线落盘后尚未核对实板，已暂停板框写入。请先用 reconcile_landing 核对实板并解除挂起');
+  }
+  const { picked, alive } = await resolvePcbGuiSession(cli, {
+    preferredSession: req.preferredSession,
+    workspaceDir: req.workspaceDir,
+  });
   requireState(alive.length > 0, '未找到运行中的嘉立创专业版窗口');
-  const picked = req.preferredSession
-    ? alive.find((s) => s.id === req.preferredSession)
-    : alive.length === 1
-      ? alive[0]
-      : undefined;
   requireState(
     picked,
     req.preferredSession

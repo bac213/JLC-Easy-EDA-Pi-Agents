@@ -40,7 +40,7 @@ import { TaskGateScheduler } from './scheduler/taskGateScheduler.js';
 import { PcbGateSchedulerRegistry, type PcbBoardIdentity } from './scheduler/pcbGateScheduler.js';
 import { ELECTRICAL_TEMPLATE_SCHEMAS, ELECTRICAL_TIER1_TEMPLATES, runElectricalVerify, type ElectricalVerifyBatchRequest } from './tools/electricalVerify.js';
 import { getDistilledRagPackMeta, resetDistilledRagCache } from './tools/distilledRagPack.js';
-import { buildEdaRpcHint, CanvasLockCancelledError, clearNetlistCache, createCanvasMutex, ensureOrCreateSchematicPage, ensureTargetSchematicPage, getComponentPins, getProjectOverview, getSchematicPageSummary, queryNetlist, renderSchematicPage, runDrcCheck } from './tools/edaInspectService.js';
+import { buildEdaRpcHint, CanvasLockBusyError, CanvasLockCancelledError, clearNetlistCache, createCanvasMutex, ensureOrCreateSchematicPage, ensureTargetSchematicPage, getComponentPins, getProjectOverview, getSchematicPageSummary, queryNetlist, renderSchematicPage, runDrcCheck } from './tools/edaInspectService.js';
 import { connectSchematicNets, readPhysicalPinGroups, editSchematicPrimitives, placeSchematicComponents, type ConnectSchematicInput, type EditSchematicInput, type PlaceSchematicInput } from './tools/edaSchematicWriteService.js';
 import { commitSchBlockSandbox, sandboxSchBlock, type SchBlockCommitInput, type SchBlockSandboxInput } from './tools/schBlockSandbox.js';
 import { auditSchematic, tidySchematic, type AuditSchematicInput, type TidySchematicInput } from './tools/edaAuditTidyService.js';
@@ -555,8 +555,27 @@ export async function startDaemon(
       }
     });
     const isClientDisconnected = () => clientDisconnected || res.destroyed || res.writableEnded;
-    const withReqCanvasLock = <T>(fn: () => Promise<T>): Promise<T> =>
-      withCanvasLock(fn, { isCancelled: isClientDisconnected });
+    const withReqCanvasLock = <T>(
+      fn: () => Promise<T>,
+      lockOpts?: { operation?: string; acquireTimeoutMs?: number },
+    ): Promise<T> =>
+      withCanvasLock(fn, {
+        isCancelled: isClientDisconnected,
+        operation: lockOpts?.operation ?? urlPath,
+        ...(lockOpts?.acquireTimeoutMs !== undefined
+          ? { acquireTimeoutMs: lockOpts.acquireTimeoutMs }
+          : {}),
+      });
+    const sendCanvasBusy = (err: CanvasLockBusyError) => {
+      sendJson(503, {
+        ok: false,
+        code: err.code,
+        holder_operation: err.holderOperation,
+        held_for_ms: err.heldForMs,
+        queue_depth: err.queueDepth,
+        error: err.message,
+      });
+    };
 
     const sendJson = (status: number, body: unknown): void => {
       if (res.writableEnded || res.destroyed) return;
@@ -1179,7 +1198,7 @@ export async function startDaemon(
             }
             clearNetlistCache();
             return { ok: true, results };
-          });
+          }, { operation: `eda_mutate:${mutateTargetPage ?? 'active'}`, acquireTimeoutMs: 30_000 });
           sendJson(200, mutateRes);
           return;
         }
@@ -1236,6 +1255,10 @@ export async function startDaemon(
         }
       } catch (err) {
         if (err instanceof CanvasLockCancelledError) return;
+        if (err instanceof CanvasLockBusyError) {
+          sendCanvasBusy(err);
+          return;
+        }
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;
@@ -1283,6 +1306,10 @@ export async function startDaemon(
               near_radius: typeof body.near_radius === 'number' ? body.near_radius : undefined,
               limit: typeof body.limit === 'number' ? body.limit : undefined,
             }),
+            {
+              operation: `sch_summary:${typeof body.target_page === 'string' && body.target_page.trim() ? body.target_page.trim() : 'active'}`,
+              acquireTimeoutMs: 25_000,
+            },
           );
           sendJson(200, result);
           return;
@@ -1304,7 +1331,7 @@ export async function startDaemon(
                 const physical = await readPhysicalPinGroups(bridge, target, options.designators!);
                 const netlist = await queryNetlist(bridge, { ...options, refresh: true, full_designators: true });
                 return { ...netlist, physical };
-              })
+              }, { operation: `sch_netlist_physical:${target}`, acquireTimeoutMs: 25_000 })
             : await queryNetlist(bridge, options);
           sendJson(200, result);
           return;
@@ -1356,6 +1383,10 @@ export async function startDaemon(
               restore_tab: body.restore_tab !== false,
               cwd: typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir,
             }),
+            {
+              operation: `sch_render:${typeof body.page === 'string' && body.page.trim() ? body.page.trim() : 'active'}`,
+              acquireTimeoutMs: 30_000,
+            },
           );
           sendJson(200, result);
           return;
@@ -1367,12 +1398,20 @@ export async function startDaemon(
               designators: Array.isArray(body.designators) ? body.designators.map(String) : undefined,
               primitive_ids: Array.isArray(body.primitive_ids) ? body.primitive_ids.map(String) : undefined,
             }),
+            {
+              operation: `sch_pins:${typeof body.target_page === 'string' && body.target_page.trim() ? body.target_page.trim() : 'active'}`,
+              acquireTimeoutMs: 25_000,
+            },
           );
           sendJson(200, result);
           return;
         }
       } catch (err) {
         if (err instanceof CanvasLockCancelledError) return;
+        if (err instanceof CanvasLockBusyError) {
+          sendCanvasBusy(err);
+          return;
+        }
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;
@@ -1464,10 +1503,17 @@ export async function startDaemon(
             ...(body as unknown as AuditSchematicInput),
             cwd,
           }),
+          {
+            operation: `sch_audit:${typeof body.target_page === 'string' && body.target_page.trim() ? body.target_page.trim() : 'active'}`,
+          },
         );
         sendJson(200, result);
       } catch (err) {
         if (err instanceof CanvasLockCancelledError) return;
+        if (err instanceof CanvasLockBusyError) {
+          sendCanvasBusy(err);
+          return;
+        }
         const status = err instanceof InvalidJsonBodyError || err instanceof SyntaxError ? 400 : 500;
         sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
@@ -1507,10 +1553,17 @@ export async function startDaemon(
             ...(body as unknown as TidySchematicInput),
             cwd,
           }),
+          {
+            operation: `sch_tidy:${typeof body.target_page === 'string' && body.target_page.trim() ? body.target_page.trim() : 'active'}`,
+          },
         );
         sendJson(200, result);
       } catch (err) {
         if (err instanceof CanvasLockCancelledError) return;
+        if (err instanceof CanvasLockBusyError) {
+          sendCanvasBusy(err);
+          return;
+        }
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;
@@ -1544,10 +1597,15 @@ export async function startDaemon(
             : undefined;
         const result = await withReqCanvasLock(() =>
           ensureOrCreateSchematicPage(bridge, targetPage, pageProps),
+          { operation: `sch_ensure_page:${targetPage}`, acquireTimeoutMs: 30_000 },
         );
         sendJson(200, result);
       } catch (err) {
         if (err instanceof CanvasLockCancelledError) return;
+        if (err instanceof CanvasLockBusyError) {
+          sendCanvasBusy(err);
+          return;
+        }
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;
@@ -1652,6 +1710,7 @@ export async function startDaemon(
           }
           const result = await withReqCanvasLock(() =>
             buildCustomDevice(bridge, projectDir, body as unknown as BuildCustomDeviceInput),
+            { operation: 'lib_build_device' },
           );
           sendJson(result.ok ? 200 : 400, result);
           return;
@@ -1678,6 +1737,10 @@ export async function startDaemon(
         sendJson(404, { ok: false, error: `未知建库接口: ${urlPath}` });
       } catch (err) {
         if (err instanceof CanvasLockCancelledError) return;
+        if (err instanceof CanvasLockBusyError) {
+          sendCanvasBusy(err);
+          return;
+        }
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;
@@ -1708,6 +1771,10 @@ export async function startDaemon(
         if (urlPath === '/api/eda/sch/place') {
           const result = await withReqCanvasLock(() =>
             placeSchematicComponents(bridge, body as unknown as PlaceSchematicInput),
+            {
+              operation: `sch_place:${typeof body.target_page === 'string' && body.target_page.trim() ? body.target_page.trim() : 'active'}`,
+              acquireTimeoutMs: 30_000,
+            },
           );
           sendJson(200, result);
           return;
@@ -1721,6 +1788,10 @@ export async function startDaemon(
         if (urlPath === '/api/eda/sch/block-commit') {
           const result = await withReqCanvasLock(() =>
             commitSchBlockSandbox(bridge, body as unknown as SchBlockCommitInput),
+            {
+              operation: `sch_block_commit:${typeof body.target_page === 'string' && body.target_page.trim() ? body.target_page.trim() : 'active'}`,
+              acquireTimeoutMs: 30_000,
+            },
           );
           sendJson(200, result);
           return;
@@ -1728,6 +1799,10 @@ export async function startDaemon(
         if (urlPath === '/api/eda/sch/connect') {
           const result = await withReqCanvasLock(() =>
             connectSchematicNets(bridge, body as unknown as ConnectSchematicInput),
+            {
+              operation: `sch_connect:${typeof body.target_page === 'string' && body.target_page.trim() ? body.target_page.trim() : 'active'}`,
+              acquireTimeoutMs: 30_000,
+            },
           );
           sendJson(200, result);
           return;
@@ -1735,6 +1810,10 @@ export async function startDaemon(
         if (urlPath === '/api/eda/sch/edit') {
           const result = await withReqCanvasLock(() =>
             editSchematicPrimitives(bridge, { ...(body as unknown as EditSchematicInput), role: effectiveRole }),
+            {
+              operation: `sch_edit:${typeof body.target_page === 'string' && body.target_page.trim() ? body.target_page.trim() : 'active'}`,
+              acquireTimeoutMs: 30_000,
+            },
           );
           sendJson(200, result);
           return;
@@ -1742,6 +1821,10 @@ export async function startDaemon(
         sendJson(404, { ok: false, error: `未知原理图写入接口: ${urlPath}` });
       } catch (err) {
         if (err instanceof CanvasLockCancelledError) return;
+        if (err instanceof CanvasLockBusyError) {
+          sendCanvasBusy(err);
+          return;
+        }
         sendJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
       return;

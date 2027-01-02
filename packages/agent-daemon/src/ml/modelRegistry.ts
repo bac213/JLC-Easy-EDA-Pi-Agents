@@ -112,6 +112,24 @@ export interface NeuralInferResult {
   warning?: string;
 }
 
+// ORT CPU can propagate [0,2] through the empty distance reduction, feeding
+// ten features to BoardFlow's nine-column Gemm. Only retry that exact failure
+// when every schematic node is masked. A zero-confidence self edge then
+// contributes nothing and stays entirely inside the inference adapter.
+export function maskedMacroRetry(inputs:readonly OrtTensorInput[],error:string) {
+  if (!/cross_prop\/l[12]_edge\/Gemm/.test(error) ||
+      !/Dimension mismatch,\s*W:\s*\{\d+,9\}\s*K:\s*10\s*N:\s*\d+/.test(error)) return;
+  const byName=new Map(inputs.map(t=>[t.name,t]));
+  const idx=byName.get('sch_edge_index'),attr=byName.get('sch_edge_attr');
+  const valid=byName.get('sch_valid'),has=byName.get('has_sch'),v=byName.get('Xv')?.shape[0];
+  if (!v || !valid || valid.data.length!==v || !has || has.data.length!==1 || has.data[0]!==0 ||
+      !(valid.data instanceof Float32Array) || valid.data.some(x=>x!==0) ||
+      idx?.dtype!=='int64' || idx.shape.join(',')!=='2,0' || idx.data.length ||
+      attr?.dtype!=='float32' || attr.shape.join(',')!=='0,6' || attr.data.length) return;
+  return inputs.map(t=>t===idx?{...t,shape:[2,1],data:new BigInt64Array(2)}:
+    t===attr?{...t,shape:[1,6],data:new Float32Array(6)}:t);
+}
+
 export type OrtRuntimeBackend = 'builtin-node' | 'python';
 
 export interface NeuralRuntimeStatus {
@@ -860,11 +878,23 @@ export class NeuralModelRegistry {
           data: t.data,
         };
       });
-      const res = await this.manager.infer(String(id), tensors);
+      let res = await this.manager.infer(String(id), tensors);
+      if (!res.ok && id==='macro' && res.providerUsed==='cpu') {
+        const retry=maskedMacroRetry(tensors,res.error??'');
+        if (retry) {
+          const warning=res.warning;
+          res=await this.manager.infer('macro',retry);
+          res.warning=[warning,res.warning,'macro_empty_schematic_cpu_retry'].filter(Boolean).join(' | ');
+        }
+      }
       if (!res.ok) {
         this.lastError = `${res.code}: ${res.error}`;
         this.lastInfer = { modelId: String(id), ok: false, at: Date.now(), code: res.code, providerUsed: res.providerUsed };
-        return { ...fail(res.code ?? 'INFER_FAILED', res.error ?? 'inference failed'), providerUsed: res.providerUsed };
+        return {
+          ...fail(res.code ?? 'INFER_FAILED', res.error ?? 'inference failed'),
+          providerUsed: res.providerUsed,
+          ...(res.warning ? { warning: res.warning } : {}),
+        };
       }
       const entry = this.entries.get(String(id));
       const outputs: Record<string, NeuralTensor> = {};

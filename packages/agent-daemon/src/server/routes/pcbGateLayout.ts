@@ -65,6 +65,7 @@ export async function handlePcbGateLayoutRoutes(
                 options.pcbCliOverride ?? bridge,
                 withCanvasLock,
                 requestedSession,
+                cwd ?? options.workspaceDir,
               );
               const baseline = buildPcbBaselineFromScene(snap.scene);
               capturedSceneTarget = snap.scene.target;
@@ -214,6 +215,7 @@ export async function handlePcbGateLayoutRoutes(
               options.pcbCliOverride ?? bridge,
               withCanvasLock,
               requestedSession,
+              typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir,
             );
             const normWo = coerceMacroWorkOrder(workOrder as unknown as Record<string, unknown>);
             const allowedRefs = new Set([
@@ -657,7 +659,13 @@ export async function handlePcbGateLayoutRoutes(
               typeof bodyObj.session === 'string' && bodyObj.session.trim()
                 ? bodyObj.session.trim()
                 : undefined;
-            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(
+              options.pcbCliOverride ?? bridge,
+              withCanvasLock,
+              requestedSession,
+              (typeof bodyObj.cwd === 'string' && bodyObj.cwd.trim() ? bodyObj.cwd.trim() : resolveWorkspaceForProject()) ??
+                options.workspaceDir,
+            );
             scene = snap.scene;
           }
           const hasExplicitIdentity = Boolean(

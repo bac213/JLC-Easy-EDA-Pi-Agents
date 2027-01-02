@@ -792,6 +792,164 @@ const VM_REALM_SDK_JS = `
         pinYMm: round4(ty),
       };
     },
+    // Reorder already-placed sibling parts in refs across their assigned (xMm, yMm) slots
+    // by connected-partner barycenter (prevents RN6-RN8-RN7 inversions!).
+    sortRowByConnectivity(refs, opts = {}) {
+      if (!Array.isArray(refs) || refs.length < 2) return [];
+      const axis = opts && opts.axis === 'y' ? 'y' : 'x';
+      const powerGndRe = /^(gnd|agnd|dgnd|pgnd|vss|vcc|vdd|vbus|vin|vbat|3v3|5v|12v)/i;
+      const idxByKey = Object.create(null);
+      for (let i = 0; i < blockParts.length; i++) {
+        idxByKey[String(blockParts[i].ref).trim().toUpperCase()] = i;
+      }
+      const indices = [];
+      for (const r of refs) {
+        const k = String(r == null ? '' : r).trim().toUpperCase();
+        if (Object.hasOwn(idxByKey, k)) indices.push(idxByKey[k]);
+      }
+      if (indices.length < 2) return [];
+      const slots = indices
+        .map((i) => ({ xMm: blockParts[i].xMm, yMm: blockParts[i].yMm }))
+        .sort((a, b) => (axis === 'x' ? a.xMm - b.xMm : a.yMm - b.yMm));
+      const rowKeySet = new Set(indices.map((i) => String(blockParts[i].ref).trim().toUpperCase()));
+      const anchorKeySet = Array.isArray(opts && opts.anchorRefs) && opts.anchorRefs.length > 0
+        ? new Set(opts.anchorRefs.map((r) => String(r).trim().toUpperCase()))
+        : null;
+
+      // Collect non-row placed part centers keyed by net
+      const netCenters = Object.create(null);
+      for (let i = 0; i < blockParts.length; i++) {
+        const bp = blockParts[i];
+        const rk = String(bp.ref).trim().toUpperCase();
+        if (rowKeySet.has(rk)) continue;
+        if (anchorKeySet && !anchorKeySet.has(rk)) continue;
+        const snap = partByRef[rk];
+        if (!snap) continue;
+        for (let p = 0; p < snap.pins.length; p++) {
+          const n = String(snap.pins[p].net || '').trim().toUpperCase();
+          if (!n || powerGndRe.test(n)) continue;
+          const off = computePinOffsetRaw(snap, snap.pins[p], bp.rotationDeg, bp.layer);
+          if (!Object.hasOwn(netCenters, n)) netCenters[n] = [];
+          netCenters[n].push([bp.xMm + off[0], bp.yMm + off[1]]);
+        }
+      }
+
+      const scored = indices.map((idx) => {
+        const bp = blockParts[idx];
+        const rk = String(bp.ref).trim().toUpperCase();
+        const snap = partByRef[rk];
+        let sum = 0;
+        let cnt = 0;
+        if (snap) {
+          for (let p = 0; p < snap.pins.length; p++) {
+            const n = String(snap.pins[p].net || '').trim().toUpperCase();
+            if (!n || !Object.hasOwn(netCenters, n)) continue;
+            for (const pt of netCenters[n]) {
+              sum += axis === 'x' ? pt[0] : pt[1];
+              cnt++;
+            }
+          }
+        }
+        const curCoord = axis === 'x' ? bp.xMm : bp.yMm;
+        return { idx, ref: bp.ref, bary: cnt > 0 ? sum / cnt : curCoord };
+      });
+      scored.sort((a, b) => a.bary - b.bary);
+      for (let k = 0; k < scored.length; k++) {
+        blockParts[scored[k].idx].xMm = slots[k].xMm;
+        blockParts[scored[k].idx].yMm = slots[k].yMm;
+      }
+      return scored.map((s, k) => ({ ref: s.ref, xMm: slots[k].xMm, yMm: slots[k].yMm, bary: round4(s.bary) }));
+    },
+    // Optimize orientation of already-placed parts (refs or all placed parts) to minimize exact
+    // pad-to-partner-pad HPWL & self-crossings (prevents RN15/U60 back-to-back flips!).
+    // Set opts.allow90 = true to test all 4 cardinal angles; default tests 0/180 (footprint-preserving).
+    optimizeOrientations(refs, opts = {}) {
+      const allow90 = Boolean(opts && opts.allow90 === true);
+      const powerGndRe = /^(gnd|agnd|dgnd|pgnd|vss|vcc|vdd|vbus|vin|vbat|3v3|5v|12v)/i;
+      const targetSet = Array.isArray(refs) && refs.length > 0
+        ? new Set(refs.map((r) => String(r).trim().toUpperCase()))
+        : null;
+      const placedPinsByNet = () => {
+        const map = Object.create(null);
+        for (let i = 0; i < blockParts.length; i++) {
+          const bp = blockParts[i];
+          const rk = String(bp.ref).trim().toUpperCase();
+          const snap = partByRef[rk];
+          if (!snap) continue;
+          for (let p = 0; p < snap.pins.length; p++) {
+            const n = String(snap.pins[p].net || '').trim().toUpperCase();
+            if (!n || powerGndRe.test(n)) continue;
+            const off = computePinOffsetRaw(snap, snap.pins[p], bp.rotationDeg, bp.layer);
+            if (!Object.hasOwn(map, n)) map[n] = [];
+            map[n].push({ rk, x: bp.xMm + off[0], y: bp.yMm + off[1] });
+          }
+        }
+        return map;
+      };
+      const ccw = (ax, ay, bx, by, cx, cy) => (cy - ay) * (bx - ax) - (by - ay) * (cx - ax);
+      const crossCount = (segs) => {
+        let c = 0;
+        for (let i = 0; i < segs.length; i++) {
+          const a = segs[i];
+          for (let j = i + 1; j < segs.length; j++) {
+            const b = segs[j];
+            if (a[4] === b[4]) continue;
+            const d1 = ccw(a[0], a[1], a[2], a[3], b[0], b[1]);
+            const d2 = ccw(a[0], a[1], a[2], a[3], b[2], b[3]);
+            const d3 = ccw(b[0], b[1], b[2], b[3], a[0], a[1]);
+            const d4 = ccw(b[0], b[1], b[2], b[3], a[2], a[3]);
+            if (((d1 > 1e-5 && d2 < -1e-5) || (d1 < -1e-5 && d2 > 1e-5)) &&
+                ((d3 > 1e-5 && d4 < -1e-5) || (d3 < -1e-5 && d4 > 1e-5))) c++;
+          }
+        }
+        return c;
+      };
+      const humanFacingRe = /^(DS|DISP|LCD|OLED|SEG|LED|SW|KEY|BTN|J|CN|USB|ANT|MIC|SPK|BZ|BT|BAT)\d/i;
+      const changed = [];
+      for (let i = 0; i < blockParts.length; i++) {
+        const bp = blockParts[i];
+        const rk = String(bp.ref).trim().toUpperCase();
+        if (targetSet && !targetSet.has(rk)) continue;
+        if (!targetSet && humanFacingRe.test(rk)) continue;
+        const snap = partByRef[rk];
+        if (!snap || snap.locked || snap.pins.length < 2) continue;
+        const netMap = placedPinsByNet();
+        const cands = allow90
+          ? [normDeg(bp.rotationDeg), normDeg(bp.rotationDeg + 90), normDeg(bp.rotationDeg + 180), normDeg(bp.rotationDeg + 270)]
+          : [normDeg(bp.rotationDeg), normDeg(bp.rotationDeg + 180)];
+        let bestRot = normDeg(bp.rotationDeg);
+        let bestScore = Infinity;
+        for (const r of cands) {
+          const segs = [];
+          let hpwl = 0;
+          for (let p = 0; p < snap.pins.length; p++) {
+            const n = String(snap.pins[p].net || '').trim().toUpperCase();
+            if (!n || !Object.hasOwn(netMap, n)) continue;
+            const others = netMap[n].filter((o) => o.rk !== rk);
+            if (others.length === 0 || others.length > 5) continue;
+            const off = computePinOffsetRaw(snap, snap.pins[p], r, bp.layer);
+            const px = bp.xMm + off[0];
+            const py = bp.yMm + off[1];
+            let bestO = others[0];
+            let bestD = Infinity;
+            for (const o of others) {
+              const d = Math.hypot(o.x - px, o.y - py);
+              if (d < bestD) { bestD = d; bestO = o; }
+            }
+            hpwl += bestD;
+            segs.push([px, py, bestO.x, bestO.y, n]);
+          }
+          if (segs.length === 0) break;
+          const sc = crossCount(segs) * 8.0 + hpwl;
+          if (sc + 1e-4 < bestScore) { bestScore = sc; bestRot = r; }
+        }
+        if (bestRot !== normDeg(bp.rotationDeg)) {
+          changed.push({ ref: bp.ref, fromDeg: normDeg(bp.rotationDeg), toDeg: bestRot });
+          bp.rotationDeg = bestRot;
+        }
+      }
+      return changed;
+    },
     build(meta = {}) {
       return {
         ...(meta && typeof meta === 'object' ? meta : {}),

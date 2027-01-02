@@ -160,6 +160,159 @@ export type ScenePour = {
   layer: number;
   bounds: BoundsNm;
 };
+export type EditorDesignRules = {
+  source: 'easyeda_drc' | 'constraints_cache';
+  unit: 'mm';
+  minTrackWidthMm?: number;
+  defaultTrackWidthMm?: number;
+  maxTrackWidthMm?: number;
+  minViaHoleMm?: number;
+  defaultViaHoleMm?: number;
+  minViaDiameterMm?: number;
+  defaultViaDiameterMm?: number;
+  minClearanceMm?: number;
+  trackToTrackClearanceMm?: number;
+  trackToPadClearanceMm?: number;
+  boardOutlineClearanceMm?: number;
+  capturedAt?: string;
+};
+
+/**
+ * Browser-safe best-effort extractor of active EasyEDA Pro DRC rule minimums & defaults
+ * from `eda.pcb_Drc.getCurrentRuleConfiguration()` response. Never throws on missing/exotic decks.
+ */
+export function extractEditorDesignRulesFromConfig(raw: unknown): EditorDesignRules | undefined {
+  try {
+    const cfg = (raw as { config?: Record<string, unknown> } | null | undefined)?.config;
+    if (!cfg || typeof cfg !== 'object') return undefined;
+    const pos = (v: unknown): number | undefined => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 && n <= 100 ? Math.round(n * 10000) / 10000 : undefined;
+    };
+    const pickDefault = (group: unknown): Record<string, unknown> | undefined => {
+      if (!group || typeof group !== 'object') return undefined;
+      const rec = group as Record<string, unknown>;
+      if (rec.isSetDefault === true) return rec;
+      const vals = Object.values(rec as Record<string, Record<string, unknown>>);
+      return vals.find((v) => v?.isSetDefault === true) ?? vals[0];
+    };
+    const toMm = (val: number | undefined, unit: unknown): number | undefined => {
+      if (val === undefined) return undefined;
+      const u = typeof unit === 'string' ? unit.trim().toLowerCase() : 'mm';
+      if (u === 'mil') return Math.round(val * 0.0254 * 10000) / 10000;
+      if (u === 'inch' || u === 'in') return Math.round(val * 25.4 * 10000) / 10000;
+      return val;
+    };
+    const out: EditorDesignRules = { source: 'easyeda_drc', unit: 'mm' };
+
+    const physics = cfg.Physics as Record<string, unknown> | undefined;
+    const trackDef = pickDefault(physics?.Track);
+    if (trackDef) {
+      const u = trackDef.unit;
+      const form = trackDef.form as Record<string, unknown> | undefined;
+      const dataObj = form?.data as Record<string, Record<string, unknown>> | undefined;
+      const firstRow = dataObj ? (dataObj['1'] ?? Object.values(dataObj)[0]) : undefined;
+      const minW = toMm(pos(firstRow?.minValue ?? form?.minValue), u);
+      const defW = toMm(pos(firstRow?.defaultValue ?? form?.defaultValue), u);
+      const maxW = toMm(pos(firstRow?.maxValue ?? form?.maxValue), u);
+      if (minW !== undefined) out.minTrackWidthMm = minW;
+      if (defW !== undefined) out.defaultTrackWidthMm = defW;
+      if (maxW !== undefined) out.maxTrackWidthMm = maxW;
+    }
+
+    const viaDef = pickDefault(physics?.Via);
+    if (viaDef) {
+      const u = viaDef.unit;
+      const form = viaDef.form as Record<string, unknown> | undefined;
+      const dataObj = form?.data as Record<string, Record<string, unknown>> | undefined;
+      const firstRow = dataObj ? (dataObj['1'] ?? Object.values(dataObj)[0]) : undefined;
+      const minHole = toMm(
+        pos(
+          firstRow?.holeMinValue ??
+            firstRow?.drillMinValue ??
+            form?.holeMinValue ??
+            form?.minHoleDiameter ??
+            firstRow?.holeDefaultValue ??
+            form?.holeDefaultValue,
+        ),
+        u,
+      );
+      const defHole = toMm(
+        pos(
+          form?.holeDefaultValue ??
+            form?.holeDiameter ??
+            firstRow?.holeDefaultValue ??
+            firstRow?.holeDiameter ??
+            firstRow?.drillDefaultValue,
+        ),
+        u,
+      );
+      const minDia = toMm(
+        pos(
+          firstRow?.minValue ??
+            firstRow?.outerMinValue ??
+            form?.minValue ??
+            form?.minDiameter ??
+            firstRow?.defaultValue ??
+            form?.defaultValue,
+        ),
+        u,
+      );
+      const defDia = toMm(
+        pos(
+          form?.defaultValue ??
+            form?.diameter ??
+            firstRow?.defaultValue ??
+            firstRow?.diameter ??
+            firstRow?.outerDefaultValue,
+        ),
+        u,
+      );
+      if (minHole !== undefined) out.minViaHoleMm = minHole;
+      if (defHole !== undefined) out.defaultViaHoleMm = defHole;
+      if (minDia !== undefined) out.minViaDiameterMm = minDia;
+      if (defDia !== undefined) out.defaultViaDiameterMm = defDia;
+    }
+
+    const spacing = cfg.Spacing as Record<string, unknown> | undefined;
+    const safeDef = pickDefault(spacing?.['Safe Spacing']);
+    if (safeDef) {
+      const u = safeDef.unit;
+      const tables = safeDef.tables as Record<string, { content?: unknown[][] }> | undefined;
+      const rows = Array.isArray(safeDef.row) ? (safeDef.row as string[]) : [];
+      const cols = Array.isArray(safeDef.column) ? (safeDef.column as string[]) : [];
+      const tbl = tables ? (tables['1'] ?? Object.values(tables)[0]) : undefined;
+      const content = tbl?.content;
+      const trackCol = Math.max(0, cols.indexOf('Track'));
+      const pickGap = (label: string) => {
+        const ri = rows.indexOf(label);
+        if (ri < 0 || !Array.isArray(content?.[ri])) return undefined;
+        return toMm(pos(content[ri][trackCol] ?? content[ri][0]), u);
+      };
+      const tt = pickGap('Track');
+      const tp = pickGap('SMD Pad');
+      const edge = pickGap('Board Outline');
+      if (tt !== undefined) out.trackToTrackClearanceMm = tt;
+      if (tp !== undefined) out.trackToPadClearanceMm = tp;
+      if (edge !== undefined) out.boardOutlineClearanceMm = edge;
+      const minC = Math.max(tt ?? 0, tp ?? 0);
+      if (minC > 0) out.minClearanceMm = minC;
+    }
+
+    const hasAny =
+      out.minTrackWidthMm !== undefined ||
+      out.minViaHoleMm !== undefined ||
+      out.minViaDiameterMm !== undefined ||
+      out.minClearanceMm !== undefined ||
+      out.boardOutlineClearanceMm !== undefined;
+    if (!hasAny) return undefined;
+    out.capturedAt = new Date().toISOString();
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
 export type Scene = {
   // Local preview constraints, never part of the captured editor revision.
   assembly?: {ref:string;edges:number[]}[];
@@ -167,6 +320,8 @@ export type Scene = {
   decoupling?: VerifiedDecoupling[];
   // Actual copper stackup reported by EasyEDA Pro `pcb_Layer.getAllLayers()`.
   copperLayers?: CopperLayerInfo[];
+  // Active EasyEDA Pro DRC rule deck minimums/defaults captured alongside the scene (P0-1).
+  editorRules?: EditorDesignRules;
   target: PlacementTarget; selected: string[]; board: BoundsNm; outlineId: string;
   /** True only when `readScene(..., { allowMissingOutline: true })` captured an outline-less fresh PCB for sandbox-only Block-First synthesis. */
   outlineMissing?: boolean;
@@ -761,8 +916,14 @@ export async function readScene(
     requireState(Array.isArray(pads), '器件缺少触点');
     for (const pad of pads) {
       const key = id + pad.primitiveId, pin = rows.get(key);
-      requireState(pad.primitiveId && pin?.componentId === id && !contacts.has(key) && pin.net === pad.net &&
-        (pin.type === 'ComponentPad' || pin.type === 'Via'), '触点归属或网络不符');
+      requireState(
+        pad.primitiveId &&
+          pin?.componentId === id &&
+          !contacts.has(key) &&
+          (pin.net ?? '') === (pad.net ?? '') &&
+          (pin.type === 'ComponentPad' || pin.type === 'Via'),
+        '触点归属或网络不符',
+      );
       contacts.set(key, pad.padNumber);
     }
     // Best-effort read of exact pad drill hole & metallization metadata when available in EasyEDA Pro
@@ -868,13 +1029,44 @@ export async function readScene(
     }
     if (r.type === 'ComponentPad') {
       const number = contacts.get(id);
-      requireState(number && typeof r.net === 'string', '缺少脚号或网络');
       const drill = padDrillMeta.get(id);
-      owner.pins.push({ id, number, net: r.net, layer: r.layerId, bounds,
-        ...(drill?.holeWidthNm ? { holeWidthNm: drill.holeWidthNm } : {}),
-        ...(drill?.holeHeightNm ? { holeHeightNm: drill.holeHeightNm } : {}),
-        ...(drill?.metallized !== undefined ? { metallized: drill.metallized } : {}),
-        xNm: Math.round((bounds.minXNm + bounds.maxXNm) / 2), yNm: Math.round((bounds.minYNm + bounds.maxYNm) / 2) });
+      const safeNet = typeof r.net === 'string' ? r.net : '';
+      if (!number) {
+        // Mechanical/NPTH/unnumbered pad inside a footprint (e.g. mounting holes or custom tie-down drills):
+        // preserve as a physical obstacle in `owner.holes` instead of aborting whole-board capture!
+        const bw = Math.max(1, bounds.maxXNm - bounds.minXNm);
+        const bh = Math.max(1, bounds.maxYNm - bounds.minYNm);
+        const aspect = Math.max(bw, bh) / Math.min(bw, bh);
+        const hasDrill = Boolean(drill?.holeWidthNm || drill?.holeHeightNm);
+        const kind: BodyHole['kind'] =
+          drill?.metallized === false || (r.layerId === 12 && hasDrill)
+            ? aspect > 1.3
+              ? 'slot'
+              : 'npth'
+            : 'copper';
+        const holeNet = safeNet.trim() || undefined;
+        owner.holes ??= [];
+        owner.holes.push({
+          id,
+          layer: drill?.metallized === false ? 12 : r.layerId,
+          kind,
+          ...(holeNet ? { net: holeNet } : {}),
+          bounds,
+        });
+      } else {
+        owner.pins.push({
+          id,
+          number,
+          net: safeNet,
+          layer: r.layerId,
+          bounds,
+          ...(drill?.holeWidthNm ? { holeWidthNm: drill.holeWidthNm } : {}),
+          ...(drill?.holeHeightNm ? { holeHeightNm: drill.holeHeightNm } : {}),
+          ...(drill?.metallized !== undefined ? { metallized: drill.metallized } : {}),
+          xNm: Math.round((bounds.minXNm + bounds.maxXNm) / 2),
+          yNm: Math.round((bounds.minYNm + bounds.maxYNm) / 2),
+        });
+      }
     }
   }
   const parts = [...bodies.values()].sort(order);
@@ -1045,6 +1237,17 @@ export async function readScene(
     await readSilkTextMeta(eda.pcb_PrimitiveAttribute as unknown as { getAll?: () => Promise<unknown[]> }, true);
   }
 
+  // Best-effort read of active EasyEDA Pro DRC rule deck (P0-1 unified design rule floor).
+  let editorRules: EditorDesignRules | undefined;
+  try {
+    const drcApi = eda.pcb_Drc as unknown as { getCurrentRuleConfiguration?: () => Promise<unknown> } | undefined;
+    if (typeof drcApi?.getCurrentRuleConfiguration === 'function') {
+      editorRules = extractEditorDesignRulesFromConfig(await drcApi.getCurrentRuleConfiguration());
+    }
+  } catch {
+    // Optional metadata: ignore on mock or older EDA clients
+  }
+
   const outlineIdsArr = outlineIdSet.size > 1 ? [...outlineIdSet].sort() : undefined;
   return {
     target,
@@ -1058,6 +1261,7 @@ export async function readScene(
     ...(boardHoles && boardHoles.length > 0 ? { boardHoles } : {}),
     ...(boardAreaMm2 !== undefined ? { boardAreaMm2 } : {}),
     ...(copperLayers ? { copperLayers } : {}),
+    ...(editorRules ? { editorRules } : {}),
     parts,
     silk: silk.sort(order),
     obstacles: obstacles.sort(order),

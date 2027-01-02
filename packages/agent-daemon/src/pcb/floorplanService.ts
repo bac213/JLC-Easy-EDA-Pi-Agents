@@ -19,7 +19,7 @@ import {
 import { classifyNetHeuristic } from './briefStore.js';
 import { listPcbModuleDigests } from './localStageService.js';
 import {
-  buildMacroInputsFromScene,
+  buildOrderedMacroInputs,
   legalizeMacroModuleBoxes,
   runMacroFloorplanAdvisorDetailed,
   verifyMacroModuleBoxesFeasibility,
@@ -1789,8 +1789,8 @@ export async function buildMacroFloorplanDraft(
       }
     }
 
-    // If neither moduleMap nor brief covers all parts, use training-aligned topology grouping from buildMacroInputsFromScene
-    const builtForTopo = buildMacroInputsFromScene(scene, { ...opts, brief });
+    // If neither moduleMap nor brief covers all parts, use canonical ordered topology grouping
+    const builtForTopo = buildOrderedMacroInputs(scene, { ...opts, brief });
     const topoModByRef = new Map<string, { id: string; label: string }>();
     if (builtForTopo) {
       for (let i = 0; i < builtForTopo.meta.V; i++) {

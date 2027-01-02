@@ -774,6 +774,16 @@ function polygonAreaMm2(poly: ReadonlyArray<PointNm>): number {
   return Math.abs(sum) * 0.5;
 }
 
+/** The low-level feature extractor preserves caller indices. Production and replay
+ * share this canonical order so graph reductions never depend on editor IDs. */
+export function buildOrderedMacroInputs(scene: Scene, opts: MacroFloorplanAdvisorOptions = {}) {
+  const cmp = (a:string,b:string) => a < b ? -1 : a > b ? 1 : 0;
+  const parts = scene.parts.map(p => ({...p, pins:[...p.pins].sort((a,b) =>
+    cmp(a.number,b.number) || cmp(a.net ?? '',b.net ?? '') || a.xNm-b.xNm || a.yNm-b.yNm || cmp(a.id,b.id))}));
+  parts.sort((a,b) => cmp(normalizeRef(a.ref),normalizeRef(b.ref)) || cmp(a.id,b.id));
+  return buildMacroInputsFromScene({...scene,parts},opts);
+}
+
 /**
  * Build the exact 28-tensor ONNX input pack for `BoardFlow-HG v2.1 Compact` from a PCB `Scene`.
  * Returns `null` when the board has fewer than 2 components or 0 active connected pads.
@@ -863,6 +873,32 @@ export function buildMacroInputsFromScene(
   const topoPartition = partitionModulesTopologyOnly(activeParts, categories, netCompSets, netClasses);
   const isAnchor = topoPartition.isAnchor;
 
+  // Use the same checked ownership for both the model's group features and the refiner.
+  const claimed = new Map<string, PcbBrief['decoupling_and_peripherals']>();
+  for (const p of opts.brief?.decoupling_and_peripherals ?? []) {
+    const key = normalizeRef(p.ref);
+    const entries = claimed.get(key) ?? [];
+    entries.push(p);
+    claimed.set(key, entries);
+  }
+  const index = new Map(activeParts.map((part,i) => [normalizeRef(part.ref),i]));
+  const checked = new Map<string,{icIdx:number;uIdx:number;targetPin?:string}>();
+  for (const [ref, entries] of claimed) {
+    const [p] = entries;
+    if (entries.length !== 1 || !p.verified || p.dnp || p.role !== 'decoupling') continue;
+    const capIdx = index.get(ref), icIdx = index.get(normalizeRef(p.target_ic));
+    const netClean = p.net?.trim() ?? '';
+    const pinClean = p.target_pin?.trim() || undefined;
+    const retClean = p.return_net?.trim() || undefined;
+    const uIdx = activeNetNames.indexOf(netClean);
+    if (capIdx === undefined || icIdx === undefined || capIdx === icIdx || categories[capIdx] !== 'C' ||
+        uIdx < 0 || netClasses[uIdx] === NET_CLASS_IDX.gnd || !netCompPads[uIdx].has(capIdx)) continue;
+    const pads = netCompPads[uIdx].get(icIdx);
+    if (!pads?.length || (pinClean && !pads.includes(pinClean))) continue;
+    if (retClean && !activeParts[capIdx].pins.some(k => k.net?.trim() === retClean)) continue;
+    checked.set(ref,{icIdx,uIdx,targetPin:pinClean});
+  }
+
   // Resolve module membership from explicit moduleMap -> PcbBrief -> training topology-only grouping (P1-09)
   const refToMod = new Map<string, string>();
   const moduleLabels: Record<string, string> = {};
@@ -876,6 +912,7 @@ export function buildMacroInputsFromScene(
       }
     }
     for (const p of opts.brief.decoupling_and_peripherals ?? []) {
+      if (p.dnp || !p.verified || (p.role === 'decoupling' && !checked.has(normalizeRef(p.ref)))) continue;
       const targetMod = refToMod.get(normalizeRef(p.target_ic));
       if (targetMod && !refToMod.has(normalizeRef(p.ref))) {
         refToMod.set(normalizeRef(p.ref), targetMod);
@@ -1728,50 +1765,38 @@ export function buildMacroInputsFromScene(
     return { modA, modB, weight };
   });
 
-  // Decoupling springs: prefer explicit brief bindings, augment with topology-detected same-module cap<->IC pairs
-  const compIdxByNormRef = new Map<string, number>();
-  for (let i = 0; i < V; i++) compIdxByNormRef.set(normalizeRef(activeParts[i].ref), i);
+  // A capacitor has one physical job. Never attract it to every IC on a shared rail.
+  // An explicit, unresolved assignment also blocks automatic reassignment.
   const decoupSprings: RefinerDecoupSpring[] = [];
-  const decoupSeen = new Set<string>();
-  const addDecoupSpring = (capIdx: number, icIdx: number, uIdx: number) => {
-    const key = `${capIdx}:${icIdx}:${uIdx}`;
-    if (decoupSeen.has(key)) return;
-    const co = cnLocalPads.get(`${capIdx}:${uIdx}`);
-    const io = cnLocalPads.get(`${icIdx}:${uIdx}`);
-    if (!co?.length || !io?.length) return;
-    decoupSeen.add(key);
-    decoupSprings.push({
-      capIdx,
-      icIdx,
-      capLocalX: co[0][0],
-      capLocalY: co[0][1],
-      icPadsLocal: io,
-    });
-  };
-  for (const p of opts.brief?.decoupling_and_peripherals ?? []) {
-    if (p.dnp === true) continue;
-    const capIdx = compIdxByNormRef.get(normalizeRef(p.ref));
-    const icIdx = compIdxByNormRef.get(normalizeRef(p.target_ic));
-    if (capIdx === undefined || icIdx === undefined || capIdx === icIdx) continue;
+  for (let capIdx = 0; capIdx < V; capIdx++) {
     if (categories[capIdx] !== 'C') continue;
-    for (let u = 0; u < U; u++) {
-      if (netClasses[u] === NET_CLASS_IDX.gnd) continue;
-      if (cnLocalPads.has(`${capIdx}:${u}`) && cnLocalPads.has(`${icIdx}:${u}`)) {
-        addDecoupSpring(capIdx, icIdx, u);
-      }
+    const ref = normalizeRef(activeParts[capIdx].ref);
+    const claim = claimed.get(ref);
+    if (claim) {
+      const binding = checked.get(ref);
+      if (!binding) continue;
+      const {icIdx, uIdx, targetPin} = binding;
+      const co = cnLocalPads.get(`${capIdx}:${uIdx}`);
+      const io = cnLocalPads.get(`${icIdx}:${uIdx}`);
+      if (!co?.length || !io?.length) continue;
+      const pads = targetPin ? io.filter((_,k) => netCompPads[uIdx].get(icIdx)?.[k] === targetPin) : io;
+      if (pads.length) decoupSprings.push({capIdx, icIdx, capLocalX:co[0][0], capLocalY:co[0][1], icPadsLocal:pads});
+      continue;
     }
-  }
-  for (let i = 0; i < V; i++) {
-    if (categories[i] !== 'C' || compGndPads[i] === 0) continue;
+    if (!compGndPads[capIdx] || uniquePinCount(activeParts[capIdx]) !== 2) continue;
+    const candidates: RefinerDecoupSpring[] = [];
     for (let u = 0; u < U; u++) {
       if (netClasses[u] !== NET_CLASS_IDX.power) continue;
-      if (!cnLocalPads.has(`${i}:${u}`)) continue;
-      for (const ci of netCompSets[u]) {
-        if (ci === i || categories[ci] !== 'IC') continue;
-        if (moduleIndexByComp[ci] !== moduleIndexByComp[i]) continue;
-        addDecoupSpring(i, ci, u);
+      const co = cnLocalPads.get(`${capIdx}:${u}`);
+      if (!co?.length) continue;
+      for (const icIdx of netCompSets[u]) {
+        if (categories[icIdx] !== 'IC' || moduleIndexByComp[icIdx] !== moduleIndexByComp[capIdx]) continue;
+        const io = cnLocalPads.get(`${icIdx}:${u}`);
+        if (io?.length) candidates.push({capIdx, icIdx, capLocalX:co[0][0], capLocalY:co[0][1], icPadsLocal:io});
       }
     }
+    // Shared rails alone cannot decide ownership. Leave ambiguous caps to the net objective.
+    if (candidates.length === 1) decoupSprings.push(candidates[0]);
   }
 
   const heatWeights = new Float32Array(V);
@@ -2290,7 +2315,7 @@ export async function runMacroFloorplanAdvisorDetailed(
   scene: Scene,
   opts: MacroFloorplanAdvisorOptions = {},
 ): Promise<MacroFloorplanAdvisorDetailedResult> {
-  const built = buildMacroInputsFromScene(scene, opts);
+  const built = buildOrderedMacroInputs(scene, opts);
   if (!built) {
     return {
       ok: false,
@@ -2425,6 +2450,7 @@ export async function runMacroFloorplanAdvisorDetailed(
 
     latencyMs = res.latencyMs;
     providerUsed = res.providerUsed;
+    if (res.warning) advisorWarnings.push(res.warning);
 
     const qInit = new Float32Array(V * 2);
     const rawPoses = new Array<number>(V);
@@ -2462,6 +2488,7 @@ export async function runMacroFloorplanAdvisorDetailed(
     // Run 25-step `ref4_damped` proximal analytical refinement (WA-WL + decoupling springs + 8x8 density + thermal + A/D + edge prefs)
     const refinerSteps = opts.refinerSteps !== undefined ? opts.refinerSteps : 25;
     const refined = analyticalRefineMacroV21Damped({
+      refs,
       V,
       boardMm,
       cxMm,

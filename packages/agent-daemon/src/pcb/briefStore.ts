@@ -21,29 +21,398 @@ export const PCB_BRIEF_YAML_REL = '.eda-agent/pcb-brief.yaml';
 export const PCB_BRIEF_MD_REL = '.eda-agent/pcb-brief.md';
 export const PCB_CONSTRAINTS_YAML_REL = '.eda-agent/pcb-constraints.yaml';
 
-const POWER_RAIL_RE = /^(?:[adp]?vcc|[adp]?vdd|[adp]?[0-9]+v[0-9]*|vbus|vbat|vin|vout|vsys|vref|avdd|dvdd|pvdd|vcore|vreg|\+?\d+(?:\.\d+)?v(?:\d+)?)$/i;
-const CLOCK_RE = /(?:^|[_-])(mclk|bclk|lrclk|sclk|sck|clk|xtal|osc|hse|lse|mco|x[io]n?)(?:$|[_-\d])/i;
-const DIFF_RE = /(?:^|[_-])(dp|dm|d\+|d-|usb_d[pm]|can[hl]|eth_[tr]x[pn]|lvds|[iq]_[pn]|line_[lr][pn]|mic[pn])(?:$|[_-\d])|(?:_[pn]|[+-])$/i;
-const ANALOG_RE = /(?:^|[_-])(vref|avdd|agnd|ain|aout|adc|dac|line|mic|hp|spk|audio|sense|isense|vsense|fb|comp|ntc)(?:$|[_-\d])/i;
-const HIGH_SPEED_RE = /(?:^|[_-])(spi|qspi|i2s|sdio|usb|eth|rmii|rgmii|mi[io]|mosi|miso|txd?|rxd?|sda|scl|swdio|swclk|jtag)(?:$|[_-\d])/i;
-const RESET_CTRL_RE = /(?:^|[_-])(n?rst|reset|boot\d?|en|enable|cs\d?|nss|int\d?|irq|wake|pgood|fault|shdn)(?:$|[_-\d])/i;
+/**
+ * Canonical multi-instance net classification & routing priority taxonomy.
+ *
+ * Naming convention (synced with `lessons/yaml-contracts.md` & SCH/PCB prompts):
+ *   `[MODULE_]TYPE[N][_SIGNAL[M]]` — supports arbitrary multiple instances of the same type
+ *   (e.g. `I2C1_SDA`/`I2C2_SDA`, `USB1_DP`/`USB2_DP`, `BUCK1_SW`/`BUCK2_SW`, `XTAL1_IN`/`XTAL2_IN`,
+ *   `NFC1_ANT`/`NFC2_ANT`, `VBAT1_SENSE`/`VBAT2_SENSE`, `SPI1_SCK`/`SPI2_SCK`).
+ *
+ * Precedence order (specificity-first):
+ *   1. Ground (`power_gnd` -> P5, left for pour/stitch)
+ *   2. Digital control/flag suffixes (`_EN`, `_RST`, `_INT`, `_PG`, `_FLT`, `_FD`, `_LPD`, `_CS`...)
+ *      filtered BEFORE RF/power/diff so `RF24_EN`, `NFC_FD`, `NFC_LPD`, `VBUS_EN`, `RST_N`, `BUZZ_PWM_N`
+ *      never get misclassified as RF, high-current power, or differential pairs!
+ *   3. P0: RF/Antenna/NFC matching (`rf`), Crystals/Ref Clocks (`clock`), Explicit/Paired Diff Pairs (`diff_pair`)
+ *   4. P1: Buck/Boost switching nodes (`SW`/`LX`/`BST`), High-Z/Sensitive Analog (`*SENSE`/`ADC`/`FB`/`REF`),
+ *      Primary/High-current power rails (`VBUS`/`VIN`/`VBAT` or `>=0.5mm`/`>=500mA`)
+ *   5. P2: Logic power rails (`VSYS`/`VDD`/`VCC`/`3V3`/`1V8`) & `<3.5mm` local decoupling jumps
+ *   6. P3: High-speed / parallel digital buses (`SPI`/`QSPI`/`SDIO`/`RMII`/`I2S`/`RGB`/`DDR`)
+ *   7. P4: Low-speed comm & control (`I2C`/`UART`/`SWD`/`PWM`/`BUZZ`/`GPIO`) — yields to P0..P2!
+ */
+const CTRL_SUFFIX_RE =
+  /(?:^|[_-])(?:n?rst\d*|rstb\d*|reset\d*|en\d*|enable\d*|pg\d*|pgood\d*|flt\d*|fault\d*|int\d*|irq\d*|lpd\d*|fd\d*|shdn\d*|wake\d*|det\d*|cs\d*|nss\d*|stat\d*|led\d*|btn\d*|key\d*|pwm\d*|buzz\d*|boot\d*)(?:[_-](?:n|b|l|h))?$/i;
+const RF_RE =
+  /(?:^|[_-])(?:rf\d*(?:_(?:in|out|tx|rx|ant|50r?|2g4|5g|sub1g|p|n|path|feed))?|ant\d*|antenna\d*|nfc\d*_(?:ant\d*|ac\d*|coil\d*|rf\d*)|coil\d*(?:_(?:p|n|in|out|a|b|\d+))?|lora\d*_rf\d*|ble\d*_rf\d*|wifi\d*_rf\d*|gnss\d*_rf\d*|sma\d*|ufl\d*|rfin\d*|rfout\d*)(?:$|[_-]|\d)/i;
+const CLOCK_RE =
+  /(?:^|[_-])(?:mclk\d*|bclk\d*|lrclk\d*|xtal\d*|osc\d*|hse\d*|lse\d*|mco\d*|x[io]n?\d*|clk_?ref\d*|ref_?clk\d*|sys_?clk\d*|pix_?clk\d*|pclk\d*)(?:$|[_-]|\d)/i;
+const EXPLICIT_DIFF_RE =
+  /(?:^|[_-])(?:usb\d*_?d[pmn]\d*|d[+-]|can\d*_[hl]\d*|can\d*[hl]|rs485_?\d*_[ab]\d*|eth\d*_(?:tx|rx|md)\d*[_-]?[pn]|mipi\d*_(?:clk|d\d+)[_-]?[pn]|hdmi\d*_(?:clk|d\d+|tx\d+)[_-]?[pn]|lvds\d*_(?:clk|d\d+)[_-]?[pn]|pcie\d*_(?:tx|rx|clk)\d*[_-]?[pn]|diff\d*(?:_[a-z0-9]+)*[_-]?[pn]|mic\d*[_-]?[pn]|line_?[lr]\d*[_-]?[pn]|iq\d*[_-]?[pn])(?:$|[_-])|^d[pm]$/i;
+const SWITCH_NODE_RE =
+  /(?:^|[_-])(?:sw\d*|lx\d*|ph\d*|bst\d*|buck\d*_sw\d*|boost\d*_sw\d*|dcdc\d*_(?:sw|lx)\d*)(?:$|[_-]|\d)/i;
+const NON_SWITCH_SW_RE = /(?:swd|swdio|swclk|switch|btn|key)/i;
+const ANALOG_RE =
+  /(?:^|[_-])(?:vref\d*|ain\d*|aout\d*|adc\d*|dac\d*|v?sense\d*|isense\d*|i?sns\d*|v?fb\d*|comp\d*|ntc\d*|thermo\d*|audio\d*|line_?[lr]\d*|hp_?[lr]\d*|spk\d*|mic\d*)(?:$|[_-]|\d)/i;
+const POWER_RAIL_RE =
+  /(?:^|[_-])(?:[adp]?vcc\d*|[adp]?vdd\d*|vbus\d*|vbat\d*|vin\d*|vout\d*|vsys\d*|vcore\d*|vreg\d*|vee\d*|vneg\d*|pwr\d*|[adp]?\d+(?:\.\d+)?v\d*|[+-]\d+(?:\.\d+)?v\d*)(?:$|[_-])/i;
+const PRIMARY_POWER_RE = /(?:^|[_-])(?:vbus\d*|vin\d*|vbat\d*|pwr_?in\d*|dc_?in\d*|pvdd\d*|vout\d*)(?:$|[_-])/i;
+const HIGH_SPEED_BUS_RE =
+  /(?:^|[_-])(?:spi\d*|qspi\d*|ospi\d*|sdio\d*|sdmmc\d*|emmc\d*|fmc\d*|fsmc\d*|ddr\d*|lpddr\d*|sram\d*|eth\d*|rmii\d*|rgmii\d*|i2s\d*|sai\d*|rgb\d*|lcd_?d\d*|sck\d*|sclk\d*|mosi\d*|miso\d*|dq\d*|dat\d*)(?:$|[_-]|\d)/i;
+const LOW_SPEED_COMM_RE =
+  /(?:^|[_-])(?:i2c\d*|sda\d*|scl\d*|uart\d*|usart\d*|txd?\d*|rxd?\d*|cts\d*|rts\d*|swd\d*|swdio\d*|swclk\d*|jtag\d*|tms|tck|tdi|tdo|pwm\d*|buzz\d*|led\d*|btn\d*|key\d*|hall_?out\d*)(?:$|[_-]|\d)/i;
+const RESET_CTRL_RE =
+  /(?:^|[_-])(?:n?rst\d*|rstb\d*|reset\d*|boot\d*|en\d*|enable\d*|cs\d*|nss\d*|int\d*|irq\d*|wake\d*|pg\d*|pgood\d*|flt\d*|fault\d*|shdn\d*|lpd\d*|fd\d*|det\d*)(?:$|[_-]|\d)/i;
 const PASSIVE_REF_RE = /^(?:R|C|L|FB|RN|RP)\d+/i;
 
-export function classifyNetHeuristic(netName: string): {
+function isPairedDiffNet(netName: string, allNetNamesUpper?: ReadonlySet<string>): boolean {
+  if (!allNetNamesUpper || allNetNamesUpper.size === 0) return false;
+  const u = netName.trim().toUpperCase();
+  if (LOW_SPEED_COMM_RE.test(u) || RESET_CTRL_RE.test(u)) return false;
+  const mDpDm = u.match(/^(.+[_-])(DP|DM|DN)(\d*)$/);
+  if (mDpDm) {
+    const [, prefix, tok, suf] = mDpDm;
+    if (tok === 'DP') {
+      return allNetNamesUpper.has(`${prefix}DM${suf}`) || allNetNamesUpper.has(`${prefix}DN${suf}`);
+    }
+    return allNetNamesUpper.has(`${prefix}DP${suf}`);
+  }
+  const mUnderscore = u.match(/^(.+[_-])([PN])$/);
+  if (mUnderscore) {
+    const peer = `${mUnderscore[1]}${mUnderscore[2] === 'P' ? 'N' : 'P'}`;
+    return allNetNamesUpper.has(peer);
+  }
+  const mSign = u.match(/^(.+)([+-])$/);
+  if (mSign) {
+    const peer = `${mSign[1]}${mSign[2] === '+' ? '-' : '+'}`;
+    return allNetNamesUpper.has(peer);
+  }
+  return false;
+}
+
+export function extractNetInstanceGroup(netName: string): string {
+  const u = netName.trim().toUpperCase();
+  if (!u) return 'MISC';
+  const m = u.match(
+    /(?:^|[_-])((?:NFC|RF|ANT|COIL|XTAL|OSC|HSE|LSE|USB|CAN|RS485|ETH|MIPI|HDMI|LVDS|PCIE|BUCK|BOOST|DCDC|PMIC|ADC|DAC|NTC|SPI|QSPI|SDIO|EMMC|I2S|I2C|UART|USART|PWM|SWD|JTAG|VDD|VCC|AVDD|DVDD|VBUS|VBAT|VSYS|VOUT|VIN|GND|AGND|PGND|DGND)\d*)/i,
+  );
+  if (m && m[1]) return m[1].toUpperCase();
+  const firstTok = u.split(/[_-]+/)[0];
+  return firstTok && firstTok.length <= 16 ? firstTok : 'MISC';
+}
+
+export function classifyNetHeuristic(
+  netName: string,
+  allNetNamesUpper?: ReadonlySet<string>,
+): {
   signal_class: PcbSignalClass;
   priority: PcbPriority;
 } {
   const n = netName.trim();
   if (!n) return { signal_class: 'misc', priority: 'low' };
   if (ground.test(n)) return { signal_class: 'power_gnd', priority: 'high' };
+  // Guard control/flag suffixes (RF24_EN, NFC_FD, NFC_LPD, VBUS_EN, RST_N, BUZZ_PWM_N) before RF/power/diff!
+  if (CTRL_SUFFIX_RE.test(n)) {
+    return { signal_class: RESET_CTRL_RE.test(n) ? 'reset_ctrl' : 'gpio', priority: 'normal' };
+  }
+  if (RF_RE.test(n)) return { signal_class: 'rf', priority: 'critical' };
   if (CLOCK_RE.test(n)) return { signal_class: 'clock', priority: 'critical' };
-  if (DIFF_RE.test(n)) return { signal_class: 'diff_pair', priority: 'critical' };
+  if (EXPLICIT_DIFF_RE.test(n) || isPairedDiffNet(n, allNetNamesUpper)) {
+    return { signal_class: 'diff_pair', priority: 'critical' };
+  }
   if (ANALOG_RE.test(n)) return { signal_class: 'analog_sensitive', priority: 'high' };
+  if (SWITCH_NODE_RE.test(n) && !NON_SWITCH_SW_RE.test(n)) {
+    return { signal_class: 'power_rail', priority: 'critical' };
+  }
   if (POWER_RAIL_RE.test(n)) return { signal_class: 'power_rail', priority: 'high' };
-  if (HIGH_SPEED_RE.test(n)) return { signal_class: 'high_speed', priority: 'high' };
+  if (HIGH_SPEED_BUS_RE.test(n)) return { signal_class: 'high_speed', priority: 'high' };
+  if (LOW_SPEED_COMM_RE.test(n)) return { signal_class: 'gpio', priority: 'normal' };
   if (RESET_CTRL_RE.test(n)) return { signal_class: 'reset_ctrl', priority: 'normal' };
   if (/^\$/.test(n)) return { signal_class: 'misc', priority: 'normal' };
   return { signal_class: 'gpio', priority: 'normal' };
+}
+
+export type RoutingPriorityTier = 'P0' | 'P1' | 'P2' | 'P3' | 'P4' | 'P5';
+
+export interface NetRoutingPriorityClassification {
+  net: string;
+  tier: RoutingPriorityTier;
+  /** Rust `pipeline.rs` priority (`>= 100` enters protected critical front-of-queue lane). */
+  rustPriority: number;
+  signalClass: PcbSignalClass;
+  groupKey: string;
+  source: 'override' | 'brief' | 'regex';
+  reason: string;
+}
+
+export interface RoutingPriorityPlanTier {
+  tier: RoutingPriorityTier;
+  label: string;
+  rust_priority_range: string;
+  nets: string[];
+  groups: Record<string, string[]>;
+  recommended_tools: string;
+}
+
+export interface RoutingPriorityPlan {
+  tiers: RoutingPriorityPlanTier[];
+  ordered_non_gnd_nets: string[];
+  summary: string;
+}
+
+const TIER_META: Record<
+  RoutingPriorityTier,
+  { label: string; rustRange: string; tools: string }
+> = {
+  P0: {
+    label: '射频/天线/晶振/差分（Rust ≥100 硬保护优先通道）',
+    rustRange: '135..155',
+    tools: 'coil.planar_spiral / route.qfn_escape / route.rust_3d(priority_nets)',
+  },
+  P1: {
+    label: '开关热环路/大电流主轨/高阻模拟采样（Rust ≥100 优先）',
+    rustRange: '115..125',
+    tools: 'route.edit_explicit(fills) / route.rust_3d',
+  },
+  P2: {
+    label: '逻辑电源主干与细间距退耦短跳线',
+    rustRange: '85..95',
+    tools: 'route.power_fanout / route.qfn_escape / route.rust_3d',
+  },
+  P3: {
+    label: '高速/并行数字总线（SPI/SDIO/RMII/I2S/RGB/DDR）',
+    rustRange: '55..65',
+    tools: 'analyze.bundle_inspect → route.bus_river / route.rust_3d',
+  },
+  P4: {
+    label: '低速通信与控制杂线（I2C/UART/SWD/PWM/GPIO · 自动礼让 P0~P2）',
+    rustRange: '15..30',
+    tools: 'route.rust_3d → analyze.via_pockets + route.edit_explicit',
+  },
+  P5: {
+    label: '地网（非地全通后铺铜 + 缝合过孔闭环）',
+    rustRange: '5',
+    tools: 'pour.gnd_plane → via.stitch_gnd',
+  },
+};
+
+export function classifyNetRoutingPriority(
+  netName: string,
+  opts?: {
+    briefNet?: {
+      signal_class?: PcbSignalClass;
+      priority?: PcbPriority;
+      current_ma?: number;
+      trace_width_mm?: number;
+      diff_peer?: string;
+    } | null;
+    ruleWidthMm?: number;
+    overridePriorityIndex?: number;
+    allNetNamesUpper?: ReadonlySet<string>;
+  },
+): NetRoutingPriorityClassification {
+  const net = netName.trim();
+  const groupKey = extractNetInstanceGroup(net);
+
+  if (typeof opts?.overridePriorityIndex === 'number' && opts.overridePriorityIndex >= 0) {
+    const score = Math.max(150, 160 - Math.min(10, opts.overridePriorityIndex));
+    return {
+      net,
+      tier: 'P0',
+      rustPriority: score,
+      signalClass: opts.briefNet?.signal_class ?? classifyNetHeuristic(net, opts.allNetNamesUpper).signal_class,
+      groupKey,
+      source: 'override',
+      reason: `显式 priority_nets[${opts.overridePriorityIndex}] 置顶`,
+    };
+  }
+
+  const heur = classifyNetHeuristic(net, opts?.allNetNamesUpper);
+  const brief = opts?.briefNet;
+  const hasBrief = Boolean(brief && (brief.signal_class || brief.priority || brief.diff_peer));
+  const signalClass: PcbSignalClass = brief?.diff_peer
+    ? 'diff_pair'
+    : brief?.signal_class ?? heur.signal_class;
+  const briefPriority = brief?.priority;
+  const source: 'brief' | 'regex' = hasBrief ? 'brief' : 'regex';
+  const isSwitch = SWITCH_NODE_RE.test(net) && !NON_SWITCH_SW_RE.test(net) && !CTRL_SUFFIX_RE.test(net);
+  const widthMm = Math.max(opts?.ruleWidthMm ?? 0, brief?.trace_width_mm ?? 0);
+  const currentMa = brief?.current_ma ?? 0;
+
+  if (signalClass === 'power_gnd' || ground.test(net)) {
+    return { net, tier: 'P5', rustPriority: 5, signalClass: 'power_gnd', groupKey, source, reason: '地网留作铺铜/缝合' };
+  }
+  if (signalClass === 'rf') {
+    return { net, tier: 'P0', rustPriority: 150, signalClass, groupKey, source, reason: '射频/天线/匹配网' };
+  }
+  if (signalClass === 'clock') {
+    return { net, tier: 'P0', rustPriority: 145, signalClass, groupKey, source, reason: '晶振/参考时钟' };
+  }
+  if (signalClass === 'diff_pair') {
+    return { net, tier: 'P0', rustPriority: 140, signalClass, groupKey, source, reason: '高速差分对' };
+  }
+  if (isSwitch) {
+    return { net, tier: 'P1', rustPriority: 125, signalClass: 'power_rail', groupKey, source, reason: 'Buck/Boost 开关热环路节点' };
+  }
+  if (signalClass === 'analog_sensitive') {
+    return { net, tier: 'P1', rustPriority: 120, signalClass, groupKey, source, reason: '高阻/敏感模拟采样' };
+  }
+  if (briefPriority === 'critical') {
+    return { net, tier: 'P0', rustPriority: 135, signalClass, groupKey, source: 'brief', reason: 'pcb-brief 标定 critical' };
+  }
+  if (signalClass === 'power_rail') {
+    const isPrimary = PRIMARY_POWER_RE.test(net) || currentMa >= 500 || widthMm >= 0.49;
+    return isPrimary
+      ? { net, tier: 'P1', rustPriority: 115, signalClass, groupKey, source, reason: '大电流/主电源输入干道' }
+      : { net, tier: 'P2', rustPriority: 85, signalClass, groupKey, source, reason: '逻辑电源轨' };
+  }
+  if (signalClass === 'high_speed') {
+    return { net, tier: 'P3', rustPriority: 60, signalClass, groupKey, source, reason: '高速/并行数字总线' };
+  }
+  if (briefPriority === 'high') {
+    return { net, tier: 'P3', rustPriority: 55, signalClass, groupKey, source: 'brief', reason: 'pcb-brief 标定 high' };
+  }
+  if (LOW_SPEED_COMM_RE.test(net)) {
+    return { net, tier: 'P4', rustPriority: 30, signalClass, groupKey, source, reason: '低速串行/PWM（礼让 P0~P2）' };
+  }
+  if (signalClass === 'reset_ctrl') {
+    return { net, tier: 'P4', rustPriority: 25, signalClass, groupKey, source, reason: '控制/使能/复位信号（礼让 P0~P2）' };
+  }
+  if (briefPriority === 'low') {
+    return { net, tier: 'P4', rustPriority: 15, signalClass, groupKey, source: 'brief', reason: 'pcb-brief 标定 low' };
+  }
+  return { net, tier: 'P4', rustPriority: 20, signalClass, groupKey, source, reason: '普通信号/杂线（礼让 P0~P2）' };
+}
+
+export function buildRoutingPriorityPlan(
+  nets: ReadonlyArray<string>,
+  opts?: {
+    brief?: PcbBrief | null;
+    constraints?: PcbConstraints | null;
+    priorityNets?: ReadonlyArray<string>;
+    netWidthsMm?: Record<string, number>;
+  },
+): RoutingPriorityPlan {
+  const uniqueNets = [...new Set(nets.map((n) => n.trim()).filter(Boolean))];
+  const allUpper = new Set(uniqueNets.map((n) => n.toUpperCase()));
+  const briefMap = new Map<string, NonNullable<PcbBrief['nets']>[number]>();
+  for (const bn of opts?.brief?.nets ?? []) {
+    if (bn?.name) briefMap.set(bn.name.trim().toUpperCase(), bn);
+  }
+  const overrideIdxMap = new Map<string, number>();
+  for (let i = 0; i < (opts?.priorityNets?.length ?? 0); i++) {
+    const k = String(opts?.priorityNets?.[i] ?? '').trim().toUpperCase();
+    if (k && !overrideIdxMap.has(k)) overrideIdxMap.set(k, i);
+  }
+
+  const classified = uniqueNets.map((net) => {
+    const u = net.toUpperCase();
+    return classifyNetRoutingPriority(net, {
+      briefNet: briefMap.get(u) ?? null,
+      ruleWidthMm: opts?.netWidthsMm?.[net],
+      overridePriorityIndex: overrideIdxMap.get(u),
+      allNetNamesUpper: allUpper,
+    });
+  });
+
+  const tierOrder: RoutingPriorityTier[] = ['P0', 'P1', 'P2', 'P3', 'P4', 'P5'];
+  const tiers: RoutingPriorityPlanTier[] = [];
+  const orderedNonGnd: string[] = [];
+
+  for (const t of tierOrder) {
+    const items = classified
+      .filter((c) => c.tier === t)
+      .sort((a, b) => b.rustPriority - a.rustPriority || a.net.localeCompare(b.net));
+    if (items.length === 0) continue;
+    const groups: Record<string, string[]> = {};
+    for (const it of items) {
+      const arr = groups[it.groupKey] ?? [];
+      arr.push(it.net);
+      groups[it.groupKey] = arr;
+      if (t !== 'P5') orderedNonGnd.push(it.net);
+    }
+    const meta = TIER_META[t];
+    tiers.push({
+      tier: t,
+      label: meta.label,
+      rust_priority_range: meta.rustRange,
+      nets: items.map((i) => i.net),
+      groups,
+      recommended_tools: meta.tools,
+    });
+  }
+
+  const summary = tiers
+    .map((t) => `${t.tier}[${t.nets.slice(0, 6).join(',')}${t.nets.length > 6 ? `...+${t.nets.length - 6}` : ''}]`)
+    .join(' → ');
+
+  return {
+    tiers,
+    ordered_non_gnd_nets: orderedNonGnd,
+    summary: summary || '(无待布网络)',
+  };
+}
+
+export interface ParallelBusGroup {
+  prefix: string;
+  members: Array<{ net: string; bitIndex: number }>;
+}
+
+/**
+ * Detect parallel multi-bit digital bus families (`>= 3` distinct nets sharing a common prefix + bit index),
+ * e.g. `DEC1_B0..DEC1_B12`, `TM_MMT0..TM_MMT3`, `DATA_0..DATA_7`, `SEG_A..SEG_G`.
+ * Excludes power/GND rails and anonymous `$*` auto-nets, and NEVER groups 2-net pairs like `I2C_SDA/SCL`.
+ */
+export function detectParallelBusGroups(nets: ReadonlyArray<string>): ParallelBusGroup[] {
+  const isPowerOrGnd = (u: string): boolean =>
+    /^(?:GND|AGND|DGND|PGND|VSS|AVSS|DVSS|EARTH|CHASSIS|0V|VCC|VDD|VBUS|VIN|VBAT|VSYS|VREF|3V3|5V|1V8|12V|24V)(?:$|[_+-])/.test(
+      u,
+    );
+
+  const buckets = new Map<string, Map<string, { net: string; bitIndex: number }>>();
+  const seenNets = new Set<string>();
+
+  for (const raw of nets) {
+    const net = String(raw ?? '').trim();
+    if (!net || net.startsWith('$')) continue;
+    const upper = net.toUpperCase();
+    if (seenNets.has(upper) || isPowerOrGnd(upper)) continue;
+    seenNets.add(upper);
+
+    let prefix = '';
+    let bitIndex = -1;
+    const numMatch = /^([A-Z][A-Z0-9_]*?[A-Z_])(\d{1,2})$/.exec(upper);
+    if (numMatch) {
+      prefix = numMatch[1];
+      bitIndex = Number(numMatch[2]);
+    } else {
+      const alphaMatch = /^([A-Z][A-Z0-9_]*_)([A-H])$/.exec(upper);
+      if (alphaMatch) {
+        prefix = alphaMatch[1];
+        bitIndex = alphaMatch[2].charCodeAt(0) - 65;
+      }
+    }
+    if (!prefix || bitIndex < 0) continue;
+
+    let map = buckets.get(prefix);
+    if (!map) {
+      map = new Map();
+      buckets.set(prefix, map);
+    }
+    map.set(upper, { net, bitIndex });
+  }
+
+  const groups: ParallelBusGroup[] = [];
+  for (const [prefix, map] of buckets.entries()) {
+    if (map.size < 3) continue;
+    const members = [...map.values()].sort(
+      (a, b) => a.bitIndex - b.bitIndex || a.net.localeCompare(b.net),
+    );
+    groups.push({ prefix, members });
+  }
+
+  groups.sort((a, b) => b.members.length - a.members.length || a.prefix.localeCompare(b.prefix));
+  return groups;
 }
 
 function safeResolveAgentFile(workspaceDir: string, relPath: string): string {

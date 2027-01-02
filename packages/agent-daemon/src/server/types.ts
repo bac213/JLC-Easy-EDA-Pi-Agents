@@ -152,7 +152,10 @@ export interface RequestContext {
     fallbackSceneTarget?: { project?: string; pcb?: string } | null,
   ) => PcbBoardIdentity;
   isClientDisconnected: () => boolean;
-  withReqCanvasLock: <T>(fn: () => Promise<T>) => Promise<T>;
+  withReqCanvasLock: <T>(
+    fn: () => Promise<T>,
+    opts?: { operation?: string; acquireTimeoutMs?: number },
+  ) => Promise<T>;
   sendJson: (status: number, body: unknown) => void;
   enforceAgentRbac: (params: EnforceAgentRbacParams) => EnforceAgentRbacResult;
 }

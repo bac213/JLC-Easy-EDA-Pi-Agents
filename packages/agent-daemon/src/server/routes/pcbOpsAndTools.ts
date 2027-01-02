@@ -54,6 +54,18 @@ export async function handlePcbOpsAndToolsRoutes(
         const cwd = resolveTrustedPcbCwd(serverCtx, body, rbac.resolved);
         const session = typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
 
+        if (action === 'reconcile_landing') {
+          const landing_check=await pcbPatchService.checkLanding(cwd,session,
+            typeof body.accept_observed_stamp==='string'?body.accept_observed_stamp:undefined);
+          if (landing_check.status !== 'clear' && landing_check.staged_id) {
+            blockFirst.reconcileStagedLandingStatus(cwd, landing_check.staged_id, landing_check.status, landing_check.checkpoint_id);
+          }
+          if (landing_check.status==='matched' && landing_check.staged_id)
+            recordLandedApplyEvidence(cwd,landing_check.staged_id,landing_check.checkpoint_id);
+          else if (landing_check.status==='acknowledged') bumpCopperRevision(cwd,'reconcile_landing');
+          sendJson(200,{ok:true,landing_check});
+          return true;
+        }
         if (action === 'list_staged') {
           sendJson(200, { ok: true, staged: blockFirst.listStagedPatches(cwd) });
           return true;
@@ -213,7 +225,8 @@ export async function handlePcbOpsAndToolsRoutes(
             const cpId = typeof (res as { checkpointId?: unknown }).checkpointId === 'string'
               ? (res as { checkpointId: string }).checkpointId
               : undefined;
-            recordLandedApplyEvidence(cwd, stagedId, cpId);
+            if ('landing_check' in res && res.landing_check?.status==='hold') bumpCopperRevision(cwd,'landing_hold:'+stagedId);
+            else recordLandedApplyEvidence(cwd, stagedId, cpId);
           }
           sendJson(res.ok ? 200 : 400, res);
           return true;
@@ -622,6 +635,9 @@ export async function handlePcbOpsAndToolsRoutes(
           doc_method: typeof body.doc_method === 'string' ? body.doc_method : undefined,
           read_only: body.read_only === true,
           block_id: typeof body.block_id === 'string' ? body.block_id : undefined,
+          neighbor_block_ids: Array.isArray(body.neighbor_block_ids)
+            ? (body.neighbor_block_ids as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            : undefined,
           boundModuleId,
           boundReworkRefs,
           apply: wantsApply,
@@ -633,10 +649,18 @@ export async function handlePcbOpsAndToolsRoutes(
         });
         if (result.ok !== false && cwd) {
           const resRec = result as unknown as Record<string, unknown>;
-          const didApplyPatch = wantsApply && (resRec.applied === true || resRec.checkpoint_id !== undefined || resRec.checkpointId !== undefined);
-          const didWriteCli = modeRaw === 'cli_script' && body.read_only !== true;
+          const nestedRes =
+            resRec.result && typeof resRec.result === 'object'
+              ? (resRec.result as Record<string, unknown>)
+              : undefined;
+          const didApplyPatch =
+            wantsApply &&
+            (resRec.applied === true || resRec.checkpoint_id !== undefined || resRec.checkpointId !== undefined);
+          const didWriteCli =
+            (modeRaw === 'cli_script' || resRec.result_kind === 'cli_script') && body.read_only !== true;
           const isReadOnlyTool = callerToolId.startsWith('cli.') && /read|info|open_or_switch/i.test(callerToolId);
-          if (didApplyPatch || (didWriteCli && !isReadOnlyTool)) {
+          const cliMutated = resRec.didMutate !== false && nestedRes?.didMutate !== false;
+          if (didApplyPatch || (didWriteCli && !isReadOnlyTool && cliMutated)) {
             if (callerRole === 'pcb_silkscreen' || callerToolId.startsWith('silk.')) {
               bumpSilkRevision(cwd, callerToolId || 'silk_tool');
             } else {
@@ -794,7 +818,12 @@ export async function handlePcbOpsAndToolsRoutes(
           const requestedSession =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
           try {
-            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(
+              options.pcbCliOverride ?? bridge,
+              withCanvasLock,
+              requestedSession,
+              cwd ?? options.workspaceDir,
+            );
             scene = snap.scene;
           } catch {
             /* offline contract audit still works without live PCB */

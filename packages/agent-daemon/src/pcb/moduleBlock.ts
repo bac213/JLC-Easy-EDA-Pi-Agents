@@ -128,6 +128,7 @@ export interface BlockPreviewRouteVia {
 }
 
 export interface BlockPreviewRoute {
+  budgetMs?:number;
   engine: 'rust-3d';
   /** Execution outcome: `'ok'` (default when omitted) or explicit diagnostic state on failure/timeout. */
   status?: 'ok' | 'timeout' | 'error' | 'unavailable';
@@ -165,8 +166,8 @@ export interface ModuleBlockVariant {
   partsRel: BlockPartRel[];
   localTracks?: BlockLocalTrack[];
   localVias?: BlockLocalVia[];
-  /** Provenance of `localTracks` / `localVias`: automatic sandbox `preview_route` vs explicit `script`. */
-  localCopperSource?: 'preview_route' | 'script';
+  /** Provenance of `localTracks` / `localVias`: automatic sandbox `preview_route`, explicit `script`, or `joint_escape`. */
+  localCopperSource?: 'preview_route' | 'script' | 'joint_escape';
   /** Millisecond Rust ROUTE3D sandbox preview routing (real pad bounds + NPTH holes + per-net copper widths). */
   previewRoute?: BlockPreviewRoute;
   intraBlockCollisions: number;
@@ -178,6 +179,7 @@ export interface ModuleBlockVariant {
 }
 
 export interface ModuleBlock {
+  delivery?: import('./block-first/blockDelivery.js').BlockDelivery;
   blockId: string;
   title?: string;
   strategy: string;
@@ -417,13 +419,15 @@ export function getCollisionRectOwnerKey(rect: Pick<BlockRectMm, 'ownerRef' | 'r
 /**
  * Emit exact layer-aware collision rects for one component at `(xMm, yMm, rotationDeg, layer)`:
  * - Pure SMD component: 1 rect on `layer` (`1` or `2`).
- * - Pure through-hole component (no SMD pads, all pins THT or standalone mounting hole):
- *   1 full-body rect on `layer: 3` (blocks both sides).
- * - Mixed SMD+THT component (e.g. USB-C connector `J1`, shielded jack, SMD header with THT
- *   mounting tabs / NPTH pegs): 1 main body rect on assembly `layer` (`1` or `2`) PLUS tight
- *   `layer: 3` (`kind: 'hole'`) sub-rects for each THT pin (`pin.layer === 12 || 3`) and each
- *   through-board hole (`body.holes` excluding single-layer `copper`), freeing the underside
- *   between mounting tabs for opposite-side components!
+ * - Standalone 0-pin through-board mounting hole: 1 rect on `layer: 3` (blocks both sides).
+ * - Any pinned THT or mixed SMD+THT component (e.g. AA battery holder `BT1`, USB-C `J1`,
+ *   7-segment display `DS1`, tact switch `SW4`, relay, header):
+ *   1 main body rect on assembly `layer` (`1` = Top or `2` = Bottom) PLUS tight `layer: 3`
+ *   (`kind: 'hole'`) sub-rects ONLY for each THT pin (`pin.layer === 12 || 3`) and each
+ *   through-board mechanical hole (`body.holes` excluding single-layer `copper`).
+ *   This physically models real double-sided PCBs: mounting a bulky 58×47mm THT battery holder
+ *   on Bottom (`layer: 2`) frees ~99.6% of the Top area above it for SMD components while still
+ *   protecting every protruding THT solder pad & mounting hole on BOTH sides!
  */
 export function buildPartCollisionRectsMm(
   body: Body,
@@ -457,20 +461,18 @@ export function buildPartCollisionRectsMm(
 
   const allowEdgeOverhang = isBoardEdgeOverhangPart(body);
   const thtPins = body.pins.filter((p) => p.layer === 12 || p.layer === 3);
-  const smdPins = body.pins.filter((p) => p.layer === 1 || p.layer === 2);
   const thruHoles = (body.holes ?? []).filter((h) => h.kind !== 'copper');
   const hasThtFeatures = thtPins.length > 0 || thruHoles.length > 0;
-  const isPureTht = smdPins.length === 0 && hasThtFeatures;
-  const isMixedSmdTht = smdPins.length > 0 && hasThtFeatures;
+  const isStandaloneMountingHole = body.pins.length === 0 && thruHoles.length > 0;
 
-  if (!isMixedSmdTht) {
+  if (!hasThtFeatures || isStandaloneMountingHole) {
     return [
       {
         ...boundsMm,
         ...(obbMm ? { obb: obbMm } : {}),
         ref: body.ref,
         ownerRef: body.ref,
-        layer: isPureTht ? 3 : layer,
+        layer: isStandaloneMountingHole ? 3 : layer,
         kind: 'part',
         ...(allowEdgeOverhang ? { allowEdgeOverhang: true } : {}),
       },
@@ -1285,9 +1287,10 @@ export function previewRouteToLocalCopper(
 }
 
 export interface InheritedCopperSummary {
+  budget?: import('./block-first/copperBudget.js').CopperBudget;
   enabled: boolean;
   inheritedNets: Array<{ blockId: string; net: string; trackSegments: number; vias: number }>;
-  droppedNets: Array<{ blockId: string; net: string; reason: string }>;
+  droppedNets: Array<{ blockId: string; net: string; reason: string; segmentLimit?: number }>;
   totalTrackSegments: number;
   totalVias: number;
 }
@@ -1635,6 +1638,7 @@ export function filterSafeInheritedCopper(args: {
       maxY: Math.max(ay, by),
     });
   }
+  const knownDrills=new Map((args.scene.vias??[]).map(v=>[v.id,v.holeNm/1e6]));
   for (const o of args.scene.obstacles ?? []) {
     // Dynamic copper pours (`Pour`/`Poured`) automatically repour around added tracks & vias (P0-1)
     if (o.type === 'BoardVoid' || o.type === 'Pour' || o.type === 'Poured' || o.layer === 11) continue;
@@ -1651,7 +1655,7 @@ export function filterSafeInheritedCopper(args: {
         net: o.net,
         xMm: cx,
         yMm: cy,
-        holeMm: Math.min(diam * 0.55, Math.max(0.2, diam - 0.2)),
+        holeMm: knownDrills.get(o.id)??Math.min(diam * 0.55, Math.max(0.2, diam - 0.2)),
         diameterMm: diam,
       });
     } else if (o.layer === 1 || o.layer === 2 || o.layer === 12 || (o.layer >= 15 && o.layer <= 44)) {
@@ -1730,6 +1734,7 @@ export function filterSafeInheritedCopper(args: {
         droppedNets.push({
           blockId: pb.blockId,
           net,
+          segmentLimit: maxInheritedSegments,
           reason: `超出单次继承段数预算 (${totalTrackSegments + bundleSegEstimate} > ${maxInheritedSegments})，留待 Stage 3 分批布线`,
         });
         continue;

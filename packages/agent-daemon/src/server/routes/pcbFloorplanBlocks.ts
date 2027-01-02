@@ -2,7 +2,7 @@
 import type { ServerContext, RequestContext } from '../types.js';
 import { resolveTrustedPcbCwd } from '../pcbRouteHelpers.js';
 import type { PcbBrief } from '@eda-pi/protocol';
-import { applyPcbBoardOutline, capturePcbSceneReadOnly, invalidateTicketsForBoard, listPcbGuiSessions } from '../../pcb/layoutService.js';
+import { applyPcbBoardOutline, capturePcbSceneReadOnly, invalidateTicketsForBoard, listPcbGuiSessions, resolvePcbGuiSession } from '../../pcb/layoutService.js';
 import type { BoardOutlineShape } from '../../pcb/boardGeometry.js';
 import { readPcbBrief, readPcbConstraints } from '../../pcb/briefStore.js';
 import { buildMacroFloorplanDraft, cacheLatestMacroDraft, computeTopologyMatrix, getCachedLatestMacroDraft, invalidateCachedMacroDraft, loadSchematicLayoutHints, previewFloorplanPlacement, readOnlyPlacementsToMacroHints, readPcbFloorplan, savePcbFloorplan, saveSchematicLayoutHints } from '../../pcb/floorplanService.js';
@@ -43,14 +43,12 @@ export async function handlePcbFloorplanBlocksRoutes(
         }
         let ticket = typeof body.ticket === 'string' && body.ticket.trim() ? body.ticket.trim() : '';
         if (!ticket) {
-          const sessions = await listPcbGuiSessions(bridge);
           const requested =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
-          const picked = requested
-            ? sessions.find((s) => s.id === requested)
-            : sessions.length === 1
-              ? sessions[0]
-              : undefined;
+          const { picked } = await resolvePcbGuiSession(bridge, {
+            preferredSession: requested,
+            workspaceDir: cwd,
+          });
           if (!picked) {
             sendJson(400, { ok: false, error: '缺少 ticket 且无法唯一确定活动 PCB 窗口' });
             return true;
@@ -202,7 +200,12 @@ export async function handlePcbFloorplanBlocksRoutes(
           const requestedSession =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
           try {
-            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(
+              options.pcbCliOverride ?? bridge,
+              withCanvasLock,
+              requestedSession,
+              cwd ?? options.workspaceDir,
+            );
             scene = snap.scene;
           } catch {
             /* best-effort live PCB read */
@@ -237,7 +240,12 @@ export async function handlePcbFloorplanBlocksRoutes(
           const requestedSession =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
           try {
-            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(
+              options.pcbCliOverride ?? bridge,
+              withCanvasLock,
+              requestedSession,
+              cwd ?? options.workspaceDir,
+            );
             scene = snap.scene;
           } catch {
             /* offline floorplan preview is fine without live PCB */
@@ -314,7 +322,12 @@ export async function handlePcbFloorplanBlocksRoutes(
           const requestedSession =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
           try {
-            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(
+              options.pcbCliOverride ?? bridge,
+              withCanvasLock,
+              requestedSession,
+              cwd ?? options.workspaceDir,
+            );
             liveScene = snap.scene;
           } catch {
             /* offline save allowed when EDA is not connected */
@@ -447,6 +460,9 @@ export async function handlePcbFloorplanBlocksRoutes(
             ...(lineWidthRaw !== undefined && Number.isFinite(Number(lineWidthRaw)) ? { lineWidthMm: Number(lineWidthRaw) } : {}),
             replaceExisting,
             preferredSession: requestedSession,
+            workspaceDir:
+              (typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : resolveWorkspaceForProject()) ??
+              options.workspaceDir,
           },
         );
         if (result.ok === false) {
@@ -514,8 +530,9 @@ export async function handlePcbFloorplanBlocksRoutes(
     if (urlPath === '/api/eda/pcb/blocks/build' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
+        const planning = body.action === 'plan' || body.action === 'draft' || body.action === 'rollback';
         const rbac = enforceAgentRbac({
-          allowedRoles: ['pcb_floorplan', 'pcb_layout', 'general'],
+          allowedRoles: planning ? ['pcb_floorplan', 'general'] : ['pcb_floorplan', 'pcb_layout', 'general'],
           body,
           checkModuleScope: body.action !== 'list' && !(body.action === 'delete' && body.clear_all === true),
         });
@@ -533,8 +550,15 @@ export async function handlePcbFloorplanBlocksRoutes(
           return true;
         }
         const cwd = resolveTrustedPcbCwd(serverCtx, body, rbac.resolved);
+        if (body.action === 'plan' || body.action === 'draft' || body.action === 'rollback') {
+          sendJson(200, await blockFirst.physicalPlanAction({
+            workspaceDir: cwd, action: body.action, plan_revision: body.plan_revision, candidate_id: body.candidate_id,
+            session: typeof body.session === 'string' ? body.session : undefined,
+          }));
+          return true;
+        }
         if (body.action === 'list') {
-          sendJson(200, { ok: true, blocks: blockFirst.listBlocks(cwd) });
+          sendJson(200, { ok: true, ...blockFirst.blockPlanStatus(cwd) });
           return true;
         }
         if (body.action === 'delete') {
@@ -547,6 +571,7 @@ export async function handlePcbFloorplanBlocksRoutes(
             return true;
           }
           const del = blockFirst.deleteBlocks({
+            plan_revision: body.plan_revision,
             workspaceDir: cwd,
             block_id:
               typeof body.block_id === 'string'
@@ -634,6 +659,7 @@ export async function handlePcbFloorplanBlocksRoutes(
               }))
           : undefined;
         const result = await blockFirst.buildBlock({
+          plan_revision: body.plan_revision,
           block_id: blockId,
           refs: Array.isArray(body.refs) ? (body.refs as string[]) : undefined,
           strategy: typeof body.strategy === 'string' ? body.strategy : undefined,
@@ -652,6 +678,7 @@ export async function handlePcbFloorplanBlocksRoutes(
           neighbor_block_ids: Array.isArray(body.neighbor_block_ids)
             ? (body.neighbor_block_ids as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
             : undefined,
+          ...(body.render_layer !== undefined ? { render_layer: body.render_layer as number | string } : {}),
           params:
             body.params && typeof body.params === 'object' && !Array.isArray(body.params)
               ? (body.params as Record<string, unknown>)
@@ -671,7 +698,8 @@ export async function handlePcbFloorplanBlocksRoutes(
         const body = await readJsonBody();
         const wantsApply = body.apply === true;
         const rbac = enforceAgentRbac({
-          allowedRoles: wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_review', 'general'],
+          allowedRoles: wantsApply ? ['general'] : body.accept_plan === true || body.trial_interfaces === true || body.joint_escape !== undefined || body.joint_escape_id !== undefined || body.routing_control !== undefined
+            ? ['pcb_floorplan', 'general'] : ['pcb_floorplan', 'pcb_review', 'general'],
           body,
         });
         if (!rbac.ok) {
@@ -741,6 +769,8 @@ export async function handlePcbFloorplanBlocksRoutes(
           ...(typeof body.allow_rotation === 'boolean' ? { allowRotation: body.allow_rotation } : {}),
           ...(typeof body.allow_variant_switch === 'boolean' ? { allowVariantSwitch: body.allow_variant_switch } : {}),
           ...(typeof body.legalize_only === 'boolean' ? { legalizeOnly: body.legalize_only } : {}),
+          ...(typeof body.auto_nudge === 'boolean' ? { autoNudge: body.auto_nudge } : {}),
+          ...(typeof body.dynamic_streets === 'boolean' ? { dynamicStreets: body.dynamic_streets } : {}),
           ...(typeof body.include_local_copper === 'boolean' ? { includeLocalCopper: body.include_local_copper } : {}),
           ...(typeof body.use_macro_prior === 'boolean' ? { useMacroPrior: body.use_macro_prior } : {}),
           ...(body.style === 'auto' || body.style === 'macro_prior' || body.style === 'compact_flow'
@@ -771,13 +801,36 @@ export async function handlePcbFloorplanBlocksRoutes(
                   : undefined;
               })()
             : undefined;
+        const blockSidesRaw =
+          body.block_sides && typeof body.block_sides === 'object' && !Array.isArray(body.block_sides)
+            ? (body.block_sides as Record<string, unknown>)
+            : undefined;
+        const blockSides: Record<string, 1 | 2> = {};
+        if (blockSidesRaw) {
+          for (const [k, v] of Object.entries(blockSidesRaw)) {
+            const bid = k.trim();
+            if (!bid) continue;
+            if (v === 2 || v === '2' || (typeof v === 'string' && v.trim().toLowerCase() === 'bottom')) {
+              blockSides[bid] = 2;
+            } else if (v === 1 || v === '1' || (typeof v === 'string' && v.trim().toLowerCase() === 'top')) {
+              blockSides[bid] = 1;
+            }
+          }
+        }
         const result = await blockFirst.packBlocks({
+          plan_revision: body.plan_revision, accept_plan: body.accept_plan === true,
+          trial_interfaces: body.trial_interfaces === true,
+          joint_escape: body.joint_escape, joint_escape_id: body.joint_escape_id,
+          routing_control:body.routing_control,
+          required_connections: body.required_connections,
           block_ids: Array.isArray(body.block_ids) ? (body.block_ids as string[]) : undefined,
+          ...(Object.keys(blockSides).length > 0 ? { block_sides: blockSides } : {}),
           options: opts,
           ...(zoomRegionMm ? { zoom_region_mm: zoomRegionMm } : {}),
           ...(typeof body.include_local_copper_visual === 'boolean'
             ? { include_local_copper_visual: body.include_local_copper_visual }
             : {}),
+          ...(body.render_layer !== undefined ? { render_layer: body.render_layer as number | string } : {}),
           apply: wantsApply,
           workspaceDir: cwd,
           session: typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined,
@@ -788,6 +841,9 @@ export async function handlePcbFloorplanBlocksRoutes(
           ...(result.staged_id ? { staged_id: result.staged_id } : {}),
           ...(result.checkpoint_id ? { checkpoint_id: result.checkpoint_id } : {}),
           diagnostics: result.diagnostics,
+          pack_connectivity: result.pack_connectivity,
+          ...(result.physical_plan ? { physical_plan: result.physical_plan } : {}),
+          ...(result.routing_global ? { routing_global: result.routing_global } : {}),
           metrics: result.packed.metrics,
           ...(result.packed.macroPrior ? { macro_prior: result.packed.macroPrior } : {}),
           ...(body.include_ascii === true ? { ascii_map: result.packed.asciiMap, legend: result.packed.legend } : {}),
@@ -863,7 +919,12 @@ export async function handlePcbFloorplanBlocksRoutes(
         if (!scene) {
           const requestedSession =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
-          const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+          const snap = await capturePcbSceneReadOnly(
+            options.pcbCliOverride ?? bridge,
+            withCanvasLock,
+            requestedSession,
+            cwd ?? options.workspaceDir,
+          );
           scene = snap.scene;
         } else if (hasExplicitIdentity) {
           const explicitIdentity = resolvePcbBoardIdentity(body);

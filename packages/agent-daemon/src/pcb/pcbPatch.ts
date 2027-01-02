@@ -7,7 +7,13 @@
  * Nothing touches the live EasyEDA Pro canvas before passing locked-ref + physical validation.
  */
 import crypto from 'node:crypto';
+import type { PcbConstraints } from '@eda-pi/protocol';
 import { boxInsideBoardPolygonNm, convexPolyInsideBoardPolygonNm } from './boardGeometry.js';
+import {
+  checkPatchAgainstDesignRules,
+  resolveEffectiveDesignRules,
+  type EffectiveDesignRules,
+} from './designRules.js';
 import type { BoundsNm } from './padBounds.js';
 import type { PointNm } from './peripheralTypes.js';
 import { mirrorBoundsY, moveBox } from './pose.js';
@@ -214,6 +220,14 @@ export interface PcbPatchValidationOptions {
   silkscreenOnly?: boolean;
   /** Maximum operations allowed in one patch (default 4000). */
   maxOps?: number;
+  /** Optional resolved effective design rules floor (P0-1). Auto-resolved from `scene.editorRules` when omitted. */
+  effectiveRules?: EffectiveDesignRules | null;
+  /** Optional project constraints for resolving effective design rules when `effectiveRules` is omitted. */
+  constraints?: PcbConstraints | null;
+  /** Optional workspace directory for cached `.eda-agent/pcb-editor-rules.json` lookup. */
+  workspaceDir?: string;
+  /** Explicitly opt out of the editor DRC minimum width/via floor (default false). */
+  allowRuleUnderEditor?: boolean;
 }
 
 export interface PcbPatchValidationResult {
@@ -800,14 +814,31 @@ export function transformPartSubBoxNm(
   return { minXNm, minYNm, maxXNm, maxYNm };
 }
 
-function layersCollide(layerA: number, layerB: number, hasThruA: boolean, hasThruB: boolean): boolean {
-  if (hasThruA || hasThruB) return true;
-  if (layerA === 3 || layerB === 3) return true;
-  return layerA === layerB;
+function hasThroughHoleFeature(part: Body): boolean {
+  return (
+    part.pins.some((p) => p.layer === 12 || p.layer === 3 || (p.layer !== 1 && p.layer !== 2)) ||
+    (part.holes ?? []).some((h) => h.kind !== 'copper')
+  );
 }
 
-function hasThroughHolePin(part: Body): boolean {
-  return part.pins.some((p) => p.layer === 12 || p.layer === 3 || (p.layer !== 1 && p.layer !== 2));
+function collectPartThruSubObbs(
+  part: Body,
+  xMm: number,
+  yMm: number,
+  rotationDeg: number,
+  layer: 1 | 2,
+): ObbMm[] {
+  const out: ObbMm[] = [];
+  for (const pin of part.pins) {
+    if (pin.layer === 12 || pin.layer === 3 || (pin.layer !== 1 && pin.layer !== 2)) {
+      out.push(transformPartSubObbMm(part, pin.bounds, xMm, yMm, rotationDeg, layer));
+    }
+  }
+  for (const h of part.holes ?? []) {
+    if (h.kind === 'copper') continue;
+    out.push(transformPartSubObbMm(part, h.bounds, xMm, yMm, rotationDeg, layer));
+  }
+  return out;
 }
 
 export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult['summary'] {
@@ -898,9 +929,10 @@ export function countPatchOperations(patch: PcbPatch): PcbPatchValidationResult[
  * 3. Exact board-polygon / hole containment and pairwise component clearance checks.
  * 4. Emits an exact `inversePatch` for rollback snapshots.
  */
-const EDGE_OVERHANG_REF_RE = /^(?:J|CN|CON|USB|JK|SW|BTN|KEY|ANT|BT|RF)\d*$/i;
+const EDGE_OVERHANG_REF_RE = /^(?:J|CN|CON|USB|JK|SW|BTN|KEY|ANT|RF)\d*$/i;
 const EDGE_OVERHANG_NAME_RE =
-  /(?:TYPE[\s_-]?C|USB|HDMI|RJ45|ETHERNET|AUDIO|JACK|PJ-?3\d{2}|HEADPHONE|EARPHONE|MICRO[\s_-]?SD|TF[\s_-]?CARD|SD[\s_-]?CARD|CARD[\s_-]?SLOT|BARREL|DC[\s_-]?JACK|SMA|BNC|RP-?SMA|WROOM|WROVER|ESP32|ESP8266|NRF52|PCB[\s_-]?ANT|ANTENNA|TACTILE|SLIDE[\s_-]?SW|TOGGLE|ENCODER)/i;
+  /(?:TYPE[\s_-]?C|USB|HDMI|RJ45|ETHERNET|AUDIO|JACK|PJ-?3\d{2}|HEADPHONE|EARPHONE|MICRO[\s_-]?SD|TF[\s_-]?CARD|SD[\s_-]?CARD|CARD[\s_-]?SLOT|BARREL|DC[\s_-]?JACK|SMA|BNC|RP-?SMA|WROOM|WROVER|ESP32|ESP8266|NRF52|PCB[\s_-]?ANT|ANTENNA|BLUETOOTH|BLE[\s_-]?MOD|TACTILE|SLIDE[\s_-]?SW|TOGGLE|ENCODER)/i;
+const BATTERY_HOLDER_RE = /(?:BATT|BATTERY|HOLDER|CELL|18650|CR2032|BH-?AA|AA[\s_-]?HOLDER|AAA[\s_-]?HOLDER)/i;
 export const MAX_EDGE_OVERHANG_MM = 4.0;
 const MAX_EDGE_OVERHANG_NM = Math.round(MAX_EDGE_OVERHANG_MM * 1e6);
 const EDGE_OVERHANG_PAD_CLEARANCE_NM = 200_000; // 0.20 mm JLCPCB pad-to-board-edge minimum
@@ -909,10 +941,15 @@ const EDGE_OVERHANG_PAD_CLEARANCE_NM = 200_000; // 0.20 mm JLCPCB pad-to-board-e
  * Identify board-edge mating connectors, side switches, and PCB-antenna modules whose
  * mechanical front lip / barrel / antenna nose is physically designed to sit flush (`0 mm`)
  * or protrude cleanly across the outer PCB edge while keeping all copper pads safely inside.
+ * Note: IEEE/IPC `BT*` designators denote battery holders (NOT RF antennas) unless their name
+ * explicitly declares a Bluetooth/antenna module.
  */
 export function isBoardEdgeOverhangPart(part: Pick<Body, 'ref' | 'name'>): boolean {
   const ref = String(part.ref ?? '').trim();
   const name = String(part.name ?? '').trim();
+  if (/^BT\d*$/i.test(ref) && (!name || BATTERY_HOLDER_RE.test(name) || !EDGE_OVERHANG_NAME_RE.test(name))) {
+    return false;
+  }
   return EDGE_OVERHANG_REF_RE.test(ref) || (Boolean(name) && EDGE_OVERHANG_NAME_RE.test(name));
 }
 
@@ -1041,7 +1078,7 @@ export function validatePcbPatchOffline(
       bounds: moved.bounds,
       obb: moved.obb,
       layer: moved.layer,
-      thru: hasThroughHolePin(part),
+      thru: hasThroughHoleFeature(part),
     });
     transformedBoundsByRef[part.ref] = moved.bounds;
 
@@ -1072,6 +1109,57 @@ export function validatePcbPatchOffline(
       otherObbCache.set(part.id, obb);
     }
     return obb;
+  };
+  const movedThruCache = new Map<string, ObbMm[]>();
+  const getMovedThruObbs = (item: { part: Body; op: PcbPartMoveOp; layer: number; thru: boolean }): ObbMm[] => {
+    if (!item.thru) return [];
+    let list = movedThruCache.get(item.part.id);
+    if (!list) {
+      list = collectPartThruSubObbs(
+        item.part,
+        item.op.xMm,
+        item.op.yMm,
+        item.op.rotationDeg ?? item.part.rotation,
+        item.layer === 2 ? 2 : 1,
+      );
+      movedThruCache.set(item.part.id, list);
+    }
+    return list;
+  };
+  const otherThruCache = new Map<string, ObbMm[]>();
+  const getOtherThruObbs = (part: Body): ObbMm[] => {
+    if (!hasThroughHoleFeature(part)) return [];
+    let list = otherThruCache.get(part.id);
+    if (!list) {
+      list = collectPartThruSubObbs(
+        part,
+        part.xNm / 1e6,
+        part.yNm / 1e6,
+        part.rotation,
+        part.layer === 2 ? 2 : 1,
+      );
+      otherThruCache.set(part.id, list);
+    }
+    return list;
+  };
+  const oppositeSideHitsThru = (
+    obbA: ObbMm,
+    thruA: ObbMm[],
+    obbB: ObbMm,
+    thruB: ObbMm[],
+  ): boolean => {
+    for (const tb of thruB) {
+      if (computeObbPairCollisionMtvMm(obbA, tb, gapMm).colliding) return true;
+    }
+    for (const ta of thruA) {
+      if (computeObbPairCollisionMtvMm(ta, obbB, gapMm).colliding) return true;
+    }
+    for (const ta of thruA) {
+      for (const tb of thruB) {
+        if (computeObbPairCollisionMtvMm(ta, tb, gapMm).colliding) return true;
+      }
+    }
+    return false;
   };
 
   for (const item of movedList) {
@@ -1160,11 +1248,19 @@ export function validatePcbPatchOffline(
           other.bounds.minYNm < scene.board.maxYNm;
         if (!otherInBoard) continue;
       }
-      if (!layersCollide(item.layer, other.layer, item.thru, hasThroughHolePin(other))) continue;
+      const otherThru = hasThroughHoleFeature(other);
+      const sameSide = item.layer === other.layer || item.layer === 3 || other.layer === 3;
+      if (!sameSide && !item.thru && !otherThru) continue;
       if (!clear(item.bounds, other.bounds, gapNm)) {
-        const useObb = isNonCardinalAngleDeg(item.obb.angleDeg) || isNonCardinalAngleDeg(other.rotation);
-        if (!useObb || computeObbPairCollisionMtvMm(item.obb, getOtherObb(other), gapMm).colliding) {
-          errors.push(`器件 ${item.part.ref} 与未移动器件 ${other.ref} 发生碰撞或间距不足`);
+        if (sameSide) {
+          const useObb = isNonCardinalAngleDeg(item.obb.angleDeg) || isNonCardinalAngleDeg(other.rotation);
+          if (!useObb || computeObbPairCollisionMtvMm(item.obb, getOtherObb(other), gapMm).colliding) {
+            errors.push(`器件 ${item.part.ref} 与未移动器件 ${other.ref} 发生碰撞或间距不足`);
+          }
+        } else if (
+          oppositeSideHitsThru(item.obb, getMovedThruObbs(item), getOtherObb(other), getOtherThruObbs(other))
+        ) {
+          errors.push(`器件 ${item.part.ref} 与异面通孔器件 ${other.ref} 的穿板焊盘/过孔禁区发生碰撞或间距不足`);
         }
       }
     }
@@ -1178,11 +1274,20 @@ export function validatePcbPatchOffline(
       for (let j = i + 1; j < movedList.length; j++) {
         const b = movedList[j];
         if (b.part.addIntoBom === false && b.part.pins.length === 0) continue;
-        if (!layersCollide(a.layer, b.layer, a.thru, b.thru)) continue;
+        const sameSide = a.layer === b.layer || a.layer === 3 || b.layer === 3;
+        if (!sameSide && !a.thru && !b.thru) continue;
         if (!clear(a.bounds, b.bounds, gapNm)) {
-          const useObb = isNonCardinalAngleDeg(a.obb.angleDeg) || isNonCardinalAngleDeg(b.obb.angleDeg);
-          if (!useObb || computeObbPairCollisionMtvMm(a.obb, b.obb, gapMm).colliding) {
-            errors.push(`器件 ${a.part.ref} 与 ${b.part.ref} 碰撞或间距小于 ${(gapNm / 1e6).toFixed(2)} mm`);
+          if (sameSide) {
+            const useObb = isNonCardinalAngleDeg(a.obb.angleDeg) || isNonCardinalAngleDeg(b.obb.angleDeg);
+            if (!useObb || computeObbPairCollisionMtvMm(a.obb, b.obb, gapMm).colliding) {
+              errors.push(`器件 ${a.part.ref} 与 ${b.part.ref} 碰撞或间距小于 ${(gapNm / 1e6).toFixed(2)} mm`);
+            }
+          } else if (
+            oppositeSideHitsThru(a.obb, getMovedThruObbs(a), b.obb, getMovedThruObbs(b))
+          ) {
+            errors.push(
+              `器件 ${a.part.ref} 与异面通孔器件 ${b.part.ref} 的穿板焊盘/过孔禁区碰撞或间距小于 ${(gapNm / 1e6).toFixed(2)} mm`,
+            );
           }
         }
       }
@@ -1356,6 +1461,19 @@ export function validatePcbPatchOffline(
           }
         }
       }
+    }
+  }
+
+  // P0-1: Hard unified editor design-rule floor check (`addTracks`, `addVias`, `modifyVias`)
+  const effRules =
+    opts.effectiveRules ??
+    (scene.editorRules || opts.workspaceDir
+      ? resolveEffectiveDesignRules(scene, opts.constraints, opts.workspaceDir)
+      : undefined);
+  if (effRules?.hasEditorRules && opts.allowRuleUnderEditor !== true) {
+    const ruleCheck = checkPatchAgainstDesignRules(patch, effRules, { allowRuleUnderEditor: false });
+    if (!ruleCheck.ok) {
+      errors.push(...ruleCheck.violations);
     }
   }
 

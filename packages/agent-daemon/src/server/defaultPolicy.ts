@@ -103,9 +103,16 @@ export function createDefaultRoutePolicyResolver(
       if (spec.kind === 'analyze') {
         return wantsApply ? ['general'] : ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'general'];
       }
-      // `place.rework_region` dual-mode sandbox: `pcb_layout` may iterate purely in memory (`apply=false`)
-      // to emit a scope-verified `staged_id`, while live landing (`apply=true`) stays strictly `pcb_floorplan`/`general`!
-      if (tid === 'place.rework_region') {
+      // Dual-mode sandbox placement & joint-reroute diagnostic rulers (`place.rework_region`,
+      // `place.relative`, `place.array`, `route.joint_reroute`):
+      // `pcb_layout` may iterate purely in memory (`apply=false`) to diagnose blocking nets or emit
+      // a scope-verified `staged_id`, while live landing (`apply=true`) stays strictly `pcb_floorplan`/`general`!
+      if (
+        tid === 'place.rework_region' ||
+        tid === 'place.relative' ||
+        tid === 'place.array' ||
+        tid === 'route.joint_reroute'
+      ) {
         return wantsApply ? ['pcb_floorplan', 'general'] : ['pcb_floorplan', 'pcb_layout', 'general'];
       }
       // spec.kind === 'patch' (routing/pour/gloss/via): owned exclusively by pcb_floorplan & general!
@@ -344,6 +351,18 @@ export function createDefaultRoutePolicyResolver(
         }
         if (routePath === '/api/workflow/module/sync-blueprint') {
           return { allowedRoles: ['audit', 'orchestrator', 'general'] };
+        }
+        if (routePath === '/api/workflow/eco/pin-swap') {
+          const act = typeof body?.action === 'string' ? body.action.trim().toLowerCase() : 'list';
+          if (act === 'list' || act === 'inspect' || act === 'verify_pcb') {
+            return {
+              allowedRoles: ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'orchestrator', 'script', 'audit', 'general'],
+            };
+          }
+          if (act === 'sync_to_pcb') {
+            return { allowedRoles: ['pcb_floorplan', 'general'] };
+          }
+          return { allowedRoles: ['pcb_floorplan', 'orchestrator', 'script', 'audit', 'general'] };
         }
         if (routePath === '/api/workflow/artifact' || routePath === '/api/workflow/task-status') {
           return { allowedRoles: ['orchestrator', 'selection', 'library', 'script', 'audit', 'general'] };

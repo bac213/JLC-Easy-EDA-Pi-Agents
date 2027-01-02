@@ -3,7 +3,7 @@ import type { ServerContext, RequestContext } from '../types.js';
 import { formatMicroSummaryForApi, migrateLayoutGateTicket, formatMicroJudgeForApi } from '../pcbRouteHelpers.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { capturePcbSceneReadOnly, listPcbGuiSessions, probePcbWithoutOutline } from '../../pcb/layoutService.js';
+import { capturePcbSceneReadOnly, listPcbGuiSessions, probePcbWithoutOutline, resolvePcbGuiSession } from '../../pcb/layoutService.js';
 import { estimateRecommendedBoardSizesMm } from '../../pcb/boardGeometry.js';
 import { readPcbBrief, savePcbBrief, scanProjectForPcbHandoff } from '../../pcb/briefStore.js';
 import { readOnlyPlacementsToMacroHints, readPcbFloorplan, saveSchematicLayoutHints } from '../../pcb/floorplanService.js';
@@ -42,9 +42,22 @@ export async function handlePcbOverviewHandoffRoutes(
         let captureError: string | undefined;
         const requestedSession =
           typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
-        if (sessions.length > 0 && (requestedSession || sessions.length === 1)) {
+        const resolvedForOverview =
+          sessions.length > 0
+            ? await resolvePcbGuiSession(options.pcbCliOverride ?? bridge, {
+                preferredSession: requestedSession,
+                workspaceDir: cwd ?? options.workspaceDir,
+              }).catch(() => ({ picked: undefined, alive: sessions }))
+            : { picked: undefined, alive: sessions };
+        const effectiveOverviewSession = requestedSession ?? resolvedForOverview.picked?.id;
+        if (sessions.length > 0 && effectiveOverviewSession) {
           try {
-            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(
+              options.pcbCliOverride ?? bridge,
+              withCanvasLock,
+              effectiveOverviewSession,
+              cwd ?? options.workspaceDir,
+            );
             const boardW =
               Math.round((snap.scene.board.maxXNm - snap.scene.board.minXNm) / 10_000) / 100;
             const boardH =
@@ -97,7 +110,8 @@ export async function handlePcbOverviewHandoffRoutes(
                 const probe = await probePcbWithoutOutline(
                   options.pcbCliOverride ?? bridge,
                   withCanvasLock,
-                  requestedSession,
+                  effectiveOverviewSession,
+                  cwd ?? options.workspaceDir,
                 );
                 if (probe) {
                   activeBoard = probe as unknown as Record<string, unknown>;
@@ -156,7 +170,12 @@ export async function handlePcbOverviewHandoffRoutes(
         let pcbNote: string | undefined;
         if (includePcb) {
           try {
-            const snap = await capturePcbSceneReadOnly(options.pcbCliOverride ?? bridge, withCanvasLock, requestedSession);
+            const snap = await capturePcbSceneReadOnly(
+              options.pcbCliOverride ?? bridge,
+              withCanvasLock,
+              requestedSession,
+              cwd ?? options.workspaceDir,
+            );
             pcbScene = snap.scene;
           } catch (err) {
             pcbNote = err instanceof Error ? err.message : String(err);
@@ -685,14 +704,15 @@ export async function handlePcbOverviewHandoffRoutes(
               }
             : null;
         } else {
-          const sessions = await listPcbGuiSessions(options.pcbCliOverride ?? bridge);
           const requested =
             typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
-          const picked = requested
-            ? sessions.find((s) => s.id === requested)
-            : sessions.length === 1
-              ? sessions[0]
-              : undefined;
+          const wsForInspect =
+            (typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : resolveWorkspaceForProject()) ??
+            options.workspaceDir;
+          const { picked, alive: sessions } = await resolvePcbGuiSession(options.pcbCliOverride ?? bridge, {
+            preferredSession: requested,
+            workspaceDir: wsForInspect,
+          });
           if (!picked) {
             sendJson(400, {
               ok: false,

@@ -17,7 +17,8 @@ import { classifyNetHeuristic, readPcbConstraints, readPcbConstraintsStrict, sav
 import type { previewCopper } from './copperPreview.js';
 import type { drawing } from './layoutService.js';
 import type { Edit } from './placementEdit.js';
-import { GAP, type Scene } from './scene.js';
+import type { EffectiveDesignRules } from './designRules.js';
+import { GAP, type EditorDesignRules, type Scene } from './scene.js';
 
 export const PCB_MODULES_DIR_REL = '.eda-agent/pcb-modules';
 
@@ -744,12 +745,39 @@ export function resolveNetRoutingRule(
     defaultViaDiameterMm?: number;
     powerDefaultWidthMm?: number;
     usePowerSmartDefault?: boolean;
+    /** P0-1: Unified editor + constraints hard floor (never clamps below live editor DRC minimums). */
+    effectiveRules?: EffectiveDesignRules | null;
+    editorRules?: EditorDesignRules | null;
   } = {},
 ): ResolvedNetRoutingRule {
-  const clampW = (v: number) => Math.round(Math.max(0.08, Math.min(10, v)) * 10000) / 10000;
-  const clampC = (v: number) => Math.round(Math.max(0.08, Math.min(5, v)) * 10000) / 10000;
-  const defaultWidthMm = clampW(Number.isFinite(opts.defaultWidthMm) ? opts.defaultWidthMm! : 0.15);
-  const defaultClearanceMm = clampC(Number.isFinite(opts.defaultClearanceMm) ? opts.defaultClearanceMm! : 0.15);
+  const floorW = Math.max(
+    0.08,
+    opts.effectiveRules?.minTrackWidthMm ?? opts.editorRules?.minTrackWidthMm ?? 0.08,
+  );
+  const floorC = Math.max(
+    0.08,
+    opts.effectiveRules?.minClearanceMm ?? opts.editorRules?.minClearanceMm ?? 0.08,
+  );
+  const floorViaHole = Math.max(
+    0.1,
+    opts.effectiveRules?.minViaHoleMm ?? opts.editorRules?.minViaHoleMm ?? 0.1,
+  );
+  const floorViaDiam = Math.max(
+    floorViaHole + 0.1,
+    opts.effectiveRules?.minViaDiameterMm ?? opts.editorRules?.minViaDiameterMm ?? 0.2,
+  );
+  const clampW = (v: number) => Math.round(Math.max(floorW, Math.min(10, v)) * 10000) / 10000;
+  const clampC = (v: number) => Math.round(Math.max(floorC, Math.min(5, v)) * 10000) / 10000;
+  const defaultWidthMm = clampW(
+    Number.isFinite(opts.defaultWidthMm)
+      ? opts.defaultWidthMm!
+      : (opts.effectiveRules?.defaultTrackWidthMm ?? opts.editorRules?.defaultTrackWidthMm ?? 0.15),
+  );
+  const defaultClearanceMm = clampC(
+    Number.isFinite(opts.defaultClearanceMm)
+      ? opts.defaultClearanceMm!
+      : (opts.effectiveRules?.defaultClearanceMm ?? opts.editorRules?.minClearanceMm ?? 0.15),
+  );
   const powerDefaultWidthMm = clampW(
     Number.isFinite(opts.powerDefaultWidthMm) ? opts.powerDefaultWidthMm! : Math.max(0.3, defaultWidthMm),
   );
@@ -806,11 +834,13 @@ export function resolveNetRoutingRule(
   }
 
   // Resolve board-level fallback via spec -> call scalar default -> per-net rule -> per-net override
+  const fbViaHole = Math.max(floorViaHole, opts.effectiveRules?.defaultViaHoleMm ?? opts.editorRules?.defaultViaHoleMm ?? 0.3);
+  const fbViaDiam = Math.max(floorViaDiam, fbViaHole + 0.1, opts.effectiveRules?.defaultViaDiameterMm ?? opts.editorRules?.defaultViaDiameterMm ?? 0.6);
   const boardVia = resolveViaSpecMm({
     holeMm: opts.constraints?.default_via_hole_mm,
     diameterMm: opts.constraints?.default_via_diameter_mm,
-    fallbackHoleMm: 0.3,
-    fallbackDiameterMm: 0.6,
+    fallbackHoleMm: fbViaHole,
+    fallbackDiameterMm: fbViaDiam,
   });
   const hasBoardVia =
     opts.constraints?.default_via_hole_mm !== undefined || opts.constraints?.default_via_diameter_mm !== undefined;
@@ -854,6 +884,11 @@ export function resolveNetRoutingRule(
     viaSource = 'net_rule';
   }
 
+  // Enforce P0-1 editor minimum via hole / outer diameter floor across all precedence tiers
+  const enforcedViaHoleMm = Math.round(Math.max(floorViaHole, viaResolved.viaHoleMm) * 10000) / 10000;
+  const enforcedViaDiamMm =
+    Math.round(Math.max(floorViaDiam, enforcedViaHoleMm + 0.1, viaResolved.viaDiameterMm) * 10000) / 10000;
+
   return {
     widthMm,
     clearanceMm,
@@ -863,10 +898,10 @@ export function resolveNetRoutingRule(
     ...(matchedPattern ? { matchedPattern } : {}),
     ...(bestRule?.impedance_ohm !== undefined ? { impedanceOhm: bestRule.impedance_ohm } : {}),
     ...(bestRule?.diff_gap_mm !== undefined ? { diffGapMm: bestRule.diff_gap_mm } : {}),
-    viaDiameterMm: viaResolved.viaDiameterMm,
-    viaHoleMm: viaResolved.viaHoleMm,
-    viaDiameterNm: viaResolved.viaDiameterNm,
-    viaHoleNm: viaResolved.viaHoleNm,
+    viaDiameterMm: enforcedViaDiamMm,
+    viaHoleMm: enforcedViaHoleMm,
+    viaDiameterNm: Math.round(enforcedViaDiamMm * 1e6),
+    viaHoleNm: Math.round(enforcedViaHoleMm * 1e6),
     viaSource,
   };
 }

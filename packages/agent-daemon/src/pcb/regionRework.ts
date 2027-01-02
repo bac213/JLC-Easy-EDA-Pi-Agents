@@ -12,6 +12,7 @@
  */
 import type { PcbConstraints } from '@eda-pi/protocol';
 import { readPcbConstraints } from './briefStore.js';
+import { auditSceneIcStreetDensity, type IcStreetDensityAudit } from './blockSynthesizer.js';
 import {
   evaluatePlacementRescueGate,
   extractCongestionHotspots,
@@ -20,6 +21,10 @@ import {
   type PlacementRescueState,
   type RescuePartSummary,
 } from './congestionRescue.js';
+import {
+  assertCallerRoutingParamsRespectRules,
+  resolveEffectiveDesignRules,
+} from './designRules.js';
 import { isGndNetName, resolveNetRoutingRule } from './localStageService.js';
 import type { BoundsNm } from './padBounds.js';
 import {
@@ -62,13 +67,18 @@ import {
   buildRoute3DPatchFromScene,
   collectUnroutedGuardSoftKeepoutHints,
   finiteOr,
+  isProtectedNet,
+  resolveAdaptiveRoutingGridNm,
   parseNumericMap,
   planIncrementalNetConnections,
   r4,
+  resolveProtectedCopperSets,
+  withClearanceOverridesConstraints,
 } from './block-first/patchBuilders.js';
 
 export type ReworkRipupMode = 'region_clip' | 'affected_nets' | 'none';
 export type ReworkTriageStatus =
+  | 'geometry_only'
   | 'solved'
   | 'partial'
   | 'boundary_blocked'
@@ -142,6 +152,8 @@ export interface RegionReworkResult {
   }>;
   validationErrors: string[];
   validationWarnings: string[];
+  netClearancesMm?: Record<string, number>;
+  protectedPrimitivesPreserved?: number;
   durationMs: number;
   patch: PcbPatch;
   visual: RegionReworkVisualPayload;
@@ -477,6 +489,7 @@ export async function buildRegionReworkPatchFromScene(
       : null;
 
   const constraints: PcbConstraints | null = opts.workspaceDir ? readPcbConstraints(opts.workspaceDir) : null;
+  const { protectedNetKeys, protectedPrimitiveIds } = resolveProtectedCopperSets(params, constraints);
   const partByKey = new Map<string, Body>();
   for (const p of scene.parts) {
     partByKey.set(normalizeRefKey(p.ref), p);
@@ -766,9 +779,23 @@ export async function buildRegionReworkPatchFromScene(
 
   const isLockedPrim = (p: unknown): boolean =>
     Boolean((p as { locked?: boolean; fixed?: boolean } | null)?.locked || (p as { fixed?: boolean } | null)?.fixed);
+  const isProtectedPrim = (p: { id?: string; net?: string }): boolean =>
+    (Boolean(p.id) && protectedPrimitiveIds.has(p.id!)) || isProtectedNet(p.net, protectedNetKeys);
+  let protectedPrimitivesPreserved = 0;
 
   for (const tr of allSceneTracks) {
     if (isLockedPrim(tr)) continue;
+    if (isProtectedPrim(tr)) {
+      // Never rip protected tracks (e.g. NFC planar coil); treat them as immovable obstacles
+      const hitsZone =
+        Boolean(clipSegmentToBox(tr.a, tr.b, expand(reworkBox, Math.round(tr.widthNm * 0.5)))) ||
+        trackTouchesPads(tr, movedPartOldPads) ||
+        trackTouchesPads(tr, movedPartNewPads) ||
+        extraRipupNets.has((tr.net ?? '').trim()) ||
+        reworkPartNets.has((tr.net ?? '').trim());
+      if (hitsZone) protectedPrimitivesPreserved++;
+      continue;
+    }
     const net = (tr.net ?? '').trim();
     const isGnd = isGndNetName(net);
     let shouldRip = false;
@@ -797,6 +824,16 @@ export async function buildRegionReworkPatchFromScene(
 
   for (const via of allSceneVias) {
     if (isLockedPrim(via)) continue;
+    if (isProtectedPrim(via)) {
+      const hitsZone =
+        boxesOverlap(via.bounds, reworkBox) ||
+        movedPartOldPads.some((p) => boxesOverlap(via.bounds, p.bounds, 100_000)) ||
+        movedPartNewPads.some((p) => boxesOverlap(via.bounds, p.bounds, 120_000)) ||
+        extraRipupNets.has((via.net ?? '').trim()) ||
+        reworkPartNets.has((via.net ?? '').trim());
+      if (hitsZone) protectedPrimitivesPreserved++;
+      continue;
+    }
     const net = (via.net ?? '').trim();
     const isGnd = isGndNetName(net);
     let shouldRip = false;
@@ -966,12 +1003,13 @@ export async function buildRegionReworkPatchFromScene(
   }
 
   // 4. Target nets to route inside the rework sandbox: all non-GND nets touching reworkRefs + all ripped nets
+  //    (excluding protected nets so protected copper is never modified)
   const targetNetSet = new Set<string>();
   for (const n of reworkPartNets) {
-    if (!isGndNetName(n)) targetNetSet.add(n);
+    if (!isGndNetName(n) && !isProtectedNet(n, protectedNetKeys)) targetNetSet.add(n);
   }
   for (const n of rippedNets) {
-    if (!isGndNetName(n)) targetNetSet.add(n);
+    if (!isGndNetName(n) && !isProtectedNet(n, protectedNetKeys)) targetNetSet.add(n);
   }
   if (!sceneHasPours && rippedGndCount > 0 && ripupGnd) {
     for (const tr of allSceneTracks) {
@@ -987,8 +1025,25 @@ export async function buildRegionReworkPatchFromScene(
   const effectiveLayers = resolveDefaultRoutingLayers(scene, {
     ...(explicitLayers?.length ? { requestedLayers: explicitLayers } : {}),
   });
-  const trackWidthMm = Math.max(0.08, Math.min(5, finiteOr(params.track_width_mm, 0.15)));
-  const clearanceMm = Math.max(0.08, Math.min(2, finiteOr(params.clearance_mm, 0.15)));
+  const effectiveRules = resolveEffectiveDesignRules(scene, constraints, opts.workspaceDir);
+  assertCallerRoutingParamsRespectRules(
+    {
+      track_width_mm: params.track_width_mm,
+      clearance_mm: params.clearance_mm,
+      via_hole_mm: params.via_hole_mm,
+      via_diameter_mm: params.via_diameter_mm,
+      allow_rule_under_editor: params.allow_rule_under_editor,
+    },
+    effectiveRules,
+  );
+  const trackWidthMm = Math.max(
+    effectiveRules.minTrackWidthMm,
+    Math.min(5, finiteOr(params.track_width_mm, effectiveRules.defaultTrackWidthMm)),
+  );
+  const clearanceMm = Math.max(
+    effectiveRules.minClearanceMm,
+    Math.min(2, finiteOr(params.clearance_mm, effectiveRules.defaultClearanceMm)),
+  );
   const explicitViaHoleMm =
     typeof params.via_hole_mm === 'number' && Number.isFinite(params.via_hole_mm) && params.via_hole_mm > 0
       ? params.via_hole_mm
@@ -1001,11 +1056,22 @@ export async function buildRegionReworkPatchFromScene(
   const overrideClearancesMm = parseNumericMap(params.net_clearances_mm);
   const overrideViaHolesMm = parseNumericMap(params.net_via_holes_mm);
   const overrideViaDiametersMm = parseNumericMap(params.net_via_diameters_mm);
+  assertCallerRoutingParamsRespectRules(
+    {
+      net_widths_mm: overrideWidthsMm,
+      net_clearances_mm: overrideClearancesMm,
+      net_via_holes_mm: overrideViaHolesMm,
+      net_via_diameters_mm: overrideViaDiametersMm,
+      allow_rule_under_editor: params.allow_rule_under_editor,
+    },
+    effectiveRules,
+  );
   const allowVias = params.allow_vias !== false;
   const cornerStyle = parseTrackCornerStyle(params.corner_style ?? params.style, 'chamfer45');
   const routeTimeoutMs = Math.max(5_000, Math.min(90_000, finiteOr(params.timeout_ms, 35_000)));
   const defaultViaRule = resolveNetRoutingRule('', {
     constraints,
+    effectiveRules,
     defaultViaHoleMm: explicitViaHoleMm,
     defaultViaDiameterMm: explicitViaDiamMm,
   });
@@ -1112,8 +1178,20 @@ export async function buildRegionReworkPatchFromScene(
   let unresolvedRatlines: RegionReworkVisualPayload['unresolvedRatlines'] = [];
   let congestionV2: CongestionHeatmapV2Output | undefined;
   let routePlanTotalConns = 0;
+  let resolvedNetClearancesMm: Record<string, number> | undefined = beforePlan?.resolvedNetClearancesMm;
 
   const shouldRoute = params.skip_route !== true && targetNets.length > 0;
+  if (params.skip_route === true && targetNets.length > 0) {
+    // No solver output is not evidence of connectivity. Include the opens caused
+    // by the proposed moves and deletions, without synthetic boundary terminals.
+    const pending = planIncrementalNetConnections(virtualScene, targetNets, {
+      effectiveLayers, constraints, defaultWidthMm: trackWidthMm,
+      defaultClearanceMm: clearanceMm, usePowerSmartDefault: false, incremental: true,
+    }).connections;
+    routePlanTotalConns = pending.length;
+    unresolvedOut = pending.map(({ id, net }) => ({ id, net, reason: 'skip_route' }));
+    unresolvedRatlines = pending.map(({ net, fromPt, toPt }) => ({ net, fromPt, toPt, reason: 'skip_route' }));
+  }
   if (shouldRoute) {
     // Inject Boundary Anchor Terminals as a synthetic virtual part ONLY for `planIncrementalNetConnections`
     const anchorHalfNm = 100_000;
@@ -1163,8 +1241,10 @@ export async function buildRegionReworkPatchFromScene(
       defaultViaDiameterMm: explicitViaDiamMm,
       usePowerSmartDefault: params.track_width_mm === undefined,
       incremental: true,
+      protectedNetKeys,
     });
     routePlanTotalConns = routePlan.connections.length;
+    resolvedNetClearancesMm = routePlan.resolvedNetClearancesMm;
 
     if (routePlan.connections.length > 0) {
       const usable = expand(scene.board, -EDGE);
@@ -1182,7 +1262,11 @@ export async function buildRegionReworkPatchFromScene(
         b: tr.b,
       }));
       const allObstacles = virtualObstacles
-        .filter((o) => !exactVirtualTrackIds.has(o.id) && o.type !== 'Pour' && o.type !== 'Poured')
+        .filter((o) => {
+          if (exactVirtualTrackIds.has(o.id)) return false;
+          if (protectedPrimitiveIds.has(o.id) || isProtectedNet(o.net, protectedNetKeys)) return true;
+          return o.type !== 'Pour' && o.type !== 'Poured';
+        })
         .map((o) => ({
           layer: o.type === 'Via' || o.type === 'BoardVoid' || o.layer === 11 ? 12 : o.layer,
           net: o.net,
@@ -1246,11 +1330,20 @@ export async function buildRegionReworkPatchFromScene(
         maxYNm: Math.min(scene.board.maxYNm, wMaxY + 8_000_000),
       };
       const extWin = expand(routeWindow, 2_000_000);
+      const explicitGridMm =
+        typeof params.grid_mm === 'number' && Number.isFinite(params.grid_mm) && params.grid_mm > 0
+          ? params.grid_mm
+          : undefined;
+      const adaptiveReworkGrid = resolveAdaptiveRoutingGridNm({
+        parts: virtualScene.parts,
+        window: routeWindow,
+        explicitGridMm,
+      });
       const res = await route3DWithRustWorker(
         {
-          gridNm: 50_800,
+          gridNm: adaptiveReworkGrid.gridNm,
           trackWidthNm: gridBaseWidthNm,
-          clearanceNm: Math.max(100_000, routePlan.minConnClearNm),
+          clearanceNm: Math.max(80_000, routePlan.minConnClearNm),
           viaHoleNm: mmToNm(defaultViaRule.viaHoleMm),
           viaDiameterNm: mmToNm(defaultViaRule.viaDiameterMm),
           allowVias,
@@ -1300,13 +1393,20 @@ export async function buildRegionReworkPatchFromScene(
         .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
       if (cornerStyle !== 'none' && res.tracks.length > 0) {
+        const hasClearanceOverrides = Boolean(overrideClearancesMm && Object.keys(overrideClearancesMm).length > 0);
+        const smoothConstraints = hasClearanceOverrides
+          ? withClearanceOverridesConstraints(constraints, routePlan.resolvedNetClearancesMm)
+          : constraints;
+        const smoothDefaultClearanceMm = hasClearanceOverrides
+          ? Math.min(clearanceMm, routePlan.minConnClearNm / 1e6)
+          : clearanceMm;
         const smoothed = smoothRoutedTracksInMemory({
           scene: virtualScene,
           routedTracks: res.tracks,
           routedVias: res.vias,
           cornerStyle,
-          defaultClearanceMm: clearanceMm,
-          constraints,
+          defaultClearanceMm: smoothDefaultClearanceMm,
+          constraints: smoothConstraints,
         });
         routedTrackOps = smoothed.addTracks;
       } else {
@@ -1388,6 +1488,8 @@ export async function buildRegionReworkPatchFromScene(
   let triageStatus: ReworkTriageStatus;
   if (!finalVal.ok) {
     triageStatus = 'physically_infeasible';
+  } else if (params.skip_route === true) {
+    triageStatus = 'geometry_only';
   } else if (afterUnresolved === 0) {
     triageStatus = 'solved';
   } else if (blockingOutsideNets.length > 0) {
@@ -1431,6 +1533,8 @@ export async function buildRegionReworkPatchFromScene(
     nudgeProposalsMm: buildNudgeSummaries(rescue.nudgeProposals),
     validationErrors: finalVal.errors,
     validationWarnings: finalVal.warnings,
+    ...(resolvedNetClearancesMm ? { netClearancesMm: resolvedNetClearancesMm } : {}),
+    ...(protectedPrimitivesPreserved > 0 ? { protectedPrimitivesPreserved } : {}),
     durationMs: Date.now() - t0,
     patch: finalPatch,
     visual: {
@@ -1468,6 +1572,7 @@ export interface JointRerouteResult {
   unresolved: Array<{ id: string; net: string; reason: string }>;
   hotspotsMm: RegionReworkResult['hotspotsMm'];
   nudgeProposalsMm: RegionReworkResult['nudgeProposalsMm'];
+  icStreetAudit?: IcStreetDensityAudit;
   recommendedReworkRefs: string[];
   recommendedNextStep: string;
   durationMs: number;
@@ -1482,14 +1587,32 @@ export async function buildJointReroutePatchFromScene(
   const t0 = Date.now();
   const lockedKeySet = new Set(opts.lockedRefs.map(normalizeRefKey).filter(Boolean));
   const constraints = opts.workspaceDir ? readPcbConstraints(opts.workspaceDir) : null;
+  const { protectedNetKeys, protectedPrimitiveIds } = resolveProtectedCopperSets(params, constraints);
   const explicitLayers = Array.isArray(params.layers)
     ? (params.layers as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 1)
     : undefined;
   const effectiveLayers = resolveDefaultRoutingLayers(scene, {
     ...(explicitLayers?.length ? { requestedLayers: explicitLayers } : {}),
   });
-  const trackWidthMm = Math.max(0.08, Math.min(5, finiteOr(params.track_width_mm, 0.15)));
-  const clearanceMm = Math.max(0.08, Math.min(2, finiteOr(params.clearance_mm, 0.15)));
+  const effectiveRules = resolveEffectiveDesignRules(scene, constraints, opts.workspaceDir);
+  assertCallerRoutingParamsRespectRules(
+    {
+      track_width_mm: params.track_width_mm,
+      clearance_mm: params.clearance_mm,
+      via_hole_mm: params.via_hole_mm,
+      via_diameter_mm: params.via_diameter_mm,
+      allow_rule_under_editor: params.allow_rule_under_editor,
+    },
+    effectiveRules,
+  );
+  const trackWidthMm = Math.max(
+    effectiveRules.minTrackWidthMm,
+    Math.min(5, finiteOr(params.track_width_mm, effectiveRules.defaultTrackWidthMm)),
+  );
+  const clearanceMm = Math.max(
+    effectiveRules.minClearanceMm,
+    Math.min(2, finiteOr(params.clearance_mm, effectiveRules.defaultClearanceMm)),
+  );
   const maxBlockingNets = Math.max(1, Math.min(12, Math.round(finiteOr(params.max_blocking_nets, 5))));
   const searchRadiusNm = mmToNm(Math.max(1, Math.min(15, finiteOr(params.search_radius_mm, 4.0))));
   const ripupTargetPartial = params.ripup_target_nets !== false;
@@ -1575,21 +1698,23 @@ export async function buildJointReroutePatchFromScene(
     };
   }
 
-  // Score candidate blocking nets intersecting pending ratline corridors (skip GND & locked tracks)
+  // Score candidate blocking nets intersecting pending ratline corridors (skip GND, locked, & protected copper!)
   const targetNetSet = new Set(targetNets);
   const explicitBlocking = new Set(
     (Array.isArray(params.blocking_nets) ? params.blocking_nets : [])
       .map((s) => String(s ?? '').trim())
-      .filter((n) => n && !isGndNetName(n) && !targetNetSet.has(n)),
+      .filter((n) => n && !isGndNetName(n) && !targetNetSet.has(n) && !isProtectedNet(n, protectedNetKeys)),
   );
   const scoreByNet = new Map<string, number>();
   for (const b of explicitBlocking) scoreByNet.set(b, 1_000);
 
   const isLockedPrim = (p: unknown): boolean =>
     Boolean((p as { locked?: boolean; fixed?: boolean } | null)?.locked || (p as { fixed?: boolean } | null)?.fixed);
+  const isProtectedPrim = (p: { id?: string; net?: string }): boolean =>
+    (Boolean(p.id) && protectedPrimitiveIds.has(p.id!)) || isProtectedNet(p.net, protectedNetKeys);
 
   for (const tr of scene.tracks ?? []) {
-    if (isLockedPrim(tr)) continue;
+    if (isLockedPrim(tr) || isProtectedPrim(tr)) continue;
     const net = (tr.net ?? '').trim();
     if (!net || isGndNetName(net) || targetNetSet.has(net)) continue;
     for (const c of beforePlan.connections) {
@@ -1608,7 +1733,7 @@ export async function buildJointReroutePatchFromScene(
       }
     }
   }
-  for (const v of (scene.obstacles ?? []).filter((o) => o.type === 'Via' && !isLockedPrim(o))) {
+  for (const v of (scene.obstacles ?? []).filter((o) => o.type === 'Via' && !isLockedPrim(o) && !isProtectedPrim(o))) {
     const net = (v.net ?? '').trim();
     if (!net || isGndNetName(net) || targetNetSet.has(net)) continue;
     for (const c of beforePlan.connections) {
@@ -1630,18 +1755,18 @@ export async function buildJointReroutePatchFromScene(
     .map(([n]) => n);
   const ripupNetSet = new Set<string>([
     ...selectedBlockingNets,
-    ...(ripupTargetPartial ? targetNets : []),
+    ...(ripupTargetPartial ? targetNets.filter((n) => !isProtectedNet(n, protectedNetKeys)) : []),
   ]);
 
   const deleteTrackIds: string[] = [];
   const deleteViaIds: string[] = [];
   for (const tr of scene.tracks ?? []) {
-    if (!isLockedPrim(tr) && ripupNetSet.has((tr.net ?? '').trim())) {
+    if (!isLockedPrim(tr) && !isProtectedPrim(tr) && ripupNetSet.has((tr.net ?? '').trim())) {
       deleteTrackIds.push(tr.id);
     }
   }
   for (const o of scene.obstacles ?? []) {
-    if (o.type === 'Via' && !isLockedPrim(o) && ripupNetSet.has((o.net ?? '').trim())) {
+    if (o.type === 'Via' && !isLockedPrim(o) && !isProtectedPrim(o) && ripupNetSet.has((o.net ?? '').trim())) {
       deleteViaIds.push(o.id);
     }
   }
@@ -1654,10 +1779,16 @@ export async function buildJointReroutePatchFromScene(
     obstacles: (scene.obstacles ?? []).filter((o) => !delTrackSet.has(o.id) && !delViaSet.has(o.id)),
   };
 
+  const callerPriorityNets = Array.isArray(params.priority_nets)
+    ? (params.priority_nets as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
+    : [];
+  // Pin `targetNets` ahead of ripped-up blocking short nets (`priority >= 150`) so long cross-board
+  // victim nets claim open corridors FIRST instead of getting re-sealed in a whack-a-mole loop!
+  const mergedPriorityNets = [...new Set([...callerPriorityNets, ...targetNets])];
   const jointNets = [...new Set([...targetNets, ...selectedBlockingNets])];
   const routed = await buildRoute3DPatchFromScene(
     virtualScene,
-    { ...params, nets: jointNets, incremental: true },
+    { ...params, nets: jointNets, priority_nets: mergedPriorityNets, incremental: true },
     opts.workspaceDir,
   );
 
@@ -1683,6 +1814,7 @@ export async function buildJointReroutePatchFromScene(
     hotspots,
     lockedKeySet,
   );
+  const icStreetAudit = auditSceneIcStreetDensity(scene);
 
   const sceneHasPours = (scene.obstacles ?? []).some((o) => o.type === 'Pour' || o.type === 'Poured');
   const combinedPatch: PcbPatch = {
@@ -1694,6 +1826,13 @@ export async function buildJointReroutePatchFromScene(
     ...(routed.patch.addVias?.length ? { addVias: routed.patch.addVias } : {}),
     ...(sceneHasPours ? { rebuildCopper: true } : {}),
   };
+
+  const hasBudgetExceeded = routed.unresolved.some((u) => /BudgetExceeded/i.test(u.reason));
+  const failHint = icStreetAudit.shouldRelaxLayout
+    ? `纯联合重布未能无回归解开死锁（挡路网=${selectedBlockingNets.join(', ') || '无'}，残余未通=${routed.unresolved.length}），且检测到${icStreetAudit.warning} 请立刻停止原地拆线重布打地鼠：若大片区域尚未布通请回退疏散布局；若仅剩 1~5 条残余长网，改用 place.rework_region 疏散热区器件 [${recommendedReworkRefs.join(', ')}] 或用 analyze.via_pockets + route.edit_explicit 手术刀收尾（2 层板收尾前严禁提前铺 GND）！`
+    : hasBudgetExceeded
+      ? `纯联合重布仍命中 BudgetExceeded（残余未通=${routed.unresolved.length}）；请勿反复原参数重跑，改用 analyze.via_pockets + route.edit_explicit 分段布通，或用 place.rework_region 疏散热区 [${recommendedReworkRefs.join(', ')}]（2 层板收尾前严禁提前铺 GND）。`
+      : `纯联合重布未能无回归解开死锁（挡路网=${selectedBlockingNets.join(', ') || '无'}，残余未通=${routed.unresolved.length}）；请改用 place.rework_region（或派发 pcb_layout 原地返工）调整热点周边器件：[${recommendedReworkRefs.join(', ')}]。`;
 
   return {
     ok: improved,
@@ -1710,12 +1849,15 @@ export async function buildJointReroutePatchFromScene(
     unresolved: routed.unresolved,
     hotspotsMm: buildHotspotSummaries(hotspots),
     nudgeProposalsMm: buildNudgeSummaries(rescue.nudgeProposals),
+    ...(icStreetAudit.shouldRelaxLayout || icStreetAudit.tightStreetCount > 0
+      ? { icStreetAudit }
+      : {}),
     recommendedReworkRefs,
     recommendedNextStep: improved
       ? routed.unresolved.length === 0
         ? '联合重布已彻底清零目标与挡路网飞线，可直接落盘！'
         : `联合重布将未通数从 ${beforeUnresolved} 降至 ${routed.unresolved.length}；若剩余死点仍被器件阻挡，请调用 place.rework_region。`
-      : `纯联合重布未能无回归解开死锁（挡路网=${selectedBlockingNets.join(', ') || '无'}，残余未通=${routed.unresolved.length}）；请改用 place.rework_region（或派发 pcb_layout 原地返工）调整热点周边器件：[${recommendedReworkRefs.join(', ')}]。`,
+      : failHint,
     durationMs: Date.now() - t0,
     patch: combinedPatch,
   };
@@ -1753,6 +1895,7 @@ export interface CongestionProbeResult {
   unresolved: Array<{ id: string; net: string; reason: string }>;
   hotspotsMm: RegionReworkResult['hotspotsMm'];
   padSealingCandidates: PadSealingCandidate[];
+  icStreetAudit?: IcStreetDensityAudit;
   nudgeProposalsMm: RegionReworkResult['nudgeProposalsMm'];
   recommendedReworkRefs: string[];
   recommendation: string;
@@ -2239,8 +2382,25 @@ export async function runCongestionProbeOnScene(
   const effectiveLayers = resolveDefaultRoutingLayers(scene, {
     ...(explicitLayers?.length ? { requestedLayers: explicitLayers } : {}),
   });
-  const trackWidthMm = Math.max(0.08, Math.min(5, finiteOr(params.track_width_mm, 0.15)));
-  const clearanceMm = Math.max(0.08, Math.min(2, finiteOr(params.clearance_mm, 0.15)));
+  const effectiveRules = resolveEffectiveDesignRules(scene, constraints, opts.workspaceDir);
+  assertCallerRoutingParamsRespectRules(
+    {
+      track_width_mm: params.track_width_mm,
+      clearance_mm: params.clearance_mm,
+      via_hole_mm: params.via_hole_mm,
+      via_diameter_mm: params.via_diameter_mm,
+      allow_rule_under_editor: params.allow_rule_under_editor,
+    },
+    effectiveRules,
+  );
+  const trackWidthMm = Math.max(
+    effectiveRules.minTrackWidthMm,
+    Math.min(5, finiteOr(params.track_width_mm, effectiveRules.defaultTrackWidthMm)),
+  );
+  const clearanceMm = Math.max(
+    effectiveRules.minClearanceMm,
+    Math.min(2, finiteOr(params.clearance_mm, effectiveRules.defaultClearanceMm)),
+  );
 
   let probeNets: string[] = Array.isArray(params.nets)
     ? (params.nets as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
@@ -2362,18 +2522,23 @@ export async function runCongestionProbeOnScene(
         ? '[ProbeTimeoutDegraded] 底层 3D 试跑达到时间预算，已降级为待连飞线聚类与焊盘封堵几何分析'
         : '[ProbeErrorDegraded] 底层 3D 试跑不可用，已降级为待连飞线聚类与焊盘封堵几何分析',
     }));
+    const icStreetAudit = auditSceneIcStreetDensity(scene);
     const rescueState: PlacementRescueState =
-      recommendedReworkRefs.length > 0
-        ? totalConnections >= 24 && padSealingCandidates.length >= 4
-          ? 'escalate_floorplan'
-          : 'suggest_part_nudge'
-        : 'deferred_insufficient_evidence';
+      icStreetAudit.shouldRelaxLayout
+        ? 'escalate_floorplan'
+        : recommendedReworkRefs.length > 0
+          ? totalConnections >= 24 && padSealingCandidates.length >= 4
+            ? 'escalate_floorplan'
+            : 'suggest_part_nudge'
+          : 'deferred_insufficient_evidence';
     const blockingPart = topBlockingNets.length
       ? `疑似挡路已布网络：[${topBlockingNets.join(', ')}]（可先调 route.joint_reroute）；`
       : '';
-    const reworkPart = recommendedReworkRefs.length
-      ? `建议直接调 place.rework_region（或派 pcb_layout 原地返工）疏散热区器件：[${recommendedReworkRefs.join(', ')}]。`
-      : '建议缩小 target_nets 分批布线或检查锁定器件周边走廊。';
+    const reworkPart = icStreetAudit.shouldRelaxLayout && icStreetAudit.warning
+      ? `${icStreetAudit.warning}`
+      : recommendedReworkRefs.length
+        ? `建议直接调 place.rework_region（或派 pcb_layout 原地返工）疏散热区器件：[${recommendedReworkRefs.join(', ')}]。`
+        : '建议缩小 target_nets 分批布线或检查锁定器件周边走廊。';
     return {
       ok: true,
       degraded: true,
@@ -2388,6 +2553,7 @@ export async function runCongestionProbeOnScene(
       unresolved,
       hotspotsMm: buildHotspotSummaries(fallbackHotspots),
       padSealingCandidates,
+      ...(icStreetAudit.shouldRelaxLayout || icStreetAudit.tightStreetCount > 0 ? { icStreetAudit } : {}),
       nudgeProposalsMm,
       recommendedReworkRefs,
       recommendation: `3D 拥堵试跑已优雅降级（${isTimeout ? '命中时间预算' : '底层异常'}），基于 ${totalConnections} 条待连飞线聚类定位 ${fallbackHotspots.length} 处热点与 ${padSealingCandidates.length} 个封堵焊盘候选。${blockingPart}${reworkPart}`,
@@ -2419,6 +2585,11 @@ export async function runCongestionProbeOnScene(
     congestionV2: dryRes.congestionV2,
     parts: sceneToRescueParts(scene, lockedKeySet),
   });
+  const icStreetAudit = auditSceneIcStreetDensity(scene);
+  const effectiveRescueState: PlacementRescueState =
+    dryRes.unresolved.length > 0 && icStreetAudit.shouldRelaxLayout
+      ? 'escalate_floorplan'
+      : rescue.state;
   const recommendedReworkRefs =
     unresolvedConns.length > 0
       ? collectDegradedReworkRefs(scene, unresolvedConns, hotspots, padSealingCandidates, lockedKeySet)
@@ -2429,7 +2600,7 @@ export async function runCongestionProbeOnScene(
     ok: true,
     degraded: false,
     probeMode: true,
-    rescueState: rescue.state,
+    rescueState: effectiveRescueState,
     totalNetsProbed: probeNets.length,
     totalConnections,
     routedConnections: Math.max(0, totalConnections - dryRes.unresolved.length),
@@ -2438,12 +2609,17 @@ export async function runCongestionProbeOnScene(
     unresolved: dryRes.unresolved,
     hotspotsMm: buildHotspotSummaries(hotspots),
     padSealingCandidates,
+    ...(icStreetAudit.shouldRelaxLayout || icStreetAudit.tightStreetCount > 0 ? { icStreetAudit } : {}),
     nudgeProposalsMm: buildNudgeSummaries(rescue.nudgeProposals),
     recommendedReworkRefs,
     recommendation:
       dryRes.unresolved.length === 0
-        ? `内存试跑全通（${totalConnections}/${totalConnections} 边，0 死点），可直接联合落盘布线！`
-        : `内存试跑发现 ${dryRes.unresolved.length}/${totalConnections} 处未通（网络：${unresolvedNets.slice(0, 6).join(', ')}），建议趁实板尚未落线前直接调 place.rework_region（或派 pcb_layout 原地返工）疏散热区器件：[${recommendedReworkRefs.join(', ')}]。`,
+        ? icStreetAudit.shouldRelaxLayout && icStreetAudit.warning
+          ? `内存试跑暂通（${totalConnections}/${totalConnections} 边），但发现布局偏密风险：${icStreetAudit.warning}`
+          : `内存试跑全通（${totalConnections}/${totalConnections} 边，0 死点），可直接联合落盘布线！`
+        : icStreetAudit.shouldRelaxLayout && icStreetAudit.warning
+          ? `内存试跑发现 ${dryRes.unresolved.length}/${totalConnections} 处未通（网络：${unresolvedNets.slice(0, 6).join(', ')}），且${icStreetAudit.warning}`
+          : `内存试跑发现 ${dryRes.unresolved.length}/${totalConnections} 处未通（网络：${unresolvedNets.slice(0, 6).join(', ')}），建议趁实板尚未落线前直接调 place.rework_region（或派 pcb_layout 原地返工）疏散热区器件：[${recommendedReworkRefs.join(', ')}]。`,
     durationMs: Date.now() - t0,
   };
 }

@@ -1,6 +1,20 @@
 import crypto from 'node:crypto';
+import type { PcbConstraints } from '@eda-pi/protocol';
 import { insetBoardOutlineNm } from '../boardGeometry.js';
-import { readPcbConstraints } from '../briefStore.js';
+import {
+  buildRoutingPriorityPlan,
+  classifyNetRoutingPriority,
+  detectParallelBusGroups,
+  readPcbBrief,
+  readPcbConstraints,
+  type ParallelBusGroup,
+  type RoutingPriorityPlan,
+} from '../briefStore.js';
+import {
+  assertCallerRoutingParamsRespectRules,
+  resolveEffectiveDesignRules,
+  type EffectiveDesignRules,
+} from '../designRules.js';
 import { isGndNetName, resolveNetRoutingRule, type ResolvedNetRoutingRule } from '../localStageService.js';
 import {
   previewRouteToLocalCopper,
@@ -22,6 +36,7 @@ import {
   type Route3DPadInput,
   type RouteHint3DInput,
 } from '../rustCoreBridge.js';
+import type { BoundsNm } from '../padBounds.js';
 import {
   EDGE,
   expand,
@@ -74,6 +89,235 @@ export function parseNumericMap(raw: unknown): Record<string, number> | undefine
   return Object.keys(out).length ? out : undefined;
 }
 
+/**
+ * Union explicit `params.protected_nets` / `params.protected_primitive_ids` with any
+ * project-persisted protection lists on `pcb-constraints.yaml`.
+ */
+export function resolveProtectedCopperSets(
+  params: Record<string, unknown>,
+  constraints?: ReturnType<typeof readPcbConstraints> | null,
+): { protectedNetKeys: Set<string>; protectedPrimitiveIds: Set<string> } {
+  const protectedNetKeys = new Set<string>();
+  const protectedPrimitiveIds = new Set<string>();
+  const addNets = (raw: unknown) => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      const s = String(item ?? '').trim().toUpperCase();
+      if (s) protectedNetKeys.add(s);
+    }
+  };
+  const addIds = (raw: unknown) => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      const s = String(item ?? '').trim();
+      if (s) protectedPrimitiveIds.add(s);
+    }
+  };
+  addNets(params.protected_nets);
+  addIds(params.protected_primitive_ids);
+  if (constraints && typeof constraints === 'object') {
+    const rec = constraints as unknown as Record<string, unknown>;
+    addNets(rec.protected_nets);
+    addIds(rec.protected_primitive_ids);
+    addIds(rec.protected_primitives);
+  }
+  return { protectedNetKeys, protectedPrimitiveIds };
+}
+
+export function withClearanceOverridesConstraints(
+  constraints: PcbConstraints | null | undefined,
+  resolvedNetClearancesMm: Record<string, number>,
+): PcbConstraints {
+  const base: PcbConstraints = constraints ?? {
+    schema_version: 'pcb-constraints/v1',
+    locked_refs: [],
+    assembly_clearances: [],
+    protected_exits: [],
+    priority_targets: [],
+    pin_name_overrides: [],
+    net_rules: [],
+  };
+  const overrideKeys = new Set(Object.keys(resolvedNetClearancesMm).map((n) => n.trim().toUpperCase()));
+  return {
+    ...base,
+    net_rules: [
+      ...(base.net_rules ?? []).filter((r) => !overrideKeys.has(r.net.trim().toUpperCase())),
+      ...Object.entries(resolvedNetClearancesMm).map(([net, clearance_mm]) => {
+        const prev = (base.net_rules ?? []).find(
+          (r) => r.net.trim().toUpperCase() === net.trim().toUpperCase(),
+        );
+        return {
+          ...(prev ?? {}),
+          net,
+          clearance_mm,
+          source: prev?.source ?? ('agent' as const),
+        };
+      }),
+    ],
+  };
+}
+
+export function isProtectedNet(
+  net: string | undefined,
+  protectedNetKeys: ReadonlySet<string>,
+): boolean {
+  if (!net || protectedNetKeys.size === 0) return false;
+  const upper = net.trim().toUpperCase();
+  if (!upper) return false;
+  if (protectedNetKeys.has(upper)) return true;
+  for (const pat of protectedNetKeys) {
+    if (pat === '*') return true;
+    if (pat.endsWith('*') && upper.startsWith(pat.slice(0, -1))) return true;
+    if (pat.startsWith('*') && upper.endsWith(pat.slice(1))) return true;
+  }
+  return false;
+}
+
+export interface FinePitchNeckDownEntry {
+  conn_id: string;
+  net: string;
+  pad_ref: string;
+  pad_width_mm: number;
+  neighbor_pitch_mm: number;
+  neighbor_gap_mm: number;
+  requested_width_mm: number;
+  neck_width_mm: number;
+  clearance_mm: number;
+}
+
+interface FinePitchPadMetric {
+  padRef: string;
+  padWidthMm: number;
+  neighborPitchMm: number;
+  neighborGapMm: number;
+  centerToNeighborEdgeMm: number;
+}
+
+function buildFinePitchPadIndex(scene: Scene): Map<string, FinePitchPadMetric> {
+  const index = new Map<string, FinePitchPadMetric>();
+  const isRoutable = (part: Scene['parts'][number]): boolean => {
+    if (part.addIntoBom !== false) return true;
+    return (
+      part.pins.length > 0 &&
+      part.bounds.maxXNm > scene.board.minXNm &&
+      part.bounds.minXNm < scene.board.maxXNm &&
+      part.bounds.maxYNm > scene.board.minYNm &&
+      part.bounds.minYNm < scene.board.maxYNm
+    );
+  };
+  for (const part of scene.parts) {
+    if (!isRoutable(part) || part.pins.length < 3) continue;
+    for (let i = 0; i < part.pins.length; i++) {
+      const p = part.pins[i];
+      const pNetUpper = (p.net ?? '').trim().toUpperCase();
+      const padW = (p.bounds.maxXNm - p.bounds.minXNm) / 1e6;
+      const padH = (p.bounds.maxYNm - p.bounds.minYNm) / 1e6;
+      const padWidthMm = Math.min(padW, padH);
+      if (!Number.isFinite(padWidthMm) || padWidthMm <= 0.05) continue;
+
+      let minPitchMm = Infinity;
+      let minGapMm = Infinity;
+      let minCenterToEdgeMm = Infinity;
+      for (let j = 0; j < part.pins.length; j++) {
+        if (i === j) continue;
+        const q = part.pins[j];
+        if (!layersConnect25D(p.layer, q.layer)) continue;
+        const qNetUpper = (q.net ?? '').trim().toUpperCase();
+        // Same-net adjacent pins do not constrain clearance
+        if (pNetUpper && qNetUpper && pNetUpper === qNetUpper) continue;
+        const pitchMm = Math.hypot(p.xNm - q.xNm, p.yNm - q.yNm) / 1e6;
+        if (pitchMm < 0.05) continue;
+        const gapMm = boxToBoxDistNm(p.bounds, q.bounds) / 1e6;
+        const centerToEdgeMm = pointToBoxDistNm(p.xNm, p.yNm, q.bounds) / 1e6;
+        if (pitchMm < minPitchMm) minPitchMm = pitchMm;
+        if (gapMm < minGapMm) minGapMm = gapMm;
+        if (centerToEdgeMm < minCenterToEdgeMm) minCenterToEdgeMm = centerToEdgeMm;
+      }
+      if (minPitchMm <= 0.8 + 1e-4 || minGapMm <= 0.4 + 1e-4) {
+        const metric: FinePitchPadMetric = {
+          padRef: `${part.ref}.${p.number}`,
+          padWidthMm,
+          neighborPitchMm: minPitchMm,
+          neighborGapMm: minGapMm,
+          centerToNeighborEdgeMm: minCenterToEdgeMm,
+        };
+        index.set(`${p.net.trim()}:${p.xNm}:${p.yNm}`, metric);
+      }
+    }
+  }
+  return index;
+}
+
+/**
+ * Automatically neck down connection trace width when a net's trunk width exceeds a fine-pitch
+ * pad's safe exit corridor (`padWidthMm` or `2 * (centerToNeighborEdgeMm - clearance - gridQuant)`),
+ * preserving full DRC clearance and the >= 0.10 mm JLC trace-width floor.
+ */
+function applyFinePitchNeckDownToConnections(
+  scene: Scene,
+  connections: Route3DConnectionInput[],
+  alternateConnections: Map<string, Route3DConnectionInput[]>,
+  opts: {
+    defaultWidthNm: number;
+    defaultClearanceNm: number;
+    gridNm: number;
+  },
+): FinePitchNeckDownEntry[] {
+  const fpIndex = buildFinePitchPadIndex(scene);
+  if (fpIndex.size === 0) return [];
+  const applied: FinePitchNeckDownEntry[] = [];
+  const gridQuantMarginMm = Math.max(0.025, (opts.gridNm / 1e6) * 0.55);
+
+  const adjustConnection = (c: Route3DConnectionInput, record: boolean) => {
+    const cands: FinePitchPadMetric[] = [];
+    const fromFp = fpIndex.get(`${c.net}:${c.fromPt.xNm}:${c.fromPt.yNm}`);
+    const toFp = fpIndex.get(`${c.net}:${c.toPt.xNm}:${c.toPt.yNm}`);
+    if (fromFp) cands.push(fromFp);
+    if (toFp) cands.push(toFp);
+    if (cands.length === 0) return;
+
+    const requestedWidthMm = (c.widthNm ?? opts.defaultWidthNm) / 1e6;
+    const connClearMm = (c.clearanceNm ?? opts.defaultClearanceNm) / 1e6;
+    let bestLimitMm = Infinity;
+    let limiting: FinePitchPadMetric | null = null;
+    for (const fp of cands) {
+      const pitchClearLimitMm = 2 * (fp.centerToNeighborEdgeMm - connClearMm - gridQuantMarginMm);
+      const safeMm =
+        pitchClearLimitMm >= 0.1
+          ? Math.min(fp.padWidthMm, pitchClearLimitMm)
+          : Math.min(fp.padWidthMm, 0.12);
+      const flooredMm = Math.max(0.1, Math.floor(safeMm * 1000) / 1000);
+      if (flooredMm < bestLimitMm) {
+        bestLimitMm = flooredMm;
+        limiting = fp;
+      }
+    }
+    if (limiting && requestedWidthMm > bestLimitMm + 0.005) {
+      const neckWidthMm = Math.max(0.1, Math.min(requestedWidthMm, bestLimitMm));
+      c.widthNm = Math.round(neckWidthMm * 1e6);
+      if (record) {
+        applied.push({
+          conn_id: c.id,
+          net: c.net,
+          pad_ref: limiting.padRef,
+          pad_width_mm: r4(limiting.padWidthMm),
+          neighbor_pitch_mm: r4(limiting.neighborPitchMm),
+          neighbor_gap_mm: r4(limiting.neighborGapMm),
+          requested_width_mm: r4(requestedWidthMm),
+          neck_width_mm: r4(neckWidthMm),
+          clearance_mm: r4(connClearMm),
+        });
+      }
+    }
+  };
+
+  for (const c of connections) adjustConnection(c, true);
+  for (const alts of alternateConnections.values()) {
+    for (const a of alts) adjustConnection(a, false);
+  }
+  return applied;
+}
+
 export function summarizeBlock(block: ModuleBlock) {
   const active =
     block.variants.find((v) => v.variantId === block.activeVariantId) ?? block.variants[0];
@@ -89,6 +333,7 @@ export function summarizeBlock(block: ModuleBlock) {
     ...(block.microStatus ? { micro_status: block.microStatus } : {}),
     ...(block.microFallbackReason ? { micro_fallback_reason: block.microFallbackReason } : {}),
     active_variant_id: block.activeVariantId,
+    ...(block.delivery?.variant_id===block.activeVariantId ? { delivery:block.delivery } : {}),
     active_variant: active
       ? {
           variant_id: active.variantId,
@@ -322,6 +567,11 @@ export function planIncrementalNetConnections(
     defaultViaDiameterMm?: number;
     usePowerSmartDefault: boolean;
     incremental?: boolean;
+    protectedNetKeys?: ReadonlySet<string>;
+    brief?: ReturnType<typeof readPcbBrief>;
+    priorityNets?: ReadonlyArray<string>;
+    /** Optional readout of actual pad islands, before the spanning tree adds any airwires. */
+    padIslands?: Map<string, Array<Array<{ name: string; id: string }>>>;
   },
 ): {
   connections: Route3DConnectionInput[];
@@ -332,12 +582,31 @@ export function planIncrementalNetConnections(
   resolvedNetClearancesMm: Record<string, number>;
   resolvedNetWidthSources: Record<string, ResolvedNetRoutingRule['source']>;
   resolvedNetViasMm: Record<string, { holeMm: number; diameterMm: number }>;
+  resolvedNetPriorities: Record<string, { tier: string; rustPriority: number; groupKey: string; source: string }>;
+  routingPriorityPlan: RoutingPriorityPlan;
+  parallelBusGroups: ParallelBusGroup[];
   minConnWidthNm: number;
   minConnClearNm: number;
   eligibleNetCount: number;
 } {
   const incremental = opts.incremental !== false;
   const netSet = new Set(nets);
+  const allBoardNetNamesUpper = new Set<string>();
+  for (const part of scene.parts) {
+    for (const pin of part.pins) {
+      if (pin.net && pin.net.trim()) allBoardNetNamesUpper.add(pin.net.trim().toUpperCase());
+    }
+  }
+  const briefNetMap = new Map<string, NonNullable<NonNullable<ReturnType<typeof readPcbBrief>>['nets']>[number]>();
+  for (const bn of opts.brief?.nets ?? []) {
+    if (bn?.name) briefNetMap.set(bn.name.trim().toUpperCase(), bn);
+  }
+  const overridePriorityIdx = new Map<string, number>();
+  for (let i = 0; i < (opts.priorityNets?.length ?? 0); i++) {
+    const k = String(opts.priorityNets?.[i] ?? '').trim().toUpperCase();
+    if (k && !overridePriorityIdx.has(k)) overridePriorityIdx.set(k, i);
+  }
+  const resolvedNetPriorities: Record<string, { tier: string; rustPriority: number; groupKey: string; source: string }> = {};
   const padsByNet = new Map<string, Array<{ partRef: string; pin: Scene['parts'][number]['pins'][number] }>>();
   const isRoutableElectricalPart = (part: Scene['parts'][number]): boolean => {
     if (part.addIntoBom !== false) return true;
@@ -428,13 +697,22 @@ export function planIncrementalNetConnections(
     return pinLayer === 2 ? 2 : 1;
   };
 
+  // P0-1: Always enforce unified editor + constraints rule floor on every routed net
+  const effectiveRulesForPlan = resolveEffectiveDesignRules(scene, opts.constraints);
+
   // P2-1: Iterate deduplicated `netSet` so duplicate entries in `nets[]` never emit duplicate edges
   for (const net of netSet) {
     const list = padsByNet.get(net) ?? [];
+    const terminal = (i: number) => ({
+      name: normalizeRefKey(list[i].partRef) + '.' + list[i].pin.number,
+      id: list[i].pin.id,
+    });
+    if (opts.padIslands && list.length === 1) opts.padIslands.set(net, [[terminal(0)]]);
     if (list.length < 2) continue;
     eligibleNetCount++;
     const rule = resolveNetRoutingRule(net, {
       constraints: opts.constraints,
+      effectiveRules: effectiveRulesForPlan,
       overrideWidthsMm: opts.overrideWidthsMm,
       overrideClearancesMm: opts.overrideClearancesMm,
       overrideViaHolesMm: opts.overrideViaHolesMm,
@@ -451,9 +729,10 @@ export function planIncrementalNetConnections(
     resolvedNetViasMm[net] = { holeMm: rule.viaHoleMm, diameterMm: rule.viaDiameterMm };
 
     const padCount = list.length;
-    const netTracks = incremental ? (exactTracksByNet.get(net) ?? []) : [];
-    const netVias = incremental ? (viasByNet.get(net) ?? []) : [];
-    const netBoxes = incremental ? (fallbackBoxesByNet.get(net) ?? []) : [];
+    const forceIncremental = incremental || isProtectedNet(net, opts.protectedNetKeys ?? new Set());
+    const netTracks = forceIncremental ? (exactTracksByNet.get(net) ?? []) : [];
+    const netVias = forceIncremental ? (viasByNet.get(net) ?? []) : [];
+    const netBoxes = forceIncremental ? (fallbackBoxesByNet.get(net) ?? []) : [];
     const totalNodes = padCount + netTracks.length + netVias.length + netBoxes.length;
     const parent = Int32Array.from({ length: totalNodes }, (_, idx) => idx);
     const find = (x: number): number => {
@@ -473,7 +752,7 @@ export function planIncrementalNetConnections(
       if (ra !== rb) parent[ra] = rb;
     };
 
-    if (incremental && (netTracks.length > 0 || netVias.length > 0 || netBoxes.length > 0)) {
+    if (forceIncremental && (netTracks.length > 0 || netVias.length > 0 || netBoxes.length > 0)) {
       const trackOff = padCount;
       const viaOff = padCount + netTracks.length;
       const boxOff = viaOff + netVias.length;
@@ -568,6 +847,9 @@ export function planIncrementalNetConnections(
       compMap.set(root, arr);
     }
     const components = [...compMap.values()];
+    if (opts.padIslands) {
+      opts.padIslands.set(net, components.map(group => group.map(terminal)));
+    }
     const totalFullEdges = padCount - 1;
     const neededCrossEdges = Math.max(0, components.length - 1);
     skippedIntraBlockEdges += totalFullEdges - neededCrossEdges;
@@ -621,20 +903,34 @@ export function planIncrementalNetConnections(
       }
       pairs.sort((p1, p2) => p1.d - p2.d);
       const id = `c_${++connIdx}`;
+      const netUpper = net.trim().toUpperCase();
+      const prioInfo = classifyNetRoutingPriority(net, {
+        briefNet: briefNetMap.get(netUpper) ?? null,
+        ruleWidthMm: rule.widthNm / 1e6,
+        overridePriorityIndex: overridePriorityIdx.get(netUpper),
+        allNetNamesUpper: allBoardNetNamesUpper,
+      });
+      resolvedNetPriorities[net] = {
+        tier: prioInfo.tier,
+        rustPriority: prioInfo.rustPriority,
+        groupKey: prioInfo.groupKey,
+        source: prioInfo.source,
+      };
       const makeConn = (pair: { u: number; v: number; d: number }, altSuffix?: number): Route3DConnectionInput => {
         const a = list[pair.u].pin;
         const b = list[pair.v].pin;
         const fromL = resolvePinLayer(a.layer);
         const toL = resolvePinLayer(b.layer);
         const sameLayer = fromL === toL || fromL === 12 || toL === 12;
-        // Boost ultra-short same-layer local jumps (e.g. IC pin <-> decoupling cap) so PathFinder
-        // locks in sub-3.5mm local bridges before long cross-board buses can slice through them.
-        const priority =
-          sameLayer && pair.d <= 3_500_000
-            ? 3
-            : sameLayer && pair.d <= 6_000_000
-              ? 2
-              : 1;
+        // Combine electrical tier priority (`>= 100` enters Rust pipeline.rs protected fast-lane for P0/P1)
+        // with local short-jump bonus (`<= 3.5mm` decoupling bridges lock in before long negotiable buses,
+        // while staying `< 100` so P2..P4 never usurp P0/P1 RF/XTAL/diff/power-hot-loop corridors).
+        let priority = prioInfo.rustPriority;
+        if (sameLayer && pair.d <= 3_500_000) {
+          priority = priority >= 100 ? priority + 3 : Math.min(98, Math.max(priority + 10, 95));
+        } else if (sameLayer && pair.d <= 6_000_000) {
+          priority = priority >= 100 ? priority + 1 : Math.min(92, priority + 5);
+        }
         return {
           id: altSuffix ? `${id}_alt${altSuffix}` : id,
           net,
@@ -661,6 +957,61 @@ export function planIncrementalNetConnections(
     }
   }
 
+  // Parallel Bus-Group River Promotion & Contiguous Bit-Order Sequencing:
+  // Detect >=3-bit parallel digital bus families (e.g. DEC1_B0..B12, TM_MMT0..3, SEG_A..G) so they
+  // route consecutively in natural bit order inside the P3 bus band (58..64, strictly below P0/P1/P2
+  // and above P4 stray control wires) instead of interleaving randomly and fragmenting bus streets!
+  const parallelBusGroups: ParallelBusGroup[] = detectParallelBusGroups(nets);
+  const busMetaByNetUpper = new Map<string, { prefix: string; bitIndex: number; groupSize: number }>();
+  for (const grp of parallelBusGroups) {
+    for (const m of grp.members) {
+      busMetaByNetUpper.set(m.net.toUpperCase(), {
+        prefix: grp.prefix,
+        bitIndex: m.bitIndex,
+        groupSize: grp.members.length,
+      });
+    }
+  }
+  if (busMetaByNetUpper.size > 0) {
+    for (const c of connections) {
+      const nu = c.net.trim().toUpperCase();
+      const bm = busMetaByNetUpper.get(nu);
+      const tier = resolvedNetPriorities[c.net]?.tier;
+      if (bm && (tier === 'P3' || tier === 'P4') && c.priority < 70) {
+        const busBandPrio = Math.min(64, 58 + Math.floor(bm.groupSize / 3));
+        if (busBandPrio > c.priority) {
+          c.priority = busBandPrio;
+          const alts = alternateConnections.get(c.id);
+          if (alts) {
+            for (const ac of alts) ac.priority = Math.max(ac.priority, busBandPrio);
+          }
+        }
+      }
+    }
+    connections.sort((a, b) => {
+      if (b.priority !== a.priority) return b.priority - a.priority;
+      const ba = busMetaByNetUpper.get(a.net.trim().toUpperCase());
+      const bb = busMetaByNetUpper.get(b.net.trim().toUpperCase());
+      if (ba && bb) {
+        if (ba.groupSize !== bb.groupSize) return bb.groupSize - ba.groupSize;
+        if (ba.prefix !== bb.prefix) return ba.prefix.localeCompare(bb.prefix);
+        if (ba.bitIndex !== bb.bitIndex) return ba.bitIndex - bb.bitIndex;
+      } else if (ba !== bb) {
+        return ba ? -1 : 1;
+      }
+      const da = Math.abs(a.fromPt.xNm - a.toPt.xNm) + Math.abs(a.fromPt.yNm - a.toPt.yNm);
+      const db = Math.abs(b.fromPt.xNm - b.toPt.xNm) + Math.abs(b.fromPt.yNm - b.toPt.yNm);
+      return da - db;
+    });
+  }
+
+  const routingPriorityPlan = buildRoutingPriorityPlan(nets, {
+    brief: opts.brief,
+    constraints: opts.constraints,
+    priorityNets: opts.priorityNets,
+    netWidthsMm: resolvedNetWidthsMm,
+  });
+
   return {
     connections,
     alternateConnections,
@@ -670,6 +1021,9 @@ export function planIncrementalNetConnections(
     resolvedNetClearancesMm,
     resolvedNetWidthSources,
     resolvedNetViasMm,
+    resolvedNetPriorities,
+    routingPriorityPlan,
+    parallelBusGroups,
     minConnWidthNm: Number.isFinite(minConnWidthNm) ? minConnWidthNm : Math.round(opts.defaultWidthMm * 1e6),
     minConnClearNm: Number.isFinite(minConnClearNm) ? minConnClearNm : Math.round(opts.defaultClearanceMm * 1e6),
     eligibleNetCount,
@@ -827,6 +1181,71 @@ export function collectUnroutedGuardSoftKeepoutHints(
   return hints;
 }
 
+export function resolveAdaptiveRoutingGridNm(opts: {
+  parts: ReadonlyArray<Scene['parts'][number]>;
+  window: BoundsNm;
+  explicitGridMm?: number;
+  probeMode?: boolean;
+}): { gridNm: number; hasFinePitchIcPads: boolean; windowSpanMm: number } {
+  const windowSpanNm = Math.max(
+    opts.window.maxXNm - opts.window.minXNm,
+    opts.window.maxYNm - opts.window.minYNm,
+  );
+  const windowSpanMm = Math.round((windowSpanNm / 1e6) * 100) / 100;
+  if (
+    typeof opts.explicitGridMm === 'number' &&
+    Number.isFinite(opts.explicitGridMm) &&
+    opts.explicitGridMm > 0
+  ) {
+    return {
+      gridNm: Math.max(50_800, Math.min(254_000, Math.round(opts.explicitGridMm * 1e6))),
+      hasFinePitchIcPads: false,
+      windowSpanMm,
+    };
+  }
+  const winExt = expand(opts.window, 2_000_000);
+  const hasFinePitchIcPads = opts.parts.some((p) => {
+    if (p.pins.length < 8) return false;
+    const overlapsWin =
+      p.bounds.maxXNm >= winExt.minXNm &&
+      p.bounds.minXNm <= winExt.maxXNm &&
+      p.bounds.maxYNm >= winExt.minYNm &&
+      p.bounds.minYNm <= winExt.maxYNm;
+    if (!overlapsWin) return false;
+    for (let i = 0; i < p.pins.length; i++) {
+      const pin = p.pins[i];
+      const minDim = Math.min(
+        Math.abs(pin.bounds.maxXNm - pin.bounds.minXNm),
+        Math.abs(pin.bounds.maxYNm - pin.bounds.minYNm),
+      );
+      if (minDim < 350_000) return true;
+      for (let j = i + 1; j < p.pins.length; j++) {
+        const other = p.pins[j];
+        const dist = Math.hypot(pin.xNm - other.xNm, pin.yNm - other.yNm);
+        if (dist > 10_000 && dist < 600_000) return true;
+      }
+    }
+    return false;
+  });
+
+  if (opts.probeMode) {
+    return {
+      gridNm: windowSpanNm > 70_000_000 && !hasFinePitchIcPads ? 127_000 : 101_600,
+      hasFinePitchIcPads,
+      windowSpanMm,
+    };
+  }
+  if (!hasFinePitchIcPads) {
+    if (windowSpanNm > 130_000_000) {
+      return { gridNm: 127_000, hasFinePitchIcPads, windowSpanMm };
+    }
+    if (windowSpanNm > 75_000_000) {
+      return { gridNm: 101_600, hasFinePitchIcPads, windowSpanMm };
+    }
+  }
+  return { gridNm: 50_800, hasFinePitchIcPads, windowSpanMm };
+}
+
 export async function buildRoute3DPatchFromScene(
   scene: Scene,
   params: Record<string, unknown>,
@@ -854,6 +1273,14 @@ export async function buildRoute3DPatchFromScene(
   skippedFallbackRetries?: boolean;
   maxRoundsCap?: number;
   probeGridNm?: number;
+  effectiveGridMm?: number;
+  budgetStopped?: boolean;
+  fallbackTimedOut?: boolean;
+  neck_down_applied: FinePitchNeckDownEntry[];
+  protectedNets?: string[];
+  protectedPrimitiveIds?: string[];
+  routingPriorityPlan: RoutingPriorityPlan;
+  parallelBusGroups?: ParallelBusGroup[];
   rustCalls: number;
 }> {
   const nets = Array.isArray(params.nets)
@@ -916,8 +1343,29 @@ export async function buildRoute3DPatchFromScene(
   const overrideViaHolesMm = parseNumericMap(params.net_via_holes_mm);
   const overrideViaDiametersMm = parseNumericMap(params.net_via_diameters_mm);
   const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+  const effectiveRules: EffectiveDesignRules = resolveEffectiveDesignRules(scene, constraints, workspaceDir);
+  assertCallerRoutingParamsRespectRules(
+    {
+      track_width_mm: params.track_width_mm,
+      clearance_mm: params.clearance_mm,
+      via_hole_mm: params.via_hole_mm,
+      via_diameter_mm: params.via_diameter_mm,
+      net_widths_mm: overrideWidthsMm,
+      net_clearances_mm: overrideClearancesMm,
+      net_via_holes_mm: overrideViaHolesMm,
+      net_via_diameters_mm: overrideViaDiametersMm,
+      allow_rule_under_editor: params.allow_rule_under_editor,
+    },
+    effectiveRules,
+  );
+  const brief = workspaceDir ? readPcbBrief(workspaceDir) : null;
+  const priorityNets = Array.isArray(params.priority_nets)
+    ? (params.priority_nets as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
+    : undefined;
+  const { protectedNetKeys, protectedPrimitiveIds } = resolveProtectedCopperSets(params, constraints);
   const defaultViaRule = resolveNetRoutingRule('', {
     constraints,
+    effectiveRules,
     defaultViaHoleMm: explicitViaHoleMm,
     defaultViaDiameterMm: explicitViaDiamMm,
   });
@@ -940,9 +1388,16 @@ export async function buildRoute3DPatchFromScene(
   const sceneHasPours = (scene.obstacles ?? []).some((o) => o.type === 'Pour' || o.type === 'Poured');
   const allPads: Route3DPadInput[] = [];
   const allBodyKeepouts: RouteHint3DInput[] = [];
-  // P0-1: Exclude dynamic copper pours (`Pour`/`Poured`) so copper layers remain routable and repour automatically
+  // P0-1: Exclude dynamic copper pours (`Pour`/`Poured`) so copper layers remain routable and repour automatically,
+  // EXCEPT any explicitly protected primitive ID or protected net obstacle which stays immovable!
   const allObstacles: Array<{ layer: number; net: string; bounds: Scene['board'] }> = scene.obstacles
-    .filter((o) => !exactTrackIds.has(o.id) && o.type !== 'Pour' && o.type !== 'Poured')
+    .filter((o) => {
+      if (exactTrackIds.has(o.id)) return false;
+      const isProtectedObs =
+        protectedPrimitiveIds.has(o.id) || isProtectedNet(o.net, protectedNetKeys);
+      if (isProtectedObs) return true;
+      return o.type !== 'Pour' && o.type !== 'Poured';
+    })
     .map((o) => ({
       layer: o.type === 'Via' || o.type === 'BoardVoid' || o.layer === 11 ? 12 : o.layer,
       net: o.net,
@@ -1000,6 +1455,9 @@ export async function buildRoute3DPatchFromScene(
     defaultViaDiameterMm: explicitViaDiamMm,
     usePowerSmartDefault: !explicitTrackWidth,
     incremental,
+    protectedNetKeys,
+    brief,
+    priorityNets,
   });
 
   if (plan.eligibleNetCount === 0) {
@@ -1029,48 +1487,21 @@ export async function buildRoute3DPatchFromScene(
       ...(probeMode ? { probeMode: true } : {}),
       ...(skipFallbackRetries ? { skippedFallbackRetries: true } : {}),
       ...(maxRoundsCap !== undefined ? { maxRoundsCap } : {}),
+      neck_down_applied: [],
+      ...(protectedNetKeys.size ? { protectedNets: [...protectedNetKeys] } : {}),
+      ...(protectedPrimitiveIds.size ? { protectedPrimitiveIds: [...protectedPrimitiveIds] } : {}),
+      routingPriorityPlan: plan.routingPriorityPlan,
       rustCalls: 0,
     };
   }
 
   const usable = expand(scene.board, -EDGE);
-  // Keep grid base width at a fine-pitch neck-down floor (<= 0.15 mm) whenever wide power nets are present
-  const hasWideConn = plan.connections.some((c) => (c.widthNm ?? plan.minConnWidthNm) > 200_000);
-  const gridBaseWidthNm = hasWideConn
-    ? Math.max(100_000, Math.min(plan.minConnWidthNm, 150_000))
-    : Math.max(100_000, plan.minConnWidthNm);
-
-  const boardSpanNm = Math.max(
-    scene.board.maxXNm - scene.board.minXNm,
-    scene.board.maxYNm - scene.board.minYNm,
-  );
   const explicitGridMm =
     typeof params.grid_mm === 'number' && Number.isFinite(params.grid_mm) && params.grid_mm > 0
       ? params.grid_mm
       : undefined;
-  let effectiveGridNm = explicitGridMm
-    ? Math.max(50_800, Math.min(254_000, Math.round(explicitGridMm * 1e6)))
-    : 50_800;
-  if (!explicitGridMm && probeMode) {
-    // Fast single-pass probe grid: 4 mil (101.6 um) on compact boards or boards with fine-pitch IC pads,
-    // 5 mil (127 um) on large (> 70 mm) boards without sub-0.32 mm multi-pin IC pads.
-    const hasFinePitchIcPads = scene.parts.some(
-      (p) =>
-        p.pins.length >= 8 &&
-        p.pins.some(
-          (pin) =>
-            Math.min(
-              pin.bounds.maxXNm - pin.bounds.minXNm,
-              pin.bounds.maxYNm - pin.bounds.minYNm,
-            ) < 320_000,
-        ),
-    );
-    effectiveGridNm = boardSpanNm > 70_000_000 && !hasFinePitchIcPads ? 127_000 : 101_600;
-  }
 
-  // Adaptive tight routing window (+14 mm apron around target connections, clamped to board)
-  // speeds up regional multi-layer batches dramatically; falls back to full board if cropped run leaves unresolved edges.
-  // In `probe_mode` / `skip_fallback_retries`, run a single fast full-board pass directly without cascading retries.
+  // Compute cropped vs full window FIRST so adaptive grid uses the actual target routing window!
   let cMinX = Infinity, cMinY = Infinity, cMaxX = -Infinity, cMaxY = -Infinity;
   for (const c of plan.connections) {
     cMinX = Math.min(cMinX, c.fromBounds.minXNm, c.toBounds.minXNm);
@@ -1089,6 +1520,36 @@ export async function buildRoute3DPatchFromScene(
   const cropArea = Math.max(1, (croppedWindow.maxXNm - croppedWindow.minXNm) * (croppedWindow.maxYNm - croppedWindow.minYNm));
   const useCropped = !skipFallbackRetries && cropArea < boardArea * 0.72;
   const initialWindow = useCropped ? croppedWindow : scene.board;
+
+  const adaptiveGrid = resolveAdaptiveRoutingGridNm({
+    parts: scene.parts,
+    window: initialWindow,
+    explicitGridMm,
+    probeMode,
+  });
+  const effectiveGridNm = adaptiveGrid.gridNm;
+
+  // Automatic fine-pitch neck-down escape: when a connection's trunk width exceeds a fine-pitch
+  // pad's safe exit corridor, compute a DRC-safe neck-down width so 0.5mm-pitch pins don't fail
+  // with BlockedAnchor solely from trunk width.
+  const allowFinePitchNeckDown = params.allow_fine_pitch_neck_down !== false;
+  const neckDownApplied = allowFinePitchNeckDown
+    ? applyFinePitchNeckDownToConnections(scene, plan.connections, plan.alternateConnections, {
+        defaultWidthNm: plan.minConnWidthNm,
+        defaultClearanceNm: plan.minConnClearNm,
+        gridNm: effectiveGridNm,
+      })
+    : [];
+
+  // Keep grid base width at a fine-pitch neck-down floor (<= 0.15 mm) whenever wide power nets are present
+  const effectiveMinConnWidthNm = Math.min(
+    plan.minConnWidthNm,
+    ...plan.connections.map((c) => c.widthNm ?? plan.minConnWidthNm),
+  );
+  const hasWideConn = plan.connections.some((c) => (c.widthNm ?? effectiveMinConnWidthNm) > 200_000);
+  const gridBaseWidthNm = hasWideConn
+    ? Math.max(100_000, Math.min(effectiveMinConnWidthNm, 150_000))
+    : Math.max(100_000, effectiveMinConnWidthNm);
 
   const protectUnroutedEscapes = probeMode
     ? params.protect_unrouted_escapes === true
@@ -1141,7 +1602,7 @@ export async function buildRoute3DPatchFromScene(
     {
       gridNm: effectiveGridNm,
       trackWidthNm: gridBaseWidthNm,
-      clearanceNm: Math.max(100_000, plan.minConnClearNm),
+      clearanceNm: Math.max(80_000, plan.minConnClearNm),
       viaHoleNm: Math.round(viaHoleMm * 1e6),
       viaDiameterNm: Math.round(viaDiamMm * 1e6),
       allowVias,
@@ -1165,12 +1626,14 @@ export async function buildRoute3DPatchFromScene(
   let totalDurationMs = res.durationMs;
   let remainingUnresolved = res.unresolved;
   let latestCongestionV2 = res.congestionV2;
+  let budgetStopped = Boolean(res.budgetStopped);
+  let fallbackTimedOut = false;
 
   // If cropped regional window left unresolved connections, first try an expanded +28 mm
-  // intermediate fine-grid window (keeps full 2-mil precision up to ~60 mm span!) before
-  // falling back to the full board (which stays at <= 4 mil up to ~120 mm span).
-  // Skipped completely when `probe_mode` / `skip_fallback_retries` is enabled or time budget is exhausted.
-  if (!skipFallbackRetries && useCropped && remainingUnresolved.length > 0 && remainingTimeoutMs() >= 1_500) {
+  // intermediate window before falling back to the full board.
+  // Crucially: every fallback pass is wrapped in try/catch so a fallback timeout NEVER throws
+  // away already-routed tracks/vias from Pass 1!
+  if (!skipFallbackRetries && !budgetStopped && useCropped && remainingUnresolved.length > 0 && remainingTimeoutMs() >= 2_500) {
     const buildRunningState = () => {
       const runningLines = [
         ...existingLines,
@@ -1193,7 +1656,7 @@ export async function buildRoute3DPatchFromScene(
     const midUnresolvedSet = new Set(remainingUnresolved.map((u) => u.connId));
     const midRetryConns = plan.connections.filter((c) => midUnresolvedSet.has(c.id));
     const midBudgetMs = remainingTimeoutMs();
-    if (midRetryConns.length > 0 && midBudgetMs >= 1_500) {
+    if (midRetryConns.length > 0 && midBudgetMs >= 2_500) {
       let mMinX = Infinity, mMinY = Infinity, mMaxX = -Infinity, mMaxY = -Infinity;
       for (const c of midRetryConns) {
         mMinX = Math.min(mMinX, c.fromBounds.minXNm, c.toBounds.minXNm);
@@ -1213,68 +1676,101 @@ export async function buildRoute3DPatchFromScene(
       if (midSpanNm <= 60_500_000 && midArea < boardArea * 0.85 && midArea > cropArea * 1.15) {
         const { runningLines, runningObs } = buildRunningState();
         const midFiltered = filterForWindow(midWindow, runningLines, runningObs, allPads, allHints);
+        const midGrid = resolveAdaptiveRoutingGridNm({
+          parts: scene.parts,
+          window: midWindow,
+          explicitGridMm,
+          probeMode,
+        }).gridNm;
         rustCalls += 1;
-        const midRetry = await route3DWithRustWorker(
-          {
-            gridNm: effectiveGridNm,
-            trackWidthNm: gridBaseWidthNm,
-            clearanceNm: Math.max(100_000, plan.minConnClearNm),
-            viaHoleNm: Math.round(viaHoleMm * 1e6),
-            viaDiameterNm: Math.round(viaDiamMm * 1e6),
-            allowVias,
-            layers: effectiveLayers,
-            window: midWindow,
-            usable,
-            obstacles: midFiltered.obs,
-            existingLines: midFiltered.lines,
-            pads: midFiltered.pads,
-            connections: midRetryConns,
-            ...(midFiltered.hints.length ? { hints: midFiltered.hints } : {}),
-          },
-          { timeoutMs: midBudgetMs },
-        );
-        if (midRetry) {
-          totalDurationMs += midRetry.durationMs;
-          allTracks.push(...midRetry.tracks);
-          allVias.push(...midRetry.vias);
-          remainingUnresolved = midRetry.unresolved;
-          if (midRetry.congestionV2) latestCongestionV2 = midRetry.congestionV2;
+        try {
+          const midRetry = await route3DWithRustWorker(
+            {
+              gridNm: midGrid,
+              trackWidthNm: gridBaseWidthNm,
+              clearanceNm: Math.max(80_000, plan.minConnClearNm),
+              viaHoleNm: Math.round(viaHoleMm * 1e6),
+              viaDiameterNm: Math.round(viaDiamMm * 1e6),
+              allowVias,
+              layers: effectiveLayers,
+              window: midWindow,
+              usable,
+              obstacles: midFiltered.obs,
+              existingLines: midFiltered.lines,
+              pads: midFiltered.pads,
+              connections: midRetryConns,
+              ...(midFiltered.hints.length ? { hints: midFiltered.hints } : {}),
+            },
+            { timeoutMs: midBudgetMs },
+          );
+          if (midRetry) {
+            totalDurationMs += midRetry.durationMs;
+            allTracks.push(...midRetry.tracks);
+            allVias.push(...midRetry.vias);
+            remainingUnresolved = midRetry.unresolved;
+            if (midRetry.congestionV2) latestCongestionV2 = midRetry.congestionV2;
+            if (midRetry.budgetStopped) budgetStopped = true;
+          }
+        } catch (err) {
+          if (/timed?\s*out|timeout|ETIMEDOUT/i.test(String(err))) fallbackTimedOut = true;
         }
       }
     }
 
     const fullBudgetMs = remainingTimeoutMs();
-    if (remainingUnresolved.length > 0 && fullBudgetMs >= 1_500) {
+    if (!budgetStopped && !fallbackTimedOut && remainingUnresolved.length > 0 && fullBudgetMs >= 2_500) {
       const unresolvedIdSet = new Set(remainingUnresolved.map((u) => u.connId));
       const retryConns = plan.connections.filter((c) => unresolvedIdSet.has(c.id));
       if (retryConns.length > 0) {
         const { runningLines, runningObs } = buildRunningState();
+        const hasBudgetExceededLongNet = remainingUnresolved.some((u) => {
+          if (!/BudgetExceeded/i.test(u.reason)) return false;
+          const c = retryConns.find((rc) => rc.id === u.connId);
+          if (!c) return true;
+          const distNm =
+            Math.abs(c.fromPt.xNm - c.toPt.xNm) + Math.abs(c.fromPt.yNm - c.toPt.yNm);
+          return distNm >= 20_000_000;
+        });
+        let fullGrid = resolveAdaptiveRoutingGridNm({
+          parts: scene.parts,
+          window: scene.board,
+          explicitGridMm,
+          probeMode,
+        }).gridNm;
+        if (hasBudgetExceededLongNet && explicitGridMm === undefined && fullGrid < 101_600) {
+          fullGrid = 101_600;
+        }
         rustCalls += 1;
-        const fullRetry = await route3DWithRustWorker(
-          {
-            gridNm: effectiveGridNm,
-            trackWidthNm: gridBaseWidthNm,
-            clearanceNm: Math.max(100_000, plan.minConnClearNm),
-            viaHoleNm: Math.round(viaHoleMm * 1e6),
-            viaDiameterNm: Math.round(viaDiamMm * 1e6),
-            allowVias,
-            layers: effectiveLayers,
-            window: scene.board,
-            usable,
-            obstacles: runningObs,
-            existingLines: runningLines,
-            pads: allPads,
-            connections: retryConns,
-            ...(allHints.length ? { hints: allHints } : {}),
-          },
-          { timeoutMs: fullBudgetMs },
-        );
-        if (fullRetry) {
-          totalDurationMs += fullRetry.durationMs;
-          allTracks.push(...fullRetry.tracks);
-          allVias.push(...fullRetry.vias);
-          remainingUnresolved = fullRetry.unresolved;
-          if (fullRetry.congestionV2) latestCongestionV2 = fullRetry.congestionV2;
+        try {
+          const fullRetry = await route3DWithRustWorker(
+            {
+              gridNm: fullGrid,
+              trackWidthNm: gridBaseWidthNm,
+              clearanceNm: Math.max(80_000, plan.minConnClearNm),
+              viaHoleNm: Math.round(viaHoleMm * 1e6),
+              viaDiameterNm: Math.round(viaDiamMm * 1e6),
+              allowVias,
+              layers: effectiveLayers,
+              window: scene.board,
+              usable,
+              obstacles: runningObs,
+              existingLines: runningLines,
+              pads: allPads,
+              connections: retryConns,
+              ...(allHints.length ? { hints: allHints } : {}),
+            },
+            { timeoutMs: fullBudgetMs },
+          );
+          if (fullRetry) {
+            totalDurationMs += fullRetry.durationMs;
+            allTracks.push(...fullRetry.tracks);
+            allVias.push(...fullRetry.vias);
+            remainingUnresolved = fullRetry.unresolved;
+            if (fullRetry.congestionV2) latestCongestionV2 = fullRetry.congestionV2;
+            if (fullRetry.budgetStopped) budgetStopped = true;
+          }
+        } catch (err) {
+          if (/timed?\s*out|timeout|ETIMEDOUT/i.test(String(err))) fallbackTimedOut = true;
         }
       }
     }
@@ -1283,8 +1779,15 @@ export async function buildRoute3DPatchFromScene(
   const finalUnresolved: Array<{ id: string; net: string; reason: string }> = [];
 
   // P1-3: Alternate-pad fallback for multi-pad islands when the closest pad was boxed in by Stage-1 traces
-  // Skipped in `probe_mode` / `skip_fallback_retries` or when remaining time budget is insufficient.
-  if (!skipFallbackRetries && remainingUnresolved.length > 0 && plan.alternateConnections.size > 0 && remainingTimeoutMs() >= 1_500) {
+  // Skipped when `probe_mode` / `skip_fallback_retries` / soft budget hit or time budget is insufficient.
+  if (
+    !skipFallbackRetries &&
+    !budgetStopped &&
+    !fallbackTimedOut &&
+    remainingUnresolved.length > 0 &&
+    plan.alternateConnections.size > 0 &&
+    remainingTimeoutMs() >= 2_500
+  ) {
     const runningExistingLines = [
       ...existingLines,
       ...allTracks.map((t) => ({
@@ -1311,37 +1814,50 @@ export async function buildRoute3DPatchFromScene(
         };
       }),
     ];
+    const altGrid = resolveAdaptiveRoutingGridNm({
+      parts: scene.parts,
+      window: scene.board,
+      explicitGridMm,
+      probeMode,
+    }).gridNm;
     for (const u of remainingUnresolved) {
       const alts = plan.alternateConnections.get(u.connId) ?? [];
       let rescued = false;
       for (const altConn of alts) {
         const altBudgetMs = remainingTimeoutMs();
-        if (altBudgetMs < 1_500) break;
+        if (altBudgetMs < 2_500 || budgetStopped || fallbackTimedOut) break;
         const altWidthNm = altConn.widthNm ?? plan.minConnWidthNm;
         const altBaseWidthNm =
           altWidthNm > 200_000 ? Math.max(100_000, Math.min(altWidthNm, 150_000)) : Math.max(100_000, altWidthNm);
         rustCalls += 1;
-        const retryRes = await route3DWithRustWorker(
-          {
-            gridNm: effectiveGridNm,
-            trackWidthNm: altBaseWidthNm,
-            clearanceNm: Math.max(100_000, altConn.clearanceNm ?? plan.minConnClearNm),
-            viaHoleNm: Math.round(viaHoleMm * 1e6),
-            viaDiameterNm: Math.round(viaDiamMm * 1e6),
-            allowVias,
-            layers: effectiveLayers,
-            window: scene.board,
-            usable,
-            obstacles: runningObstacles,
-            existingLines: runningExistingLines,
-            pads: allPads,
-            connections: [altConn],
-            ...(allBodyKeepouts.length ? { hints: allBodyKeepouts } : {}),
-          },
-          { timeoutMs: altBudgetMs },
-        );
+        let retryRes: Awaited<ReturnType<typeof route3DWithRustWorker>> = null;
+        try {
+          retryRes = await route3DWithRustWorker(
+            {
+              gridNm: altGrid,
+              trackWidthNm: altBaseWidthNm,
+              clearanceNm: Math.max(80_000, altConn.clearanceNm ?? plan.minConnClearNm),
+              viaHoleNm: Math.round(viaHoleMm * 1e6),
+              viaDiameterNm: Math.round(viaDiamMm * 1e6),
+              allowVias,
+              layers: effectiveLayers,
+              window: scene.board,
+              usable,
+              obstacles: runningObstacles,
+              existingLines: runningExistingLines,
+              pads: allPads,
+              connections: [altConn],
+              ...(allBodyKeepouts.length ? { hints: allBodyKeepouts } : {}),
+            },
+            { timeoutMs: altBudgetMs },
+          );
+        } catch (err) {
+          if (/timed?\s*out|timeout|ETIMEDOUT/i.test(String(err))) fallbackTimedOut = true;
+          break;
+        }
         if (retryRes) {
           totalDurationMs += retryRes.durationMs;
+          if (retryRes.budgetStopped) budgetStopped = true;
           if (retryRes.unresolved.length === 0 && retryRes.tracks.length > 0) {
             allTracks.push(...retryRes.tracks);
             allVias.push(...retryRes.vias);
@@ -1375,6 +1891,14 @@ export async function buildRoute3DPatchFromScene(
   let smoothedCorners = 0;
   let smoothedCurves = 0;
   if (cornerStyle !== 'none' && allTracks.length > 0) {
+    // Propagate per-net `net_clearances_mm` overrides into smoothing so overridden clearances aren't reverted
+    const hasClearanceOverrides = Boolean(overrideClearancesMm && Object.keys(overrideClearancesMm).length > 0);
+    const smoothConstraints = hasClearanceOverrides
+      ? withClearanceOverridesConstraints(constraints, plan.resolvedNetClearancesMm)
+      : constraints;
+    const smoothDefaultClearanceMm = hasClearanceOverrides
+      ? Math.min(clearanceMm, plan.minConnClearNm / 1e6)
+      : clearanceMm;
     const smoothed = smoothRoutedTracksInMemory({
       scene,
       routedTracks: allTracks,
@@ -1383,8 +1907,8 @@ export async function buildRoute3DPatchFromScene(
       ...(chamferMm !== undefined ? { chamferMm } : {}),
       ...(bezierRadiusMm !== undefined ? { bezierRadiusMm } : {}),
       ...(bezierSegments !== undefined ? { bezierSegments } : {}),
-      defaultClearanceMm: clearanceMm,
-      constraints,
+      defaultClearanceMm: smoothDefaultClearanceMm,
+      constraints: smoothConstraints,
       lockTracks,
     });
     addTracks = smoothed.addTracks;
@@ -1433,11 +1957,19 @@ export async function buildRoute3DPatchFromScene(
     cornerStyle,
     smoothedCorners,
     smoothedCurves,
+    effectiveGridMm: r4(effectiveGridNm / 1e6),
+    ...(budgetStopped ? { budgetStopped: true } : {}),
+    ...(fallbackTimedOut ? { fallbackTimedOut: true } : {}),
     unroutedGuardHintCount: unroutedGuardHints.length,
     ...(latestCongestionV2 ? { congestionV2: latestCongestionV2 } : {}),
     ...(probeMode ? { probeMode: true, probeGridNm: effectiveGridNm } : {}),
     ...(skipFallbackRetries ? { skippedFallbackRetries: true } : {}),
     ...(maxRoundsCap !== undefined ? { maxRoundsCap } : {}),
+    neck_down_applied: neckDownApplied,
+    ...(protectedNetKeys.size ? { protectedNets: [...protectedNetKeys] } : {}),
+    ...(protectedPrimitiveIds.size ? { protectedPrimitiveIds: [...protectedPrimitiveIds] } : {}),
+    routingPriorityPlan: plan.routingPriorityPlan,
+    ...(plan.parallelBusGroups.length > 0 ? { parallelBusGroups: plan.parallelBusGroups } : {}),
     rustCalls,
   };
 }

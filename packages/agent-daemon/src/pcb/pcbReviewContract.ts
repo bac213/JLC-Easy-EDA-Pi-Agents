@@ -303,6 +303,8 @@ export function recordStagedReviewEvidence(
   const reasons: string[] = [];
   if (schObj && schObj.ok === false) reasons.push('原理图/简报一致性未通过');
   if (physObj && physObj.ok === false) reasons.push('物理边界/碰撞校验未通过');
+  const pack = rev.pack_connectivity as { status?: string; followup?: string } | undefined;
+  if (pack?.status === 'blocked') reasons.push('拼板验连未通过，' + (pack.followup ?? '请重新拼板'));
   if (rev.status === 'applied') reasons.push('该暂存单已落盘过');
   state.evidence.staged_review = {
     staged_id: stagedId,

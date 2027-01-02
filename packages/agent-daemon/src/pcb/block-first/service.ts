@@ -9,25 +9,38 @@ import {
   type UpsertScriptToolInput,
 } from '../../tools/toolLibraryStore.js';
 import {
+  analyzeBacksideBlockCandidates,
   packNonRectModuleBlocksWithMacroPrior,
   type BlockMacroPackOptions,
   type BlockMacroPackResult,
 } from '../blockMacroPacker.js';
 import {
   applyNudgesToModuleBlock,
+  auditIcStreetDensity,
   buildBlockFromSandboxDraft,
+  buildBlockerDisplacementNudges,
   flipBlockSmdToLayer,
+  flipBlockToLayer,
   inferBlockStrategy,
   runBlockPreviewRoute,
   scoreAndAutoPolishModuleBlock,
   synthesizeCircularArrayBlock,
   synthesizeEdgeConnectorBankBlock,
+  synthesizeIcBusBankBlock,
   synthesizeIcStarMicroBlock,
   synthesizePassiveArrayBlock,
   synthesizePowerLoopBlock,
+  synthesizeReshapedBlockVariant,
   type BlockPartNudge,
+  type IcStreetDensityAudit,
 } from '../blockSynthesizer.js';
 import {
+  analyzePinSwapCandidates,
+  savePinSwapEcoProposal,
+} from '../pinSwapEco.js';
+import {
+  parseRenderLayerFilter,
+  renderCopperLayerViewPng,
   renderLocalBlockColorPng,
   renderMacroPackColorPng,
   renderRegionReworkPng,
@@ -37,10 +50,10 @@ import {
   buildJointReroutePatchFromScene,
   buildRegionReworkPatchFromScene,
   runCongestionProbeOnScene,
-  transformBodyToPose,
 } from '../regionRework.js';
 import { analyzeNetBottleneck } from '../bottleneckAnalyzer.js';
-import { readPcbBrief, readPcbConstraints } from '../briefStore.js';
+import { buildRoutingPriorityPlan, readPcbBrief, readPcbConstraints } from '../briefStore.js';
+import { resolveEffectiveDesignRules } from '../designRules.js';
 import { isGndNetName, resolveNetRoutingRule } from '../localStageService.js';
 import { evaluateProposalWithMicroJudge } from '../microLayoutPlacer.js';
 import {
@@ -49,6 +62,7 @@ import {
   type BlockRectMm,
   type CardinalSide,
   type ModuleBlock,
+  type ModuleBlockVariant,
 } from '../moduleBlock.js';
 import {
   normalizeRefKey,
@@ -80,7 +94,38 @@ import {
   type TuneDiffRequestInput,
   type TuneSingleRequestInput,
 } from '../rustCoreBridge.js';
-import { resolveDefaultRoutingLayers, type Scene, type SceneTrack } from '../scene.js';
+import { resolveDefaultRoutingLayers, type Scene } from '../scene.js';
+import { digest, measureCandidate, packRotations, routingStamp, type RoutingCandidate } from './routingMetrics.js';
+import { isRoutingTool, rejectRoutingCandidate, routingReceipt, routingRequest } from './routingController.js';
+import { initialAssignments, physicalInputs, physicalSource, planPhysical, jointNetlist } from './physicalPlan.js';
+import { inspectBlockDelivery, type BlockDeliveryOrderHint } from './blockDelivery.js';
+import { channelDemand } from './channelDemand.js';
+import {
+  recordBlockDeliveryInLedger,
+  recordSandboxProgressInLedger,
+  type DeliveryBatchSpec,
+} from './engineeringLedger.js';
+import { appendCopper, combine, parseJointOptions, routeJoint, type JointReport } from './jointEscape.js';
+import { joinReports, jointPoseOptions, readJoint, saveJoint, withBundles, type JointCheckpoint } from './jointCheckpoint.js';
+import {
+  assessTrial,controlConfig,controlReceipt,costSamples,createControl,failedTrial,finishTrial,loadControl,
+  nextTrial,reserveTrial,sandboxSnapshot,recentComparisons,type ControlReceipt,
+  type GeometryChangesSummary,type IntraBlockPlan,type OutlineComparison,
+} from './sandboxController.js';
+import {
+  discoverCrossBlockPowerRails,
+  runPowerReturnTrial,
+  type PowerReturnResult,
+  type PowerReturnSummary,
+} from './powerReturnTrial.js';
+import {pendingLanding} from './landingMonitor.js';
+import {
+  beginPhysical, checkBlock, checkRefs, checkSource, commitPhysical, mergePromises, planStatus,
+  readPhysical, requireRevision, rollbackPhysical, selected, workingBlocks, writePhysical, type InterfaceTrial,
+} from './physicalState.js';
+import {
+  checkPackConnectivity, packStamp, parsePackConnections, type PackConnectivity, type PackGuard,
+} from './packConnectivity.js';
 import {
   attachPreviewRouteToVariant,
   buildGndPlanePourPatch,
@@ -88,7 +133,6 @@ import {
   buildViaResizePatchFromScene,
   computeSceneStamp,
   parseNumericMap,
-  planIncrementalNetConnections,
   r4,
   summarizeBlock,
 } from './patchBuilders.js';
@@ -97,6 +141,26 @@ import { buildAutoAnnotationsSilkPatch } from '../silk/autoAnnotations.js';
 import { compileSvgToSilkPatch } from '../silk/svgToSilk.js';
 import { renderSilkscreenPreviewPng } from '../silk/silkVisualRenderer.js';
 import { buildPlanarCoilPatchFromScene } from '../coilGenerator.js';
+import {
+  runBundleInspect,
+  runBusRiver,
+  runEditExplicit,
+  runGloss45,
+  runPartEscapeHints,
+  runPlaceArray,
+  runPlaceRelative,
+  runPowerFanout,
+  runPruneRedundant,
+  runQfnEscape,
+  runViaPockets,
+} from '../draftingRulers.js';
+import {
+  applyPatchToSceneInMemory,
+  computeSinglePartEscapeHints,
+  runLocalPatchDifftest,
+  type LocalDifftestResult,
+  type SinglePartEscapeHint,
+} from '../localDifftest.js';
 import type {
   PcbDesignatorMoveOp,
   PcbSilkFillAddOp,
@@ -121,6 +185,109 @@ import {
 } from './recipes.js';
 
 const MAX_SEMANTIC_DIFF_REFS = 24;
+export const PCB_PROTECTED_COPPER_REL = '.eda-agent/pcb-protected-copper.json';
+
+export interface ProtectedCopperEntry {
+  source: string;
+  net: string;
+  track_ids: string[];
+  via_ids: string[];
+  created_at: string;
+}
+
+export interface ProtectedCopperRegistry {
+  version: 1;
+  updated_at: string;
+  protected_nets: string[];
+  protected_primitive_ids: string[];
+  entries: ProtectedCopperEntry[];
+}
+
+const LOCAL_DIFFTEST_GATED_TOOLS = new Set<string>([
+  'route.rust_3d',
+  'place.rework_region',
+  'route.joint_reroute',
+  'route.edit_explicit',
+  'route.qfn_escape',
+  'route.power_fanout',
+  'route.bus_river',
+  'route.bus_plan',
+  'route.tune_single',
+  'route.tune_diff_pair',
+  'route.tune_bus',
+  'route.prune_redundant',
+  'route.gloss_45',
+  'route.gloss_tracks',
+  'coil.planar_spiral',
+  'place.relative',
+  'place.array',
+  'route.ripup_nets',
+  'via.add',
+  'via.stitch_gnd',
+  'via.nudge_off_pad',
+  'via.resize',
+]);
+
+function formatCompactDifftest(dt: LocalDifftestResult) {
+  return {
+    ok: dt.ok,
+    duration_ms: dt.durationMs,
+    triage_category: dt.triageCategory,
+    offending_new_nets: dt.offendingNewNets,
+    d1_new_shorts_count: dt.d1NewShorts.length,
+    d2_self_sealing_count: dt.d2SelfSealing.length,
+    ...(dt.d2Warnings && dt.d2Warnings.length > 0 ? { d2_warnings_count: dt.d2Warnings.length } : {}),
+    d3_protected_violations_count: dt.d3ProtectedViolations.length,
+    ...(dt.d1NewShorts.length > 0 ? { d1_new_shorts: dt.d1NewShorts.slice(0, 8) } : {}),
+    ...(dt.d2SelfSealing.length > 0 ? { d2_self_sealing: dt.d2SelfSealing.slice(0, 8) } : {}),
+    ...(dt.d2Warnings && dt.d2Warnings.length > 0 ? { d2_warnings: dt.d2Warnings.slice(0, 5) } : {}),
+    ...(dt.d3ProtectedViolations.length > 0
+      ? { d3_protected_violations: dt.d3ProtectedViolations.slice(0, 8) }
+      : {}),
+    ...(dt.singlePartEscapeHints && dt.singlePartEscapeHints.length > 0
+      ? { single_part_escape_hints: dt.singlePartEscapeHints.slice(0, 3) }
+      : {}),
+    recommended_action: dt.recommendedAction,
+    summary: dt.summary,
+  };
+}
+
+function buildQuarantineMessage(
+  toolId: string,
+  dt: LocalDifftestResult | null,
+  stagedId: string,
+  rulerConflicts?: ReadonlyArray<{ label: string; reason: string }>,
+): string {
+  const parts: string[] = [];
+  if (dt && dt.d1NewShorts.length > 0) {
+    const s0 = dt.d1NewShorts[0];
+    parts.push(
+      `D1 新增短路/净距冲突 ${dt.d1NewShorts.length} 处（首例：${s0.netA} ↔ ${s0.netB} @ L${s0.layer} (${s0.xMm.toFixed(2)}, ${s0.yMm.toFixed(2)})mm，gap=${s0.gapMm.toFixed(3)}mm：${s0.reason}）`,
+    );
+  }
+  if (dt && dt.d2SelfSealing.length > 0) {
+    const s0 = dt.d2SelfSealing[0];
+    parts.push(
+      `D2 自封锁/逃逸退化 ${dt.d2SelfSealing.length} 处（首例：新布网络 ${s0.offendingNet} 封死未通网 ${s0.sealedNet}${s0.padKey ? ` [${s0.padKey}]` : ''}，净距 ${s0.clearanceBeforeMm.toFixed(3)} -> ${s0.clearanceAfterMm.toFixed(3)}mm < 需求 ${s0.requiredMm.toFixed(3)}mm）`,
+    );
+  }
+  if (dt && dt.d3ProtectedViolations.length > 0) {
+    const s0 = dt.d3ProtectedViolations[0];
+    parts.push(
+      `D3 受保护线圈/铜皮入侵 ${dt.d3ProtectedViolations.length} 处（首例：${s0.kind} ${s0.net}${s0.id ? ` [${s0.id}]` : ''}：${s0.reason}）`,
+    );
+  }
+  if (rulerConflicts && rulerConflicts.length > 0) {
+    const c0 = rulerConflicts[0];
+    parts.push(`尺子几何/禁布冲突 ${rulerConflicts.length} 处（首例：${c0.label}：${c0.reason}）`);
+  }
+  const detail = parts.length > 0 ? parts.join('；') : (dt?.summary ?? '存在未解决冲突');
+  const action =
+    dt && !dt.ok
+      ? dt.recommendedAction
+      : '请调整尺子参数（坐标/间距/方向/避让安装孔或障碍）后重试，或核实后传 force_apply_partial=true';
+  return `局部快验门禁已拦截 ${toolId} 落盘并隔离至暂存单 ${stagedId}（实板零污染）：${detail}。建议动作：${action}`;
+}
 
 export interface PcbSemanticDiff {
   moved_refs: string[];
@@ -146,7 +313,9 @@ export interface PcbSemanticDiff {
  * Compact post-action semantic change summary (arXiv:2612.13801 §3.6 Computer Use feedback).
  * Computed strictly in memory from the before-scene and applied `PcbPatch` with ZERO extra live fetches.
  */
-export function buildPatchSemanticDiff(scene: Scene, patch: PcbPatch): PcbSemanticDiff {
+export function buildPatchSemanticDiff(
+  scene: Scene, patch: PcbPatch, measured?: PcbSemanticDiff['unrouted_non_gnd'],
+): PcbSemanticDiff {
   const seenMoved = new Set<string>();
   const allMovedRefs: string[] = [];
   for (const m of patch.moveParts ?? []) {
@@ -186,152 +355,12 @@ export function buildPatchSemanticDiff(scene: Scene, patch: PcbPatch): PcbSemant
     addedTracks > 0 ||
     deletedTracks > 0 ||
     addedVias > 0 ||
+    modifiedVias > 0 ||
     deletedVias > 0;
 
   if (affectsCopper && Array.isArray(scene?.parts) && scene.parts.length > 0 && scene.board) {
     try {
-      const padCountByNet = new Map<string, number>();
-      for (const part of scene.parts) {
-        const inBoardDnp =
-          part.addIntoBom === false &&
-          part.pins.length > 0 &&
-          part.bounds.maxXNm > scene.board.minXNm &&
-          part.bounds.minXNm < scene.board.maxXNm &&
-          part.bounds.maxYNm > scene.board.minYNm &&
-          part.bounds.minYNm < scene.board.maxYNm;
-        if (part.addIntoBom === false && !inBoardDnp) continue;
-        for (const pin of part.pins) {
-          const net = (pin.net ?? '').trim();
-          if (!net || isGndNetName(net)) continue;
-          padCountByNet.set(net, (padCountByNet.get(net) ?? 0) + 1);
-        }
-      }
-      const allNonGndNets = [...padCountByNet.entries()]
-        .filter(([, cnt]) => cnt >= 2)
-        .map(([n]) => n);
-
-      if (allNonGndNets.length > 0) {
-        const allNonGndSet = new Set(allNonGndNets);
-        const delTrackSet = new Set(patch.deleteTrackIds ?? []);
-        const delViaSet = new Set(patch.deleteViaIds ?? []);
-        const moveByKey = new Map(
-          (patch.moveParts ?? []).map((m) => [normalizeRefKey(m.ref), m]),
-        );
-
-        const touchedNonGndSet = new Set<string>();
-        const addTouchedNet = (net?: string) => {
-          const n = (net ?? '').trim();
-          if (n && allNonGndSet.has(n)) touchedNonGndSet.add(n);
-        };
-        for (const part of scene.parts) {
-          if (!moveByKey.has(normalizeRefKey(part.ref))) continue;
-          for (const pin of part.pins) addTouchedNet(pin.net);
-        }
-        for (const tr of patch.addTracks ?? []) addTouchedNet(tr.net);
-        for (const tr of scene.tracks ?? []) {
-          if (delTrackSet.has(tr.id)) addTouchedNet(tr.net);
-        }
-        for (const v of patch.addVias ?? []) addTouchedNet(v.net);
-        for (const o of scene.obstacles ?? []) {
-          if (o.type === 'Via' && delViaSet.has(o.id)) addTouchedNet(o.net);
-        }
-
-        const effectiveLayers = resolveDefaultRoutingLayers(scene);
-        const planOpts = {
-          effectiveLayers,
-          defaultWidthMm: 0.15,
-          defaultClearanceMm: 0.15,
-          usePowerSmartDefault: false,
-          incremental: true,
-        };
-        const nonGndTrackCount = (scene.tracks ?? []).filter(
-          (tr) => tr.net && allNonGndSet.has(tr.net),
-        ).length;
-        const scopeNets =
-          nonGndTrackCount <= 1_500 ? allNonGndNets : [...touchedNonGndSet];
-
-        if (scopeNets.length > 0) {
-          const beforePlan = planIncrementalNetConnections(scene, scopeNets, planOpts);
-          const beforeCount = beforePlan.connections.length;
-
-          if (touchedNonGndSet.size === 0) {
-            unroutedNonGnd = { before: beforeCount, after: beforeCount, delta: 0 };
-          } else {
-            const touchedNets = [...touchedNonGndSet];
-            const beforeTouchedCount =
-              scopeNets.length === touchedNets.length
-                ? beforeCount
-                : beforePlan.connections.filter((c) => touchedNonGndSet.has(c.net)).length;
-
-            const afterParts =
-              moveByKey.size > 0
-                ? scene.parts.map((p) => {
-                    const op = moveByKey.get(normalizeRefKey(p.ref));
-                    return op ? transformBodyToPose(p, op) : p;
-                  })
-                : scene.parts;
-
-            const addedSceneTracks: SceneTrack[] = [];
-            let segSeq = 0;
-            for (const tr of patch.addTracks ?? []) {
-              const widthNm = Math.max(50_000, Math.round(tr.widthMm * 1e6));
-              for (let i = 0; i + 1 < tr.pointsMm.length; i++) {
-                const p0 = tr.pointsMm[i];
-                const p1 = tr.pointsMm[i + 1];
-                addedSceneTracks.push({
-                  id: `__sd_tr_${++segSeq}`,
-                  net: tr.net,
-                  layer: tr.layer,
-                  widthNm,
-                  a: { xNm: Math.round(p0[0] * 1e6), yNm: Math.round(p0[1] * 1e6) },
-                  b: { xNm: Math.round(p1[0] * 1e6), yNm: Math.round(p1[1] * 1e6) },
-                });
-              }
-            }
-            const afterTracks: SceneTrack[] = [
-              ...(scene.tracks ?? []).filter((tr) => !delTrackSet.has(tr.id)),
-              ...addedSceneTracks,
-            ];
-
-            const addedViaObstacles: Scene['obstacles'] = (patch.addVias ?? []).map((v, idx) => {
-              const cx = Math.round(v.xMm * 1e6);
-              const cy = Math.round(v.yMm * 1e6);
-              const r = Math.max(150_000, Math.round(v.diameterMm * 0.5e6));
-              return {
-                id: `__sd_via_${idx + 1}`,
-                type: 'Via',
-                net: v.net,
-                layer: 12,
-                bounds: { minXNm: cx - r, minYNm: cy - r, maxXNm: cx + r, maxYNm: cy + r },
-              };
-            });
-            const afterObstacles: Scene['obstacles'] = [
-              ...(scene.obstacles ?? []).filter(
-                (o) => !delTrackSet.has(o.id) && !delViaSet.has(o.id),
-              ),
-              ...addedViaObstacles,
-            ];
-
-            const afterScene: Scene = {
-              ...scene,
-              parts: afterParts,
-              tracks: afterTracks,
-              obstacles: afterObstacles,
-            };
-            const afterTouchedCount = planIncrementalNetConnections(
-              afterScene,
-              touchedNets,
-              planOpts,
-            ).connections.length;
-            const afterCount = Math.max(0, beforeCount - beforeTouchedCount + afterTouchedCount);
-            unroutedNonGnd = {
-              before: beforeCount,
-              after: afterCount,
-              delta: afterCount - beforeCount,
-            };
-          }
-        }
-      }
+      unroutedNonGnd = measured ?? measureCandidate(scene, patch).diff;
     } catch {
       // Best-effort connectivity delta: never fail a committed write receipt
       unroutedNonGnd = undefined;
@@ -440,6 +469,112 @@ export function createBlockFirstService(args: {
 
   const memoryBlocks = new Map<string, Map<string, ModuleBlock>>();
   const memoryStaged = new Map<string, Map<string, StagedPcbPatchRecord>>();
+  const memoryProtectedCopper = new Map<string, ProtectedCopperRegistry>();
+
+  function emptyProtectedCopperRegistry(): ProtectedCopperRegistry {
+    return {
+      version: 1,
+      updated_at: new Date().toISOString(),
+      protected_nets: [],
+      protected_primitive_ids: [],
+      entries: [],
+    };
+  }
+
+  function readProtectedCopperRegistry(workspaceDir?: string): ProtectedCopperRegistry {
+    const wsKey = normalizeWsKey(workspaceDir);
+    let base = memoryProtectedCopper.get(wsKey) ?? emptyProtectedCopperRegistry();
+    if (workspaceDir) {
+      const fullPath = path.resolve(workspaceDir, PCB_PROTECTED_COPPER_REL);
+      if (fs.existsSync(fullPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as Partial<ProtectedCopperRegistry>;
+          const nets = new Set<string>([
+            ...(Array.isArray(parsed.protected_nets) ? parsed.protected_nets.map(String) : []),
+            ...base.protected_nets,
+          ]);
+          const ids = new Set<string>([
+            ...(Array.isArray(parsed.protected_primitive_ids) ? parsed.protected_primitive_ids.map(String) : []),
+            ...base.protected_primitive_ids,
+          ]);
+          base = {
+            version: 1,
+            updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : base.updated_at,
+            protected_nets: [...nets].filter(Boolean),
+            protected_primitive_ids: [...ids].filter(Boolean),
+            entries: Array.isArray(parsed.entries) ? parsed.entries : base.entries,
+          };
+          memoryProtectedCopper.set(wsKey, base);
+        } catch {
+          /* ignore corrupted registry */
+        }
+      }
+    }
+    return base;
+  }
+
+  function recordProtectedCopper(
+    workspaceDir: string | undefined,
+    entry: { source: string; net: string; trackIds?: string[]; viaIds?: string[] },
+  ): ProtectedCopperRegistry {
+    const wsKey = normalizeWsKey(workspaceDir);
+    const cur = readProtectedCopperRegistry(workspaceDir);
+    const cleanNet = entry.net.trim();
+    const trackIds = [...new Set((entry.trackIds ?? []).map((s) => String(s ?? '').trim()).filter(Boolean))];
+    const viaIds = [...new Set((entry.viaIds ?? []).map((s) => String(s ?? '').trim()).filter(Boolean))];
+    const nets = new Set<string>(cur.protected_nets);
+    if (cleanNet) nets.add(cleanNet);
+    const ids = new Set<string>([...cur.protected_primitive_ids, ...trackIds, ...viaIds]);
+    const now = new Date().toISOString();
+    const next: ProtectedCopperRegistry = {
+      version: 1,
+      updated_at: now,
+      protected_nets: [...nets],
+      protected_primitive_ids: [...ids],
+      entries: [
+        ...cur.entries.slice(-31),
+        {
+          source: entry.source,
+          net: cleanNet,
+          track_ids: trackIds,
+          via_ids: viaIds,
+          created_at: now,
+        },
+      ],
+    };
+    memoryProtectedCopper.set(wsKey, next);
+    if (workspaceDir) {
+      try {
+        const fullPath = path.resolve(workspaceDir, PCB_PROTECTED_COPPER_REL);
+        fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+        fs.writeFileSync(fullPath, JSON.stringify(next, null, 2), 'utf8');
+      } catch {
+        /* non-fatal persistence failure */
+      }
+    }
+    return next;
+  }
+
+  function resolveEffectiveProtection(
+    workspaceDir: string | undefined,
+    params: Record<string, unknown>,
+  ): { protectedNets: string[]; protectedPrimitiveIds: string[] } {
+    const reg = readProtectedCopperRegistry(workspaceDir);
+    const paramNets = Array.isArray(params.protected_nets)
+      ? (params.protected_nets as unknown[]).map((n) => String(n ?? '').trim()).filter(Boolean)
+      : [];
+    const paramIds = Array.isArray(params.protected_primitive_ids)
+      ? (params.protected_primitive_ids as unknown[]).map((s) => String(s ?? '').trim()).filter(Boolean)
+      : [];
+    const netMap = new Map<string, string>();
+    for (const n of [...reg.protected_nets, ...paramNets]) {
+      if (n && !netMap.has(n.toUpperCase())) netMap.set(n.toUpperCase(), n);
+    }
+    return {
+      protectedNets: [...netMap.values()],
+      protectedPrimitiveIds: [...new Set([...reg.protected_primitive_ids, ...paramIds])],
+    };
+  }
 
   function safeStagedFilePath(workspaceDir: string, stagedId: string): string {
     const clean = assertValidStagedId(stagedId);
@@ -467,16 +602,35 @@ export function createBlockFirstService(args: {
       source: record.source,
       label: record.label,
       ...(record.scene_stamp ? { scene_stamp: record.scene_stamp } : {}),
+      ...(record.rework_scope ? { rework_scope: record.rework_scope } : {}),
+      ...(record.allow_global_regression ? { allow_global_regression: true } : {}),
       validation_ok: record.validation_ok,
       validation_errors: record.validation_errors,
       patch_summary: record.patch_summary,
       patch: record.patch,
       ...(record.placed_blocks ? { placed_blocks: record.placed_blocks } : {}),
+      ...(record.pack_guard ? { pack_guard: record.pack_guard } : {}),
       ...(record.macro_prior ? { macro_prior: record.macro_prior } : {}),
     };
     const wsKey = normalizeWsKey(workspaceDir);
     const map = memoryStaged.get(wsKey) ?? new Map<string, StagedPcbPatchRecord>();
 
+    // Packs from an earlier daemon instance also need superseding. Only load
+    // the current on-disk status, never resurrect a pruned, already used pack.
+    if (workspaceDir && record.source === 'block_pack') {
+      for (const [key, old] of map) if (old.source === 'block_pack') map.delete(key);
+      const dir = path.resolve(workspaceDir, PCB_STAGED_DIR_REL);
+      if (fs.existsSync(dir)) for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        const id = entry.name.slice(0, -5);
+        try {
+          const old = loadStagedPatch(workspaceDir, id);
+          if (old?.staged_id === id && old.source === 'block_pack' && old.status === 'pending_review') {
+            map.set(normalizeIdMapKey(id), old);
+          }
+        } catch { /* Ignore unrelated or invalid staged files. */ }
+      }
+    }
     // Supersede earlier pending records from the same source so stale drafts never pile up
     for (const [mk, prev] of map.entries()) {
       if (prev.status === 'pending_review' && prev.source === record.source && mk !== normalizeIdMapKey(stagedId)) {
@@ -526,10 +680,12 @@ export function createBlockFirstService(args: {
         }
       }
     }
-    return memoryStaged.get(wsKey)?.get(normalizeIdMapKey(clean)) ?? null;
+    const cached = memoryStaged.get(wsKey)?.get(normalizeIdMapKey(clean));
+    if (workspaceDir && cached?.source === 'block_pack') return null;
+    return cached ?? null;
   }
 
-  function listStagedPatches(workspaceDir?: string): Array<Omit<StagedPcbPatchRecord, 'patch' | 'placed_blocks'>> {
+  function listStagedPatches(workspaceDir?: string): Array<Omit<StagedPcbPatchRecord, 'patch' | 'placed_blocks' | 'pack_guard'>> {
     const wsKey = normalizeWsKey(workspaceDir);
     const merged = new Map<string, StagedPcbPatchRecord>();
     if (workspaceDir) {
@@ -548,12 +704,14 @@ export function createBlockFirstService(args: {
     }
     const mem = memoryStaged.get(wsKey);
     if (mem) {
-      for (const [k, v] of mem) merged.set(normalizeIdMapKey(k), v);
+      for (const [k, v] of mem) {
+        if (!workspaceDir || v.source !== 'block_pack') merged.set(normalizeIdMapKey(k), v);
+      }
     }
     return [...merged.values()]
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
       .slice(0, 20)
-      .map(({ patch: _p, placed_blocks: _pb, ...meta }) => meta);
+      .map(({ patch: _p, placed_blocks: _pb, pack_guard: _guard, ...meta }) => meta);
   }
 
   function updateStagedStatus(
@@ -580,6 +738,21 @@ export function createBlockFirstService(args: {
     memoryStaged.set(wsKey, map);
   }
 
+  function reconcileStagedLandingStatus(
+    workspaceDir: string | undefined,
+    stagedId: string,
+    landingStatus: 'matched' | 'hold' | 'original' | 'acknowledged',
+    checkpointId?: string,
+  ): void {
+    const existing = loadStagedPatch(workspaceDir, stagedId);
+    if (!existing) return;
+    if (landingStatus === 'matched') {
+      updateStagedStatus(workspaceDir, stagedId, 'applied', checkpointId ?? existing.applied_checkpoint_id);
+    } else if (landingStatus === 'original' && existing.status === 'unconfirmed') {
+      updateStagedStatus(workspaceDir, stagedId, 'pending_review');
+    }
+  }
+
   async function executeBuiltinCliTool(
     builtinKey: string,
     params: Record<string, unknown>,
@@ -592,6 +765,7 @@ export function createBlockFirstService(args: {
           script: OPEN_OR_SWITCH_PCB_CLI_SCRIPT,
           params,
           session,
+          workspaceDir,
           callerRole: 'pcb_floorplan',
           readOnly: false,
           noCommandGroup: true,
@@ -624,7 +798,7 @@ return {
   layers: Array.isArray(layers) ? layers.slice(0, 24).map((l) => ({ id: l.id, name: l.name, type: l.type, status: l.layerStatus ?? l.status })) : [],
   counts: { parts: parts.length, tracks: lines.length, vias: vias.length, pours: pours.length },
 };`;
-        return args.patchService.runCliScript({ script, params, session, readOnly: true });
+        return args.patchService.runCliScript({ script, params, session, workspaceDir, readOnly: true });
       }
       case 'cli.design_rules_summary': {
         const script = `
@@ -633,10 +807,13 @@ const cfg = typeof drcApi.getCurrentRuleConfiguration === 'function'
   ? await drcApi.getCurrentRuleConfiguration()
   : (typeof drcApi.getRuleConfiguration === 'function' ? await drcApi.getRuleConfiguration() : null);
 return { ruleConfiguration: cfg };`;
-        return args.patchService.runCliScript({ script, params, session, readOnly: true });
+        return args.patchService.runCliScript({ script, params, session, workspaceDir, readOnly: true });
       }
       case 'cli.board_outline_read': {
-        const cap = await args.patchService.captureLiveScene(session, { allowMissingOutline: true });
+        const cap = await args.patchService.captureLiveScene(session, {
+          allowMissingOutline: true,
+          workspaceDir,
+        });
         const s = cap.scene;
         if (s.outlineMissing) {
           return {
@@ -675,7 +852,7 @@ return {
   enabledCopperLayers: copper.map((l) => ({ id: l.id, name: l.name, type: l.type, status: l.layerStatus ?? l.status })),
   allActiveLayers: active.slice(0, 40).map((l) => ({ id: l.id, name: l.name, type: l.type })),
 };`;
-        return args.patchService.runCliScript({ script, params, session, readOnly: true });
+        return args.patchService.runCliScript({ script, params, session, workspaceDir, readOnly: true });
       }
       case 'cli.components_summary_read': {
         const script = `
@@ -706,7 +883,7 @@ for (const c of (Array.isArray(comps) ? comps : [])) {
   }
 }
 return { total: Array.isArray(comps) ? comps.length : 0, lockedCount, dnpCount, returned: items.length, components: items };`;
-        return args.patchService.runCliScript({ script, params, session, readOnly: true });
+        return args.patchService.runCliScript({ script, params, session, workspaceDir, readOnly: true });
       }
       case 'cli.components_geometry_read': {
         const script = `
@@ -833,7 +1010,7 @@ return {
   components: items,
   tightestGaps: tightestGaps.slice(0, topGapsN),
 };`;
-        return args.patchService.runCliScript({ script, params, session, readOnly: true });
+        return args.patchService.runCliScript({ script, params, session, workspaceDir, readOnly: true });
       }
       case 'cli.drc_ratlines_read': {
         const [rats, drc] = await Promise.all([
@@ -842,6 +1019,7 @@ return {
               action: 'ratlines',
               maxRatlines: typeof params.max_ratlines === 'number' ? params.max_ratlines : 100,
             },
+            workspaceDir,
             session,
           }),
           args.patchService.runNativeOp({
@@ -849,6 +1027,7 @@ return {
               action: 'detailed_drc',
               includeGroups: true,
             },
+            workspaceDir,
             session,
           }),
         ]);
@@ -885,10 +1064,34 @@ return {
     }
   }
 
-  function saveBlock(workspaceDir: string | undefined, block: ModuleBlock): string | null {
+  function saveBlock(workspaceDir: string | undefined, block: ModuleBlock, scene: Scene,
+    revision: unknown, startedEpoch: string): string | null {
     // Validate blockId BEFORE mutating memoryBlocks or filesystem!
     const cleanId = assertValidBlockId(block.blockId);
     const normalizedBlock = cleanId === block.blockId ? block : { ...block, blockId: cleanId };
+    const state = readPhysical(workspaceDir);
+    if (state.revision !== startedEpoch) throw new Error('物理分组版本已变化，拒绝迟到的成块结果');
+    requireRevision(state, revision);
+    const version = selected(state);
+    const brief = workspaceDir ? readPcbBrief(workspaceDir) : null;
+    const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+    const effRules = resolveEffectiveDesignRules(scene, constraints, workspaceDir);
+    const physOrder = version?.orders?.find((o) => normalizeIdMapKey(o.id) === normalizeIdMapKey(cleanId));
+    normalizedBlock.delivery = inspectBlockDelivery(scene, normalizedBlock, {
+      brief,
+      constraints,
+      effectiveRules: effRules,
+      physicalOrder: physOrder,
+      workspaceDir,
+    });
+    recordBlockDeliveryInLedger(workspaceDir, cleanId, normalizedBlock.delivery, effRules);
+    if (version && workspaceDir) {
+      checkSource(workspaceDir, state, scene, getLockedRefs(scene, workspaceDir));
+      checkBlock(version, normalizedBlock);
+      const blocks = [...version.blocks.filter(b => b.blockId !== cleanId), normalizedBlock];
+      const next = { ...version, blocks, trial: undefined };
+      return writePhysical(workspaceDir, state, state.draft ? { ...state, draft: next } : { ...state, active: next });
+    }
     let savedPath: string | null = null;
     if (workspaceDir) {
       const fullPath = safeBlockFilePath(workspaceDir, cleanId);
@@ -903,7 +1106,9 @@ return {
     return savedPath;
   }
 
-  function loadAllBlocks(workspaceDir?: string): ModuleBlock[] {
+  function loadAllBlocks(workspaceDir?: string, diskOnly = false): ModuleBlock[] {
+    const active = readPhysical(workspaceDir).active;
+    if (active) return workingBlocks(active);
     const wsKey = normalizeWsKey(workspaceDir);
     const merged = new Map<string, ModuleBlock>();
     if (workspaceDir) {
@@ -923,13 +1128,14 @@ return {
       }
     }
     const mem = memoryBlocks.get(wsKey);
-    if (mem) {
+    if (mem && !(diskOnly && workspaceDir)) {
       for (const [k, v] of mem) merged.set(normalizeIdMapKey(k), v);
     }
     return [...merged.values()].sort((a, b) => a.blockId.localeCompare(b.blockId));
   }
 
   function deleteBlocks(req: {
+    plan_revision?: unknown;
     workspaceDir?: string;
     block_id?: string;
     block_ids?: string[];
@@ -943,7 +1149,10 @@ return {
     remaining_block_ids: string[];
   } {
     const wsKey = normalizeWsKey(req.workspaceDir);
-    const allBefore = loadAllBlocks(req.workspaceDir);
+    const state = readPhysical(req.workspaceDir);
+    requireRevision(state, req.plan_revision);
+    const version = selected(state);
+    const allBefore = version ? workingBlocks(version) : loadAllBlocks(req.workspaceDir);
     let targets: string[] = [];
     if (req.clear_all === true) {
       if (req.allowedModuleId) {
@@ -972,6 +1181,17 @@ return {
     const mem = memoryBlocks.get(wsKey);
     const deleted: string[] = [];
     const notFound: string[] = [];
+    if (version && req.workspaceDir) {
+      const keys = new Set(targets.map(id => normalizeIdMapKey(assertValidBlockId(id))));
+      const next = { ...version, trial: undefined, blocks: version.blocks.filter(b => !keys.has(normalizeIdMapKey(b.blockId))) };
+      writePhysical(req.workspaceDir, state, state.draft ? { ...state, draft: next } : { ...state, active: next });
+      return {
+        ok: true, action: 'delete',
+        deleted_block_ids: version.blocks.filter(b => keys.has(normalizeIdMapKey(b.blockId))).map(b => b.blockId),
+        not_found_block_ids: targets.filter(id => !version.blocks.some(b => normalizeIdMapKey(b.blockId) === normalizeIdMapKey(id))),
+        remaining_block_ids: next.blocks.map(b => b.blockId),
+      };
+    }
     for (const rawId of targets) {
       const cleanId = assertValidBlockId(rawId);
       const normKey = normalizeIdMapKey(cleanId);
@@ -1017,10 +1237,91 @@ return {
     return [...args.patchService.resolveLockedRefs(scene, workspaceDir)];
   }
 
+  function globalReport(
+    scene: Scene, workspaceDir: string | undefined, tool: string,
+    outcome: Parameters<typeof routingReceipt>[0]['outcome'],
+    candidate?: RoutingCandidate, checkpoint?: string, official?: Record<string, unknown>, request?: string,
+  ) {
+    const receipt=routingReceipt({
+      scene, workspaceDir, tool, outcome, candidate, checkpoint, official, request,
+      protection: () => ({
+        ...resolveEffectiveProtection(workspaceDir, {}),
+        constraints: workspaceDir ? readPcbConstraints(workspaceDir) : null,
+      }),
+      lockedRefs: () => getLockedRefs(scene, workspaceDir), blocks: () => loadAllBlocks(workspaceDir),
+    });
+    if (!workspaceDir) return receipt;
+    try {
+      const hold=pendingLanding(workspaceDir,scene);
+      const sandbox=outcome==='snapshot'?discoverComparisons(workspaceDir,scene):undefined;
+      if (hold||sandbox?.length) Object.assign(receipt.routing_global,{
+        ...(hold?{write_hold:{control_id:hold.control_id,checkpoint_id:hold.checkpoint_id,
+          staged_id:hold.staged_id,action:'reconcile_landing'}}:{}),
+        ...(sandbox?.length?{sandbox_comparisons:sandbox}:{}),
+      });
+    } catch { /* Reporting must not change the outcome of a completed write. */ }
+    return receipt;
+  }
+
+  function discoverComparisons(ws:string,scene:Scene) {
+    if (!fs.existsSync(path.join(ws,'.eda-agent','pcb-routing-control'))) return [];
+    const state=readPhysical(ws),version=selected(state);
+    const blocks=version?workingBlocks(version):loadAllBlocks(ws,true);
+    const brief=readPcbBrief(ws);
+    return recentComparisons(ws,sandboxSnapshot(scene,blocks,getLockedRefs(scene,ws),packRules(ws),
+      brief,brief?jointNetlist(ws,scene).stamp:undefined,state.revision));
+  }
+
+  function requireSameBoard(scene: Scene) {
+    const stamp = routingStamp(scene, true);
+    return (live: Scene) => routingStamp(live, true) === stamp;
+  }
+
+  function packRules(workspaceDir?: string) {
+    return {
+      constraints: workspaceDir ? readPcbConstraints(workspaceDir) : null,
+      ...resolveEffectiveProtection(workspaceDir, {}),
+    };
+  }
+
+  // Use the same predicate during review, before landing and in the write queue.
+  // Do not trust a cached variant when another session has changed it on disk.
+  function matchesPack(guard: PackGuard, patch: PcbPatch, placed: NonNullable<StagedPcbPatchRecord['placed_blocks']>, workspaceDir?: string) {
+    return (scene: Scene) => {
+      const state = readPhysical(workspaceDir);
+      if (state.draft || (guard.plan_epoch ?? 'legacy') !== state.revision) return false;
+      if (guard.joint_netlist && (!workspaceDir || guard.joint_netlist!==jointNetlist(workspaceDir,scene).stamp)) return false;
+      if (workspaceDir && state.active && state.active.source !== physicalSource(workspaceDir,scene,getLockedRefs(scene,workspaceDir))) return false;
+      const all = loadAllBlocks(workspaceDir, true);
+      const blocks = guard.block_ids.map(id => all.find(b => b.blockId === id)).filter((b): b is ModuleBlock => !!b);
+      return blocks.length === guard.block_ids.length &&
+        guard.stamp === packStamp(scene, blocks, getLockedRefs(scene, workspaceDir), packRules(workspaceDir),
+          patch, guard.required_connections, placed, workspaceDir ? readPcbBrief(workspaceDir) : null);
+    };
+  }
+
+  function recheckPack(scene: Scene, staged: StagedPcbPatchRecord, workspaceDir?: string) {
+    if (staged.source !== 'block_pack') return;
+    const guard = staged.pack_guard;
+    const placed = staged.placed_blocks ?? [];
+    const matches = guard && matchesPack(guard, staged.patch, placed, workspaceDir);
+    const stale = !matches?.(scene);
+    const audit = checkPackConnectivity({
+      scene, patch: staged.patch, placed, required: guard?.required_connections,
+      dropped: guard?.dropped, rules: packRules(workspaceDir),
+    });
+    const errors = [...audit.errors];
+    if (!guard) errors.unshift('该旧拼板单没有验连版本，请重新拼板生成暂存单');
+    else if (stale) errors.unshift('板上铜线、规则、分组或变体已变化，请重新拼板');
+    if (staged.status === 'superseded' || !staged.validation_ok) errors.unshift('拼板单已被替代或未通过原始验收');
+    const report = { ...audit.report, stale, ...(errors.length ? { status: 'blocked', followup: errors[0] } : {}) };
+    return { ...audit, report, errors, stale, matches };
+  }
+
   async function resolveScene(
     sceneOverride?: Scene,
     session?: string,
-    opts?: { allowMissingOutline?: boolean },
+    opts?: { allowMissingOutline?: boolean; workspaceDir?: string },
   ): Promise<Scene> {
     if (sceneOverride) return sceneOverride;
     const cap = await args.patchService.captureLiveScene(session, opts);
@@ -1045,6 +1346,7 @@ return {
     analysis?: unknown;
     previewPngBase64?: string;
     reworkScope?: StagedPcbPatchRecord['rework_scope'];
+    rulerConflicts?: Array<{ label: string; reason: string }>;
   }> {
     const netMeta = projectNetMetaFromBrief(workspaceDir);
     const blockId = builtinKey.startsWith('block.')
@@ -1066,6 +1368,12 @@ return {
         ? (String(params.edge_preference ?? params.edge).toUpperCase() as CardinalSide)
         : null;
 
+    const physicalOrder =
+      params.__physical_order && typeof params.__physical_order === 'object'
+        ? (params.__physical_order as BlockDeliveryOrderHint)
+        : undefined;
+    const briefForBlock = workspaceDir ? readPcbBrief(workspaceDir) : null;
+
     switch (builtinKey) {
       case 'block.ic_star_micro': {
         const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
@@ -1081,6 +1389,25 @@ return {
           defaultLayer: params.default_layer === 1 || params.default_layer === 2 ? (params.default_layer as 1 | 2) : undefined,
           netMeta,
           constraints,
+          brief: briefForBlock,
+          physicalOrder,
+          params,
+        });
+        return { resultKind: 'block', block };
+      }
+      case 'block.ic_bus_bank': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const block = synthesizeIcBusBankBlock(scene, {
+          blockId,
+          title: typeof params.title === 'string' ? params.title : undefined,
+          refs,
+          edgePreference: edgePref,
+          allowBottomFlip: typeof params.allow_bottom_flip === 'boolean' ? params.allow_bottom_flip : undefined,
+          defaultLayer: params.default_layer === 1 || params.default_layer === 2 ? (params.default_layer as 1 | 2) : undefined,
+          netMeta,
+          constraints,
+          brief: briefForBlock,
+          physicalOrder,
           params,
         });
         return { resultKind: 'block', block };
@@ -1092,6 +1419,8 @@ return {
           refs,
           edgePreference: edgePref,
           netMeta,
+          brief: briefForBlock,
+          physicalOrder,
           params,
         });
         return { resultKind: 'block', block };
@@ -1131,7 +1460,15 @@ return {
         return { resultKind: 'block', block };
       }
       case 'route.rust_3d': {
-        const routed = await buildRoute3DPatchFromScene(scene, params, workspaceDir);
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const routeParams: Record<string, unknown> = {
+          ...params,
+          ...(protection.protectedNets.length ? { protected_nets: protection.protectedNets } : {}),
+          ...(protection.protectedPrimitiveIds.length
+            ? { protected_primitive_ids: protection.protectedPrimitiveIds }
+            : {}),
+        };
+        const routed = await buildRoute3DPatchFromScene(scene, routeParams, workspaceDir);
         let bottleneckDiagnostics: Array<Record<string, unknown>> | undefined;
         const routingHints: string[] = [];
         const explicitScalarWidth =
@@ -1151,6 +1488,12 @@ return {
           const wideSuggestionWidths: Record<string, number> = {};
           const wideSuggestionClrs: Record<string, number> = {};
           let hasUnresolvedGndOn2L = false;
+          // Evaluate bottleneck diagnostics against the POST-PATCH scene so newly routed tracks
+          // (e.g. I2C_SDA in [2179]) appear as concrete blockers for localDifftest D2-A!
+          const sceneForDiag =
+            routed.routedSegments > 0 || routed.viaCount > 0
+              ? applyPatchToSceneInMemory(scene, routed.patch)
+              : scene;
 
           bottleneckDiagnostics = uniqueNets.map((net) => {
             const rule = resolveNetRoutingRule(net, { constraints: constraintsForDiag });
@@ -1175,7 +1518,7 @@ return {
             if (isGndNetName(net) && routed.layersUsed.length <= 2) {
               hasUnresolvedGndOn2L = true;
             }
-            const diag = analyzeNetBottleneck(scene, {
+            const diag = analyzeNetBottleneck(sceneForDiag, {
               net,
               requiredClearanceMm: reqClrMm,
               minDrcClearanceMm: Math.min(0.15, reqClrMm),
@@ -1232,9 +1575,23 @@ return {
           skipped_intra_block_edges: routed.skippedIntraBlockEdges,
           existing_tracks_respected: routed.existingTracksRespected,
           duration_ms: routed.durationMs,
+          ...(routed.effectiveGridMm !== undefined ? { effective_grid_mm: routed.effectiveGridMm } : {}),
+          ...(routed.budgetStopped ? { budget_stopped: true } : {}),
+          ...(routed.fallbackTimedOut ? { fallback_timed_out: true } : {}),
           net_widths_mm: routed.netWidthsMm,
           net_clearances_mm: routed.netClearancesMm,
           net_vias_mm: routed.netViasMm,
+          routing_priority_plan: routed.routingPriorityPlan,
+          ...(routed.parallelBusGroups?.length
+            ? {
+                parallel_bus_groups: routed.parallelBusGroups.map((g) => ({
+                  prefix: g.prefix,
+                  bits: g.members.length,
+                  nets: g.members.map((m) => m.net),
+                })),
+              }
+            : {}),
+          ...(routed.neck_down_applied?.length ? { neck_down_applied: routed.neck_down_applied } : {}),
           corner_style: routed.cornerStyle,
           smoothed_corners: routed.smoothedCorners,
           ...(routed.smoothedCurves > 0 ? { smoothed_curves: routed.smoothedCurves } : {}),
@@ -1314,18 +1671,61 @@ return {
         };
       }
       case 'route.ripup_nets': {
+        const protection = resolveEffectiveProtection(workspaceDir, params);
         const ripped = buildRipupNetsPatchFromScene(scene, params);
-        const meta = {
-          deleted_tracks: ripped.deletedTracks,
-          deleted_vias: ripped.deletedVias,
-          summary_by_net: ripped.summaryByNet,
+        const protNetSet = new Set(protection.protectedNets.map((n) => n.toUpperCase()));
+        const protIdSet = new Set(protection.protectedPrimitiveIds);
+        const trackNetById = new Map((scene.tracks ?? []).map((t) => [t.id, (t.net ?? '').trim()]));
+        const viaNetById = new Map<string, string>();
+        for (const v of scene.vias ?? []) viaNetById.set(v.id, (v.net ?? '').trim());
+        for (const o of scene.obstacles ?? []) {
+          if (o.type === 'Via' && !viaNetById.has(o.id)) viaNetById.set(o.id, (o.net ?? '').trim());
+        }
+        const skippedProtectedNets = new Set<string>();
+        let skippedProtectedCount = 0;
+        const safeTrackIds = (ripped.patch.deleteTrackIds ?? []).filter((id) => {
+          const net = trackNetById.get(id) ?? '';
+          if (protIdSet.has(id) || (net && protNetSet.has(net.toUpperCase()))) {
+            skippedProtectedCount++;
+            if (net) skippedProtectedNets.add(net);
+            return false;
+          }
+          return true;
+        });
+        const safeViaIds = (ripped.patch.deleteViaIds ?? []).filter((id) => {
+          const net = viaNetById.get(id) ?? '';
+          if (protIdSet.has(id) || (net && protNetSet.has(net.toUpperCase()))) {
+            skippedProtectedCount++;
+            if (net) skippedProtectedNets.add(net);
+            return false;
+          }
+          return true;
+        });
+        const filteredPatch: PcbPatch = {
+          ...ripped.patch,
+          deleteTrackIds: safeTrackIds,
+          deleteViaIds: safeViaIds,
         };
-        if (ripped.deletedTracks === 0 && ripped.deletedVias === 0) {
+        const meta = {
+          deleted_tracks: safeTrackIds.length,
+          deleted_vias: safeViaIds.length,
+          summary_by_net: ripped.summaryByNet,
+          ...(skippedProtectedCount > 0
+            ? {
+                skipped_protected_count: skippedProtectedCount,
+                skipped_protected_nets: [...skippedProtectedNets],
+              }
+            : {}),
+        };
+        if (safeTrackIds.length === 0 && safeViaIds.length === 0) {
           return {
             resultKind: 'analyze',
             analysis: {
-              status: 'no_matching_copper',
-              message: '当前实板未找到符合筛选条件的走线或过孔，未生成拆除补丁。',
+              status: skippedProtectedCount > 0 ? 'protected_copper_skipped' : 'no_matching_copper',
+              message:
+                skippedProtectedCount > 0
+                  ? `匹配铜皮均属于受保护网络/线圈（${[...skippedProtectedNets].join(', ')}），已拒绝拆除。`
+                  : '当前实板未找到符合筛选条件的走线或过孔，未生成拆除补丁。',
               ...meta,
             },
             meta,
@@ -1333,7 +1733,7 @@ return {
         }
         return {
           resultKind: 'patch',
-          patch: ripped.patch,
+          patch: filteredPatch,
           meta,
         };
       }
@@ -1370,7 +1770,15 @@ return {
           };
         }
 
-        const rework = await buildRegionReworkPatchFromScene(scene, params, {
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const reworkParams: Record<string, unknown> = {
+          ...params,
+          ...(protection.protectedNets.length ? { protected_nets: protection.protectedNets } : {}),
+          ...(protection.protectedPrimitiveIds.length
+            ? { protected_primitive_ids: protection.protectedPrimitiveIds }
+            : {}),
+        };
+        const rework = await buildRegionReworkPatchFromScene(scene, reworkParams, {
           workspaceDir,
           lockedRefs: getLockedRefs(scene, workspaceDir),
           allowedReworkRefs:
@@ -1380,6 +1788,7 @@ return {
         });
         const rendered = await renderRegionReworkPng({
           visual: rework.visual,
+          renderLayer: parseRenderLayerFilter(params.render_layer ?? params.layer),
           headerNote: `Rework [${rework.triageStatus}] | Refs:${rework.reworkRefs.length} | Unresolved ${rework.beforeUnresolved}->${rework.afterUnresolved} | Ripped T:${rework.rippedTracks} V:${rework.rippedVias} | Anchors:${rework.boundaryAnchors}`,
         });
         const reworkScope: StagedPcbPatchRecord['rework_scope'] = {
@@ -1415,6 +1824,7 @@ return {
           ...(rework.nudgeProposalsMm.length ? { nudge_proposals_mm: rework.nudgeProposalsMm } : {}),
           ...(rework.validationErrors.length ? { validation_errors: rework.validationErrors } : {}),
           ...(rework.validationWarnings.length ? { validation_warnings: rework.validationWarnings } : {}),
+          ...(rendered?.renderedLayers ? { rendered_layers: rendered.renderedLayers, render_mode: rendered.renderMode } : {}),
           duration_ms: rework.durationMs,
         };
         if (!rework.ok) {
@@ -1439,7 +1849,15 @@ return {
         };
       }
       case 'route.joint_reroute': {
-        const jr = await buildJointReroutePatchFromScene(scene, params, {
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const jrParams: Record<string, unknown> = {
+          ...params,
+          ...(protection.protectedNets.length ? { protected_nets: protection.protectedNets } : {}),
+          ...(protection.protectedPrimitiveIds.length
+            ? { protected_primitive_ids: protection.protectedPrimitiveIds }
+            : {}),
+        };
+        const jr = await buildJointReroutePatchFromScene(scene, jrParams, {
           workspaceDir,
           lockedRefs: getLockedRefs(scene, workspaceDir),
         });
@@ -1457,6 +1875,7 @@ return {
           unresolved: jr.unresolved,
           ...(jr.hotspotsMm.length ? { hotspots_mm: jr.hotspotsMm } : {}),
           ...(jr.nudgeProposalsMm.length ? { nudge_proposals_mm: jr.nudgeProposalsMm } : {}),
+          ...(jr.icStreetAudit ? { ic_street_audit: jr.icStreetAudit } : {}),
           ...(jr.recommendedReworkRefs.length ? { recommended_rework_refs: jr.recommendedReworkRefs } : {}),
           recommended_next_step: jr.recommendedNextStep,
           duration_ms: jr.durationMs,
@@ -1484,6 +1903,20 @@ return {
           workspaceDir,
           lockedRefs: getLockedRefs(scene, workspaceDir),
         });
+        const boardNetCounts = new Map<string, number>();
+        for (const p of scene.parts) {
+          for (const pin of p.pins) {
+            const n = (pin.net ?? '').trim();
+            if (n) boardNetCounts.set(n, (boardNetCounts.get(n) ?? 0) + 1);
+          }
+        }
+        const multiPinBoardNets = [...boardNetCounts.entries()]
+          .filter(([, cnt]) => cnt >= 2)
+          .map(([n]) => n);
+        const routingPriorityPlan = buildRoutingPriorityPlan(multiPinBoardNets, {
+          brief: workspaceDir ? readPcbBrief(workspaceDir) : null,
+          constraints: workspaceDir ? readPcbConstraints(workspaceDir) : null,
+        });
         return {
           resultKind: 'analyze',
           analysis: {
@@ -1501,8 +1934,10 @@ return {
             ...(probe.padSealingCandidates.length
               ? { pad_sealing_candidates: probe.padSealingCandidates }
               : {}),
+            ...(probe.icStreetAudit ? { ic_street_audit: probe.icStreetAudit } : {}),
             nudge_proposals_mm: probe.nudgeProposalsMm,
             recommended_rework_refs: probe.recommendedReworkRefs,
+            routing_priority_plan: routingPriorityPlan,
             recommendation: probe.recommendation,
             duration_ms: probe.durationMs,
           },
@@ -1786,12 +2221,355 @@ return {
       case 'coil.planar_spiral': {
         const generated = await buildPlanarCoilPatchFromScene(scene, params);
         const { patch, previewPngBase64, ...meta } = generated;
+        const padNets = new Set<string>();
+        const padNetsOriginal: string[] = [];
+        for (const p of scene.parts) {
+          for (const pin of p.pins) {
+            const n = (pin.net ?? '').trim();
+            if (n && !padNets.has(n.toUpperCase())) {
+              padNets.add(n.toUpperCase());
+              padNetsOriginal.push(n);
+            }
+          }
+        }
+        const coilNet = String(generated.net ?? '').trim();
+        let netlistMismatchWarning: string | undefined;
+        if (coilNet && padNets.size > 0 && !padNets.has(coilNet.toUpperCase())) {
+          const splitCandidates = padNetsOriginal.filter((n) =>
+            n.toUpperCase().startsWith(coilNet.toUpperCase()),
+          );
+          const splitHint =
+            splitCandidates.length > 0
+              ? `（检测到疑似原理图双端拆分网：${splitCandidates.join(' / ')}）`
+              : '';
+          netlistMismatchWarning = `强警告：线圈网络 "${coilNet}" 未匹配当前 PCB 网表中的任何焊盘${splitHint}！直接布线会产生孤儿线圈或两端失配，请先确认端接封装/Net-Tie/0Ω 桥接后再落盘，落盘后系统将自动锁定保护该线圈免被返工拆线误剪。`;
+          meta.warnings = [...(meta.warnings ?? []), netlistMismatchWarning];
+        }
         return {
           resultKind: 'patch',
           patch,
           ...(previewPngBase64 ? { previewPngBase64 } : {}),
-          meta,
+          meta: {
+            ...meta,
+            ...(netlistMismatchWarning ? { netlist_mismatch_warning: netlistMismatchWarning } : {}),
+          },
         };
+      }
+      case 'place.relative': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = runPlaceRelative(scene, params, {
+          constraints,
+          lockedRefs: getLockedRefs(scene, workspaceDir),
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        if (callerCtx?.callerRole === 'pcb_layout' && callerCtx.boundReworkRefs?.length) {
+          const allowedSet = new Set(callerCtx.boundReworkRefs.map(normalizeRefKey));
+          const forbidden = res.items
+            .map((it) => it.ref)
+            .filter((ref) => !allowedSet.has(normalizeRefKey(ref)));
+          if (forbidden.length > 0) {
+            throw new Error(
+              `权限拦截：pcb_layout 在热区返工模式下仅允许操作绑定位号（${callerCtx.boundReworkRefs.join(', ')}），禁止通过 place.relative 移动 ${forbidden.join(', ')}`,
+            );
+          }
+        }
+        const { patch, ...meta } = res;
+        const rulerConflicts = res.conflicts.map((c) => ({ label: c.ref, reason: c.hit.reason }));
+        return {
+          resultKind: 'patch',
+          patch,
+          meta,
+          ...(rulerConflicts.length > 0 ? { rulerConflicts } : {}),
+        };
+      }
+      case 'place.array': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = runPlaceArray(scene, params, {
+          constraints,
+          lockedRefs: getLockedRefs(scene, workspaceDir),
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        if (callerCtx?.callerRole === 'pcb_layout' && callerCtx.boundReworkRefs?.length) {
+          const allowedSet = new Set(callerCtx.boundReworkRefs.map(normalizeRefKey));
+          const forbidden = res.items
+            .map((it) => it.ref)
+            .filter((ref) => !allowedSet.has(normalizeRefKey(ref)));
+          if (forbidden.length > 0) {
+            throw new Error(
+              `权限拦截：pcb_layout 在热区返工模式下仅允许操作绑定位号（${callerCtx.boundReworkRefs.join(', ')}），禁止通过 place.array 移动 ${forbidden.join(', ')}`,
+            );
+          }
+        }
+        const { patch, ...meta } = res;
+        const rulerConflicts = res.conflicts.map((c) => ({ label: c.ref, reason: c.hit.reason }));
+        return {
+          resultKind: 'patch',
+          patch,
+          meta,
+          ...(rulerConflicts.length > 0 ? { rulerConflicts } : {}),
+        };
+      }
+      case 'route.qfn_escape': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = runQfnEscape(scene, params, {
+          constraints,
+          lockedRefs: getLockedRefs(scene, workspaceDir),
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        const { patch, ...meta } = res;
+        if (res.placed.length === 0) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: res.blocked.length > 0 ? 'blocked' : 'nothing_to_escape',
+              message:
+                res.blocked.length > 0
+                  ? `所有 ${res.blocked.length} 根待扇出引脚均受阻，请查看 blocked[] 明细。`
+                  : '目标器件无可扇出或已扇出完毕的 SMD 引脚。',
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return { resultKind: 'patch', patch, meta };
+      }
+      case 'analyze.via_pockets': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = runViaPockets(scene, params, {
+          constraints,
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        return { resultKind: 'analyze', analysis: res };
+      }
+      case 'route.power_fanout': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = runPowerFanout(scene, params, {
+          constraints,
+          lockedRefs: getLockedRefs(scene, workspaceDir),
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        const { patch, ...meta } = res;
+        if (res.placed.length === 0) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: 'blocked',
+              message: `所有 ${res.blocked.length} 处电源/地扇出均受阻，请检查 blocked[] 坐标与冲突原因。`,
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return { resultKind: 'patch', patch, meta };
+      }
+      case 'analyze.bundle_inspect': {
+        const res = await runBundleInspect(scene, params);
+        return {
+          resultKind: 'analyze',
+          analysis: res.analysis,
+          ...(res.previewPngBase64 ? { previewPngBase64: res.previewPngBase64 } : {}),
+        };
+      }
+      case 'analyze.part_escape_hints': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = await runPartEscapeHints(scene, params, {
+          constraints,
+          lockedRefs: getLockedRefs(scene, workspaceDir),
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        return {
+          resultKind: 'analyze',
+          analysis: res.analysis,
+          ...(res.previewPngBase64 ? { previewPngBase64: res.previewPngBase64 } : {}),
+        };
+      }
+      case 'analyze.render_layer': {
+        const renderLayer = parseRenderLayerFilter(params.render_layer ?? params.layer);
+        const explicitLayers = Array.isArray(params.layers)
+          ? (params.layers as unknown[]).map((v) => parseRenderLayerFilter(v)).filter((n): n is number => n !== null)
+          : undefined;
+        const bboxMm =
+          Array.isArray(params.bbox_mm) && params.bbox_mm.length === 4 && params.bbox_mm.every((x) => Number.isFinite(Number(x)))
+            ? ([Number(params.bbox_mm[0]), Number(params.bbox_mm[1]), Number(params.bbox_mm[2]), Number(params.bbox_mm[3])] as [
+                number,
+                number,
+                number,
+                number,
+              ])
+            : undefined;
+        const refs = Array.isArray(params.refs)
+          ? (params.refs as unknown[]).map((r) => String(r ?? '').trim()).filter(Boolean)
+          : undefined;
+        const nets = Array.isArray(params.nets)
+          ? (params.nets as unknown[]).map((n) => String(n ?? '').trim()).filter(Boolean)
+          : undefined;
+        const rendered = await renderCopperLayerViewPng({
+          scene,
+          renderLayer,
+          ...(explicitLayers?.length ? { layers: explicitLayers } : {}),
+          ...(bboxMm ? { bboxMm } : {}),
+          ...(refs?.length ? { refs } : {}),
+          ...(nets?.length ? { nets } : {}),
+          includePours: params.include_pours !== false,
+        });
+        const trackCountsByLayer: Record<string, number> = {};
+        for (const tr of scene.tracks ?? []) {
+          const k = `L${tr.layer}`;
+          trackCountsByLayer[k] = (trackCountsByLayer[k] ?? 0) + 1;
+        }
+        return {
+          resultKind: 'analyze',
+          analysis: {
+            ok: Boolean(rendered),
+            rendered_layers: rendered?.renderedLayers ?? [],
+            render_mode: rendered?.renderMode ?? 'split',
+            track_counts_by_layer: trackCountsByLayer,
+            total_vias: (scene.vias ?? []).length,
+            total_pours: (scene.pours ?? []).length,
+            ...(rendered ? { width_px: rendered.widthPx, height_px: rendered.heightPx, nets: rendered.netLegend } : {}),
+          },
+          ...(rendered?.pngBase64 ? { previewPngBase64: rendered.pngBase64 } : {}),
+        };
+      }
+      case 'analyze.pin_swap_candidates': {
+        const blockIdRaw = typeof params.block_id === 'string' ? params.block_id.trim() : '';
+        let targetBlock: ModuleBlock | null = null;
+        if (blockIdRaw && workspaceDir) {
+          const st = readPhysical(workspaceDir);
+          const ver = selected(st);
+          const blocks = ver ? workingBlocks(ver) : loadAllBlocks(workspaceDir);
+          targetBlock = blocks.find((b) => normalizeIdMapKey(b.blockId) === normalizeIdMapKey(blockIdRaw)) ?? null;
+          if (!targetBlock) {
+            throw new Error(`未找到模块拼块 ${blockIdRaw}（请先通过 eda_pcb_block_build 构建该块，或省略 block_id 直接分析实板）`);
+          }
+        }
+        const refs = Array.isArray(params.refs)
+          ? (params.refs as unknown[]).map((r) => String(r ?? '').trim()).filter(Boolean)
+          : undefined;
+        const proposal = analyzePinSwapCandidates(scene, {
+          workspaceDir,
+          block: targetBlock,
+          ...(refs?.length ? { refs } : {}),
+          allowCrossPackage: params.allow_cross_package !== false,
+          includeTwoPinPassives: params.include_two_pin_passives === true,
+          lockedRefs: new Set(getLockedRefs(scene, workspaceDir)),
+        });
+        let savedPath: string | undefined;
+        if (workspaceDir && params.save_proposal !== false && proposal.totals.changedPins > 0) {
+          savedPath = savePinSwapEcoProposal(workspaceDir, proposal);
+        }
+        return {
+          resultKind: 'analyze',
+          analysis: {
+            ok: true,
+            eco_id: proposal.ecoId,
+            status: proposal.status,
+            ...(savedPath ? { saved_path: savedPath } : {}),
+            summary: proposal.summary,
+            totals: proposal.totals,
+            equivalence_proof: proposal.equivalenceProof,
+            groups: proposal.groups,
+            pin_remaps: proposal.pinRemaps,
+            blueprint_patches: proposal.blueprintPatches,
+            ...(proposal.schHandoffBrief ? { sch_handoff_brief: proposal.schHandoffBrief } : {}),
+            next_steps:
+              proposal.totals.changedPins > 0
+                ? [
+                    `1. 调 eda_eco_pin_swap(action="apply_blueprint", eco_id="${proposal.ecoId}") 同步更新模块 circuit.yaml（锁死 BOM 零变更）`,
+                    `2. 调 eda_eco_pin_swap(action="apply_schematic", eco_id="${proposal.ecoId}", target_page="...") 在立创原理图页安全交换独立网络标号/端口（若存在直连硬线则自动保护回退并输出 sch_handoff_brief 交由原理图角色改线）`,
+                    `3. 调 eda_eco_pin_swap(action="sync_to_pcb", eco_id="${proposal.ecoId}") 执行 importChanges 拉回 PCB 并逐脚验证全部焊盘已切换`,
+                  ]
+                : [],
+          },
+        };
+      }
+      case 'route.bus_river': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = runBusRiver(scene, params, {
+          constraints,
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        const { patch, ...meta } = res;
+        const rulerConflicts = res.collisions.map((c) => ({
+          label: `${c.net}[seg ${c.segment_index}]`,
+          reason: c.hit.reason,
+        }));
+        return {
+          resultKind: 'patch',
+          patch,
+          meta,
+          ...(rulerConflicts.length > 0 ? { rulerConflicts } : {}),
+        };
+      }
+      case 'route.prune_redundant': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = runPruneRedundant(scene, params, {
+          constraints,
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        const { patch, ...meta } = res;
+        if (res.summary.removed_tracks === 0 && res.summary.removed_vias === 0) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: 'already_clean',
+              message: '并查集连通检查未发现可无损删除的冗余走线或过孔。',
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return { resultKind: 'patch', patch, meta };
+      }
+      case 'route.gloss_45': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = runGloss45(scene, params, {
+          constraints,
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        const { patch, ...meta } = res;
+        if (res.summary.chains_modified === 0) {
+          return {
+            resultKind: 'analyze',
+            analysis: {
+              status: 'already_clean',
+              message: '所选网络未发现需清理的 <0.25mm 微台阶或锐角抖动。',
+              ...meta,
+            },
+            meta,
+          };
+        }
+        return { resultKind: 'patch', patch, meta };
+      }
+      case 'route.edit_explicit': {
+        const constraints = workspaceDir ? readPcbConstraints(workspaceDir) : null;
+        const protection = resolveEffectiveProtection(workspaceDir, params);
+        const res = runEditExplicit(scene, params, {
+          constraints,
+          lockedRefs: getLockedRefs(scene, workspaceDir),
+          protectedNets: protection.protectedNets,
+          protectedPrimitiveIds: protection.protectedPrimitiveIds,
+        });
+        const { patch, ...meta } = res;
+        return { resultKind: 'patch', patch, meta };
       }
       case 'silk.auto_designators': {
         const lockedSet = args.patchService.resolveLockedRefs(scene, workspaceDir);
@@ -2201,7 +2979,8 @@ return {
         const judgeMode: 'balanced' | 'copper' = params.judge_mode === 'copper' ? 'copper' : 'balanced';
 
         if (blockIdParam) {
-          const blk = loadAllBlocks(workspaceDir).find(
+          const version = selected(readPhysical(workspaceDir));
+          const blk = (version ? workingBlocks(version) : loadAllBlocks(workspaceDir)).find(
             (b) => normalizeIdMapKey(b.blockId) === normalizeIdMapKey(blockIdParam),
           );
           if (!blk) throw new Error(`analyze.micro_judge 未找到模块拼块：${blockIdParam}`);
@@ -2331,14 +3110,57 @@ return {
     }
   }
 
-  /**
-   * Stage 1 entrypoint: build, reshape, or nudge a single non-rectangular `ModuleBlock`.
-   * - Auto-infers optimal strategy when omitted (`inferBlockStrategy`).
-   * - Supports lightweight `nudges[]` directly on an existing block without script rewrites.
-   * - Automatically runs full-block `Micro-Judge` + 1-round deterministic Auto-Polish.
-   * - Renders a crisp multimodal semantic color-block PNG (`preview_png_base64`).
-   */
+  /** Pre-dispatch ranking and isolated draft selection, never a canvas write. */
+  async function physicalPlanAction(req: {
+    action: 'plan' | 'draft' | 'rollback'; workspaceDir?: string; session?: string;
+    candidate_id?: unknown; plan_revision?: unknown; sceneOverride?: Scene;
+  }) {
+    const ws = req.workspaceDir;
+    if (!ws) throw new Error('物理分组需要当前工程目录');
+    const state = readPhysical(ws);
+    if (req.action === 'rollback') {
+      return {ok:true, physical_plan:rollbackPhysical(ws,state,req.plan_revision)};
+    }
+    if (state.draft) throw new Error('已有物理分组草案，使用 action=list 查看、验收或回退');
+    const scene = await resolveScene(req.sceneOverride,req.session,{allowMissingOutline:true,workspaceDir:ws});
+    const locks = getLockedRefs(scene,ws);
+    checkSource(ws,state,scene,locks);
+    const blocks = loadAllBlocks(ws,true);
+    const input = physicalInputs(ws,state.active?.assignments,scene.parts,locks);
+    if (!input.assignments) input.assignments = initialAssignments(input.brief,blocks.map(b=>({id:b.blockId,refs:b.refs})));
+    const plan = planPhysical({...input,layers:resolveDefaultRoutingLayers(scene)});
+    const {missing,extra,mismatches} = plan.coverage;
+    const eligible = !(missing.length || extra.length || mismatches.length);
+    if (req.action === 'plan') {
+      return {ok:true,physical_plan:{
+        ...planStatus(state),plan_id:plan.plan_id,eligible,before:plan.before,coverage:plan.coverage,
+        assignments:plan.base,interfaces:plan.interfaces.map(e=>({net:e.net,blocks:e.blocks})),
+        openings:plan.describe().orders.map(({id,opening})=>({id,...opening})),
+        tried:plan.tried,candidates:plan.candidates.slice(0,8),frozen:plan.frozen,
+      }};
+    }
+    if (req.action !== 'draft') throw new Error('未知物理分组操作');
+    requireRevision(state,req.plan_revision);
+    if (!eligible) throw new Error('原理图与实板位号或端点不一致，先同步后再派工');
+    const candidate = plan.candidates.find(c=>c.id===req.candidate_id);
+    if (!candidate) throw new Error('候选不存在或输入已变化，请重新计算物理分组');
+    const {assignments,orders,required} = plan.describe(candidate);
+    const changed = [candidate.from,candidate.to];
+    const status = beginPhysical(state,ws,physicalSource(ws,scene,locks),assignments,changed,blocks,
+      mergePromises(state.active?.required ?? [],required),orders);
+    return {ok:true,physical_plan:{...status,candidate}};
+  }
+
+  function blockPlanStatus(workspaceDir?: string) {
+    const state = readPhysical(workspaceDir);
+    const version = selected(state);
+    return {physical_plan:planStatus(state),
+      blocks:(version ? workingBlocks(version) : loadAllBlocks(workspaceDir)).map(summarizeBlock)};
+  }
+
+  /** Stage 1: build, reshape or nudge the block in the selected membership revision. */
   async function buildBlock(req: {
+    plan_revision?: unknown;
     block_id: string;
     refs?: string[];
     strategy?: string;
@@ -2355,20 +3177,37 @@ return {
     heat_weight?: number;
     pinned_world_pos_mm?: ModuleBlock['pinnedWorldPosMm'];
     neighbor_block_ids?: string[];
+    render_layer?: number | string | null;
     params?: Record<string, unknown>;
     workspaceDir?: string;
     session?: string;
     sceneOverride?: Scene;
   }) {
-    const scene = await resolveScene(req.sceneOverride, req.session, { allowMissingOutline: true });
+    const state = readPhysical(req.workspaceDir);
+    requireRevision(state,req.plan_revision);
+    const version = selected(state);
+    const scene = await resolveScene(req.sceneOverride, req.session, {
+      allowMissingOutline: true,
+      workspaceDir: req.workspaceDir,
+    });
     const blockId = assertValidBlockId(req.block_id);
+    const assignment = version?.assignments.find(g=>g.id===blockId);
+    if (version && !assignment) throw new Error('物理分组未分配该块 ' + blockId);
+    if (version && req.workspaceDir) checkSource(req.workspaceDir,state,scene,getLockedRefs(scene,req.workspaceDir));
     const netMeta = projectNetMetaFromBrief(req.workspaceDir);
     const existingBlock =
-      loadAllBlocks(req.workspaceDir).find((b) => normalizeIdMapKey(b.blockId) === normalizeIdMapKey(blockId)) ?? null;
+      (version ? workingBlocks(version) : loadAllBlocks(req.workspaceDir)).find((b) => normalizeIdMapKey(b.blockId) === normalizeIdMapKey(blockId)) ?? null;
 
     // Resolve refs: explicit refs, existing block refs, or look up module from pcb-brief.yaml
     const explicitRefs = Array.isArray(req.refs) ? req.refs.filter((r) => typeof r === 'string' && r.trim()) : [];
     let refs = explicitRefs.slice();
+    if (assignment) {
+      if (req.refs !== undefined) checkRefs(assignment.refs, req.refs);
+      refs = assignment.refs.slice();
+      if (!existingBlock && (req.select_variant || req.nudges?.length)) {
+        throw new Error('分组成员变化后须先完整重建，旧变体和微调不可用');
+      }
+    }
     if (refs.length === 0 && existingBlock?.refs?.length) {
       refs = existingBlock.refs;
     }
@@ -2450,6 +3289,7 @@ return {
     } else {
       const rawStrat = req.strategy?.trim();
       const SHORT_BLOCK_STRATS = new Set([
+        'ic_bus_bank',
         'ic_star_micro',
         'passive_array',
         'power_loop',
@@ -2498,10 +3338,14 @@ return {
           netMeta,
         });
       } else {
+        const physOrderForBuild = version?.orders?.find(
+          (o) => normalizeIdMapKey(o.id) === normalizeIdMapKey(blockId),
+        );
         const execParams: Record<string, unknown> = {
           ...(req.params ?? {}),
           block_id: blockId,
           refs,
+          ...(physOrderForBuild ? { __physical_order: physOrderForBuild } : {}),
           ...(req.title ? { title: req.title } : {}),
           ...(req.anchor_ref ? { anchor_ref: req.anchor_ref } : {}),
           ...(req.edge_preference ? { edge_preference: req.edge_preference } : {}),
@@ -2579,7 +3423,7 @@ return {
           : undefined;
         let neighborObstacles: BlockRectMm[] | undefined;
         if (Array.isArray(req.neighbor_block_ids) && req.neighbor_block_ids.length > 0 && block.pinnedWorldPosMm) {
-          const allSaved = loadAllBlocks(req.workspaceDir);
+          const allSaved = version ? workingBlocks(version) : loadAllBlocks(req.workspaceDir);
           const ox = block.pinnedWorldPosMm.xMm;
           const oy = block.pinnedWorldPosMm.yMm;
           const nbRects: BlockRectMm[] = [];
@@ -2601,8 +3445,14 @@ return {
           }
           if (nbRects.length > 0) neighborObstacles = nbRects;
         }
+        const previewBrief = req.workspaceDir ? readPcbBrief(req.workspaceDir) : null;
+        const previewPhysOrder = version?.orders?.find(
+          (o) => normalizeIdMapKey(o.id) === normalizeIdMapKey(blockId),
+        );
         const previewRoute = await runBlockPreviewRoute(scene, block, activeVar, {
           constraints,
+          brief: previewBrief,
+          physicalOrder: previewPhysOrder,
           netWidthsMm: parseNumericMap(req.params?.net_widths_mm),
           netClearancesMm: parseNumericMap(req.params?.net_clearances_mm),
           ...(typeof req.params?.via_hole_mm === 'number' && Number.isFinite(req.params.via_hole_mm)
@@ -2625,19 +3475,58 @@ return {
       }
     }
 
-    const savedPath = saveBlock(req.workspaceDir, block);
+    const savedPath = saveBlock(req.workspaceDir, block, scene, req.plan_revision, state.revision);
     const lockedSet = args.patchService.resolveLockedRefs(scene, req.workspaceDir);
     const rendered = await renderLocalBlockColorPng({
       block,
       scene,
       lockedRefs: lockedSet,
+      renderLayer: parseRenderLayerFilter(req.render_layer ?? req.params?.render_layer),
     });
+
+    // Stage 1 pre-flight IC street density audit so cramped multi-IC blocks are caught immediately!
+    const scenePartByRef = new Map(scene.parts.map((p) => [normalizeRefKey(p.ref), p]));
+    const activeBlockVar =
+      block.variants.find((v) => v.variantId === block.activeVariantId) ?? block.variants[0];
+    const blockIcAudit = activeBlockVar
+      ? auditIcStreetDensity(
+          activeBlockVar.partsRel.map((pr) => {
+            const sp = scenePartByRef.get(normalizeRefKey(pr.ref));
+            const nonGnd = new Set<string>();
+            for (const pin of sp?.pins ?? []) {
+              const n = (pin.net ?? '').trim();
+              if (n && !isGndNetName(n)) nonGnd.add(n.toUpperCase());
+            }
+            return {
+              ref: pr.ref,
+              layer: pr.layer,
+              pinCount: sp?.pins.length ?? 0,
+              boundsMm: pr.localBoundsMm,
+              nonGndNetCount: nonGnd.size,
+            };
+          }),
+        )
+      : undefined;
 
     return {
       ok: true,
       ...(inferredStrategy ? { inferred_strategy: inferredStrategy } : {}),
       ...(polished.autoPolishedRefs.length ? { auto_polished_refs: polished.autoPolishedRefs } : {}),
+      ...(polished.topologyAudit &&
+      (polished.topologyAudit.orientationIssues.length > 0 || polished.topologyAudit.rowOrderSwaps.length > 0)
+        ? {
+            topology_audit: {
+              total_local_crossings: polished.topologyAudit.totalLocalCrossings,
+              orientation_issues: polished.topologyAudit.orientationIssues,
+              row_order_swaps: polished.topologyAudit.rowOrderSwaps,
+            },
+          }
+        : {}),
+      ...(blockIcAudit && (blockIcAudit.shouldRelaxLayout || blockIcAudit.tightStreetCount > 0)
+        ? { routability_audit: blockIcAudit }
+        : {}),
       block: summarizeBlock(block),
+      ...(version ? {plan_revision:state.revision, plan_phase:state.draft?'draft':'active'} : {}),
       saved_path: savedPath,
       ...(rendered
         ? {
@@ -2645,6 +3534,7 @@ return {
             visual_legend: {
               width_px: rendered.widthPx,
               height_px: rendered.heightPx,
+              ...(rendered.renderedLayers ? { rendered_layers: rendered.renderedLayers, render_mode: rendered.renderMode } : {}),
               nets: rendered.netLegend,
             },
           }
@@ -2660,9 +3550,27 @@ return {
    */
   async function packBlocks(req: {
     block_ids?: string[];
+    block_sides?: Record<string, 1 | 2 | 'top' | 'bottom'>;
+    plan_revision?: unknown;
+    accept_plan?: boolean;
+    trial_interfaces?: boolean;
+    joint_escape?: unknown;
+    joint_escape_id?: unknown;
+    // Internal only. A controlled comparison may never stage or write.
+    sandboxControl?: {
+      id:string;snapshot:string;feedback?:import('./routingBudget.js').CostSample[];
+      estimatedBudget?:boolean;critical?:string[];criticalPower?:string[];
+      outlineCompare?:boolean;
+      blockNudges?:Record<string,BlockPartNudge[]>;
+      reshapedVariants?:Record<string,ModuleBlockVariant>;
+      blockSides?:Record<string,1|2>;
+      rollbackToCheckpointId?:string;
+    };
+    required_connections?: unknown;
     options?: BlockMacroPackOptions;
     zoom_region_mm?: { minXMm: number; minYMm: number; maxXMm: number; maxYMm: number };
     include_local_copper_visual?: boolean;
+    render_layer?: number | string | null;
     apply?: boolean;
     workspaceDir?: string;
     session?: string;
@@ -2670,12 +3578,24 @@ return {
   }): Promise<{
     ok: boolean;
     packed: Omit<BlockMacroPackResult, 'patch'>;
+    pack_connectivity: PackConnectivity;
+    physical_plan?: ReturnType<typeof planStatus>;
+    routing_global?: ReturnType<typeof routingReceipt>['routing_global'];
     diagnostics: {
+      routing_control?:ControlReceipt;
+      copper_budget?:import('./copperBudget.js').CopperBudget;
+      rotation_candidates:ReturnType<typeof packRotations>;
+      joint_escape?: JointReport;
+      power_return?: PowerReturnSummary;
+      interface_trial?: {status:string; nets:string[]; reason?:string; added_tracks?:number; added_vias?:number};
       collisions: BlockMacroPackResult['collisionPairs'];
       board_violations: BlockMacroPackResult['boardViolationBlocks'];
       side_utilization: BlockMacroPackResult['sideUtilization'];
       displacements: BlockMacroPackResult['displacements'];
       inherited_copper_dropped: Array<{ blockId: string; net: string; reason: string }>;
+      auto_nudged_blocks?: BlockMacroPackResult['autoNudgedBlocks'];
+      allocated_streets?: BlockMacroPackResult['allocatedStreets'];
+      ic_street_audit?: IcStreetDensityAudit;
     };
     patch_summary: ReturnType<typeof validatePcbPatchOffline>['summary'];
     validation_ok: boolean;
@@ -2696,7 +3616,24 @@ return {
     };
     patch: PcbPatch;
   }> {
-    const all = loadAllBlocks(req.workspaceDir);
+    let state = readPhysical(req.workspaceDir);
+    requireRevision(state,req.plan_revision);
+    const version = selected(state);
+    if (req.accept_plan && !state.draft) throw new Error('没有待验收的物理分组草案');
+    if (state.draft && req.apply) throw new Error('物理分组草案不能直接写板，请先通过拼板验收');
+    let required = mergePromises(version?.required ?? [],parsePackConnections(req.required_connections));
+    const joint=req.joint_escape===undefined ? undefined : parseJointOptions(req.joint_escape);
+    const jointMode=!!joint || req.joint_escape_id!==undefined;
+    if (jointMode && (!req.workspaceDir || req.apply || req.trial_interfaces || req.options?.includeLocalCopper===false)) {
+      throw new Error('联合逃线需要工程目录和继承铜线，只可在沙箱运行，不能与 trial_interfaces 同用');
+    }
+    if (joint && req.accept_plan) throw new Error('先生成联合逃线记录，再以 joint_escape_id 复验确认');
+    const stored=req.joint_escape_id===undefined ? undefined : readJoint(req.workspaceDir!,req.joint_escape_id,state.revision);
+    const all = version ? workingBlocks(version) : loadAllBlocks(req.workspaceDir, true);
+    if (version) {
+      const pending = version.assignments.filter(g=>!all.some(b=>b.blockId===g.id)).map(g=>g.id);
+      if (pending.length) throw new Error('物理分组成员尚未全部成块，请重建 ' + pending.join(', '));
+    }
     const chosen =
       req.block_ids && req.block_ids.length > 0
         ? req.block_ids
@@ -2706,10 +3643,18 @@ return {
     if (chosen.length === 0) {
       throw new Error('尚无已构建的 ModuleBlock：请先调用 eda_pcb_block_build 为各功能模块成块');
     }
+    if (version) {
+      checkRefs(version.assignments.map(g=>g.id),chosen.map(b=>b.blockId));
+      if (req.block_ids?.length) checkRefs(chosen.map(b=>b.blockId),req.block_ids);
+    }
 
-    const scene = await resolveScene(req.sceneOverride, req.session, { allowMissingOutline: req.apply !== true });
+    const scene = await resolveScene(req.sceneOverride, req.session, {
+      allowMissingOutline: req.apply !== true,
+      workspaceDir: req.workspaceDir,
+    });
     const brief = req.workspaceDir ? readPcbBrief(req.workspaceDir) : null;
     const lockedRefs = getLockedRefs(scene, req.workspaceDir);
+    if (version && req.workspaceDir) checkSource(req.workspaceDir,state,scene,lockedRefs);
     let effectiveVirtualBoardMm = req.options?.virtualBoardMm;
     if (scene.outlineMissing && !effectiveVirtualBoardMm) {
       let totalBlockAreaMm2 = 0;
@@ -2726,9 +3671,97 @@ return {
       effectiveVirtualBoardMm = { width: wMm, height: hMm, originX: 0, originY: -hMm };
     }
     const isVirtualPack = Boolean(effectiveVirtualBoardMm || scene.outlineMissing);
-    const constraints = req.workspaceDir ? readPcbConstraints(req.workspaceDir) : null;
-    const packed = await packNonRectModuleBlocksWithMacroPrior(scene, chosen, {
-      ...(req.options ?? {}),
+    if (isVirtualPack && req.apply) throw new Error('虚拟拼板仅供预演，禁止直接落盘');
+    if (isVirtualPack && req.accept_plan) throw new Error('虚拟板不能确认物理分组，请使用真实板框复核');
+    if (isVirtualPack && jointMode && !req.sandboxControl?.outlineCompare) throw new Error('联合逃线需要真实板框');
+    const rules = packRules(req.workspaceDir);
+    const constraints = rules.constraints;
+    const netlist=jointMode && brief && req.workspaceDir ? jointNetlist(req.workspaceDir,scene) : undefined;
+    const trialInput=joint && {
+      ...joint,contour:true,feedback:req.sandboxControl?.feedback,estimatedBudget:req.sandboxControl?.estimatedBudget,
+      workspaceDir:req.workspaceDir,brief,...rules,expected:netlist?.expected,power:netlist?.power,
+    };
+    let compared:Awaited<ReturnType<typeof routeJoint>>|undefined;
+    let comparedPowerReturn:PowerReturnResult|undefined;
+    let failedCompared:Awaited<ReturnType<typeof routeJoint>>|undefined;
+    let failedComparedPowerReturn:PowerReturnResult|undefined;
+    const promisesFor=(p:BlockMacroPackResult)=>{
+      let groups=required;
+      for (const block of chosen) {
+        if (!block.delivery) continue;
+        if (block.delivery.variant_id !== p.placedBlocks.find(b=>b.blockId===block.blockId)?.variantId) continue;
+        if (jointMode) {
+          groups = mergePromises(groups, block.delivery.local_groups);
+        } else if (block.delivery.must_local_groups?.verified?.length) {
+          // V49 P0-2: Protect verified `must_local` branches even on ordinary packs!
+          groups = mergePromises(groups, block.delivery.must_local_groups.verified);
+        }
+      }
+      return groups;
+    };
+    // Apply sandbox-only in-memory block nudges, reshaped variants & whole-block side flips
+    // (from explicit `block_sides`, controller, or checkpoint replay) without mutating disk block files.
+    const activeNudges = req.sandboxControl?.blockNudges ?? stored?.block_nudges;
+    const activeReshaped = req.sandboxControl?.reshapedVariants ?? stored?.reshaped_variants;
+    const normalizeBlockSides = (
+      raw?: Record<string, 1 | 2 | 'top' | 'bottom'>,
+    ): Record<string, 1 | 2> | undefined => {
+      if (!raw || typeof raw !== 'object') return undefined;
+      const out: Record<string, 1 | 2> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        const bid = k.trim();
+        if (!bid) continue;
+        if (v === 2 || v === 'bottom') out[bid] = 2;
+        else if (v === 1 || v === 'top') out[bid] = 1;
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+    const activeBlockSides =
+      req.sandboxControl?.blockSides ?? normalizeBlockSides(req.block_sides) ?? stored?.block_sides;
+    if (
+      constraints?.assembly_sides === 'single_top' &&
+      activeBlockSides &&
+      Object.values(activeBlockSides).some((s) => s === 2)
+    ) {
+      throw new Error(
+        '当前约束为 single_top 单面贴片，禁止将模块翻至背面；如需双面装配，请先将 pcb-constraints.yaml 设为 double_sided',
+      );
+    }
+    const effectiveChosen = chosen.map((b) => {
+      let next = b;
+      const reshapedVar = activeReshaped?.[b.blockId];
+      if (reshapedVar) {
+        const exists = next.variants.some((v) => v.variantId === reshapedVar.variantId);
+        next = {
+          ...next,
+          activeVariantId: reshapedVar.variantId,
+          variants: exists ? next.variants : [...next.variants, reshapedVar],
+        };
+      }
+      const savedVarId = stored?.poses?.find((p) => p.blockId === next.blockId)?.variantId;
+      if (!reshapedVar && savedVarId && next.variants.some((v) => v.variantId === savedVarId)) {
+        next = { ...next, activeVariantId: savedVarId };
+      }
+      const nudges = activeNudges?.[next.blockId];
+      if (nudges?.length) {
+        next = applyNudgesToModuleBlock(scene, next, nudges);
+      }
+      const targetSide = activeBlockSides?.[next.blockId];
+      if (targetSide === 1 || targetSide === 2) {
+        next = flipBlockToLayer(scene, next, targetSide, {
+          includeTht: true,
+          mirrorBlockRigidly: true,
+        });
+      }
+      return next;
+    });
+    const packBlocksInput = effectiveChosen;
+    const criticalPowerNets = [
+      ...(req.sandboxControl?.criticalPower ?? []),
+      ...(joint?.critical_power_nets ?? []),
+    ];
+    const packed = await packNonRectModuleBlocksWithMacroPrior(scene, packBlocksInput, {
+      ...(stored ? jointPoseOptions(stored,req.options) : req.options ?? {}),
       ...(effectiveVirtualBoardMm ? { virtualBoardMm: effectiveVirtualBoardMm } : {}),
       ...(constraints?.assembly_sides && !req.options?.assemblySides
         ? { assemblySides: constraints.assembly_sides }
@@ -2736,24 +3769,444 @@ return {
       brief,
       constraints,
       lockedRefs,
+    }, {
+      ...rules,promises:promisesFor,
+      probe:trialInput && !stored ? {
+        input:trialInput,
+        critical:req.sandboxControl?.critical,
+        includePowerReturn: joint?.include_power_return !== false,
+        powerNets: joint?.power_nets,
+        criticalPowerNets: criticalPowerNets.length ? criticalPowerNets : undefined,
+        accept:(result, pr)=>{compared=result; comparedPowerReturn=pr;},
+        observeFailure:(result, pr)=>{failedCompared=result; failedComparedPowerReturn=pr;},
+      } : undefined,
     });
+    // Stage 2 pre-landing IC street density audit across all packed blocks (catches empty-board + cramped-IC trap!)
+    const packScenePartByRef = new Map(scene.parts.map((p) => [normalizeRefKey(p.ref), p]));
+    const packAuditItems = packed.placedBlocks.flatMap((pb) =>
+      pb.partsWorld.map((pw) => {
+        const sp = packScenePartByRef.get(normalizeRefKey(pw.ref));
+        const nonGnd = new Set<string>();
+        for (const pin of sp?.pins ?? []) {
+          const n = (pin.net ?? '').trim();
+          if (n && !isGndNetName(n)) nonGnd.add(n.toUpperCase());
+        }
+        const rect = pb.collisionRects.find(
+          (rc) =>
+            Boolean(rc.ref) &&
+            normalizeRefKey(rc.ref!) === normalizeRefKey(pw.ref) &&
+            rc.kind === 'part',
+        );
+        const boundsMm = rect
+          ? { minX: rect.minX, minY: rect.minY, maxX: rect.maxX, maxY: rect.maxY }
+          : { minX: pw.xMm - 1, minY: pw.yMm - 1, maxX: pw.xMm + 1, maxY: pw.yMm + 1 };
+        return {
+          ref: pw.ref,
+          layer: pw.layer,
+          pinCount: sp?.pins.length ?? 0,
+          boundsMm,
+          nonGndNetCount: nonGnd.size,
+        };
+      }),
+    );
+    const packIcAudit = auditIcStreetDensity(packAuditItems, {
+      boardAreaMm2: packed.metrics.boardAreaMm2,
+      occupiedAreaMm2: packed.metrics.realBlocksAreaMm2,
+    });
+    if (packIcAudit.shouldRelaxLayout && packIcAudit.warning) {
+      packed.warnings.unshift(packIcAudit.warning);
+    }
+
+    const interfaceTrial: {status:string; nets:string[]; reason?:string; added_tracks?:number; added_vias?:number} =
+      {status:'not_run',nets:[]};
+    let jointRecord:JointCheckpoint|undefined;
+    let jointReport:JointReport|undefined;
+    let powerReturnSummary:PowerReturnSummary|undefined;
+    let powerCheckpointId:string|undefined;
+    const layoutFingerprint = digest(packed.placedBlocks.map((b) => b.partsWorld));
+    const orderMode = joint?.order_mode ?? stored?.order_mode ?? 'signal_first';
+    const persistReturnCopper = joint?.persist_return_copper !== false;
+    if (jointMode && packed.ok) {
+      const stamp=digest([packStamp(scene,effectiveChosen,lockedRefs,rules,packed.patch,[],packed.placedBlocks,brief),netlist?.stamp]);
+      const control=req.sandboxControl?{id:req.sandboxControl.id,options:req.options??{},
+        semantic:digest([req.sandboxControl.snapshot,packed.patch,packed.placedBlocks,activeNudges,activeReshaped,activeBlockSides])}:stored?.control;
+      // Only a read-only controller restore may rebind regenerated, unrelated
+      // primitive IDs. The entire geometry and all terminal groups are rechecked.
+      if (stored && stored.stamp!==stamp && !(req.sandboxControl && stored.control?.id===req.sandboxControl.id &&
+          stored.control?.semantic===control?.semantic)) throw new Error('联合逃线记录已过期，板况、位姿、规则或变体有变化，请按新位置重新生成出口');
+      required=promisesFor(packed);
+      const bundles=[...(stored?.bundles??[])];
+      const powerBundles=[...(stored?.power_bundles??[])];
+      const returnBundles=[...(stored?.return_bundles??[])];
+      if (stored) {
+        required=mergePromises(required,stored.required);
+        packed.patch=appendCopper(packed.patch,combine([
+          ...bundles.map(b=>b.copper),
+          ...powerBundles.map(b=>b.copper),
+          ...returnBundles.map(b=>b.copper),
+        ]));
+        jointReport={...stored.report,reused:true,checkpoint_id:String(req.joint_escape_id)};
+        powerReturnSummary=stored.power_return;
+        powerCheckpointId=stored.power_checkpoint_id;
+      }
+      if (trialInput) {
+        const countOps = (patch: PcbPatch) =>
+          (patch.moveParts?.length ?? 0) +
+          (patch.addTracks?.reduce((s, t) => s + Math.max(0, t.pointsMm.length - 1), 0) ?? 0) +
+          (patch.addVias?.length ?? 0);
+
+        const runPowerStep = async (baseScene: Scene, budgetMs: number): Promise<PowerReturnResult | undefined> => {
+          if (joint?.include_power_return === false) return undefined;
+          const disc = discoverCrossBlockPowerRails({
+            scene: baseScene,
+            placed: packed.placedBlocks,
+            brief,
+            explicitPowerNets: joint?.power_nets,
+            criticalPowerNets: criticalPowerNets.length ? criticalPowerNets : undefined,
+            expected: netlist?.expected,
+          });
+          if (
+            disc.rails.size === 0 &&
+            disc.gndAnchorsByBlock.size < 2 &&
+            disc.unverifiedCriticalRails.length === 0 &&
+            criticalPowerNets.length === 0
+          ) {
+            return undefined;
+          }
+          return runPowerReturnTrial({
+            scene: baseScene,
+            placed: packed.placedBlocks,
+            constraints,
+            brief,
+            powerNets: joint?.power_nets,
+            criticalPowerNets: criticalPowerNets.length ? criticalPowerNets : undefined,
+            expected: netlist?.expected,
+            persistReturnCopper,
+            layers: joint?.layers,
+            budgetMs,
+            protectedNets: rules.protectedNets,
+            protectedPrimitiveIds: rules.protectedPrimitiveIds,
+            workspaceDir: req.workspaceDir,
+            maxCopperOps: Math.max(0, 4000 - countOps(packed.patch)),
+          });
+        };
+
+        const applyPowerResult = (pr: PowerReturnResult | undefined) => {
+          if (!pr) return;
+          powerReturnSummary = pr.summary;
+          if (pr.powerCopper.addTracks.length > 0 || pr.powerCopper.addVias.length > 0) {
+            packed.patch = appendCopper(packed.patch, pr.powerCopper);
+            for (const pb of pr.powerBundles) powerBundles.push(pb);
+            required = mergePromises(required, pr.verifiedPowerGroups);
+          }
+          if (pr.returnCopper.addTracks.length > 0 || pr.returnCopper.addVias.length > 0) {
+            packed.patch = appendCopper(packed.patch, pr.returnCopper);
+            for (const rb of pr.returnBundles) returnBundles.push(rb);
+          }
+        };
+
+        // V49: Support `rollback_and_reorder` (reuse verified `power_done` anchor without re-solving power)
+        // AND `power_first` order mode (prove & anchor power first, then route signals on top)!
+        const rollbackId = req.sandboxControl?.rollbackToCheckpointId;
+        if (!compared && rollbackId && req.workspaceDir) {
+          const anchor = readJoint(req.workspaceDir, rollbackId, state.revision);
+          if (anchor.layout_fingerprint && anchor.layout_fingerprint !== layoutFingerprint) {
+            throw new Error('回退供电锚点与当前布局指纹不一致，拒绝跨布局复用');
+          }
+          powerCheckpointId = rollbackId;
+          powerReturnSummary = anchor.power_return;
+          for (const pb of anchor.power_bundles ?? []) powerBundles.push(pb);
+          for (const rb of anchor.return_bundles ?? []) returnBundles.push(rb);
+          required = mergePromises(required, anchor.required);
+          packed.patch = appendCopper(packed.patch, combine([
+            ...powerBundles.map((b) => b.copper),
+            ...returnBundles.map((b) => b.copper),
+          ]));
+          const result = await routeJoint({
+            ...trialInput,
+            scene: applyPatchToSceneInMemory(scene, packed.patch),
+            placed: packed.placedBlocks,
+          });
+          jointReport = joinReports(stored?.report, result.report);
+          packed.patch = appendCopper(packed.patch, result.extras);
+          for (const b of result.accepted) {
+            bundles.push({ blockId: b.blockId, copper: { addTracks: b.localTracksWorld, addVias: b.localViasWorld } });
+          }
+        } else if (!compared && orderMode === 'power_first') {
+          const totalBudget = joint?.budget_ms ?? 30_000;
+          const prBudget = Math.max(1500, Math.min(18_000, Math.floor(totalBudget * 0.38)));
+          const prStart = Date.now();
+          const pr = await runPowerStep(applyPatchToSceneInMemory(scene, packed.patch), prBudget);
+          applyPowerResult(pr);
+          // Save immutable `power_done` stage anchor checkpoint if power passed without hard errors!
+          if (
+            pr &&
+            req.workspaceDir &&
+            !isVirtualPack &&
+            !req.sandboxControl?.outlineCompare &&
+            pr.summary.hard_errors.length === 0 &&
+            (powerBundles.length > 0 || returnBundles.length > 0)
+          ) {
+            const powerAnchorReport: JointReport = {
+              status: pr.summary.power.full_open_rails.length === 0 ? 'verified' : 'partial',
+              requested: [],
+              verified: [],
+              unfinished: [],
+              unverified: [],
+              attempts: [],
+              sealed: [],
+              rejected: [],
+              windows: [],
+              seams: [],
+              layers: joint?.layers ?? resolveDefaultRoutingLayers(scene),
+              retained_connections: 0,
+              added_segments: pr.summary.power.added_segments + pr.summary.gnd_return.persisted_segments,
+              added_vias: pr.summary.power.added_vias + pr.summary.gnd_return.persisted_vias,
+            };
+            powerCheckpointId = saveJoint(req.workspaceDir, {
+              epoch: state.revision,
+              stage: 'power_done',
+              layout_fingerprint: layoutFingerprint,
+              order_mode: 'power_first',
+              stamp,
+              required,
+              bundles: [],
+              ...(powerBundles.length ? { power_bundles: [...powerBundles] } : {}),
+              ...(returnBundles.length ? { return_bundles: [...returnBundles] } : {}),
+              power_return: pr.summary,
+              ...(activeNudges ? { block_nudges: activeNudges } : {}),
+              ...(activeReshaped ? { reshaped_variants: activeReshaped } : {}),
+              report: powerAnchorReport,
+              control,
+              poses: packed.placedBlocks.map(({ blockId, variantId, originXMm, originYMm, rotationDeg }) => ({
+                blockId, variantId, originXMm, originYMm, rotationDeg,
+              })),
+            });
+          }
+          const sigBudget = Math.max(1500, totalBudget - Math.min(prBudget, Date.now() - prStart));
+          const result = await routeJoint({
+            ...trialInput,
+            budget_ms: sigBudget,
+            scene: applyPatchToSceneInMemory(scene, packed.patch),
+            placed: packed.placedBlocks,
+          });
+          jointReport = joinReports(stored?.report, result.report);
+          packed.patch = appendCopper(packed.patch, result.extras);
+          for (const b of result.accepted) {
+            bundles.push({ blockId: b.blockId, copper: { addTracks: b.localTracksWorld, addVias: b.localViasWorld } });
+          }
+        } else {
+          const result = compared ?? await routeJoint({
+            ...trialInput,
+            scene: applyPatchToSceneInMemory(scene, packed.patch),
+            placed: packed.placedBlocks,
+          });
+          jointReport = joinReports(stored?.report, result.report);
+          packed.patch = appendCopper(packed.patch, result.extras);
+          for (const b of result.accepted) {
+            bundles.push({ blockId: b.blockId, copper: { addTracks: b.localTracksWorld, addVias: b.localViasWorld } });
+          }
+          let pr = comparedPowerReturn;
+          if (!pr) {
+            const totalBudget = joint?.budget_ms ?? 30_000;
+            const spentSig = result.report.search_budget?.elapsed_ms ?? 0;
+            const prBudget = Math.max(1500, Math.min(18_000, Math.max(Math.floor(totalBudget * 0.35), totalBudget - spentSig)));
+            pr = await runPowerStep(applyPatchToSceneInMemory(scene, packed.patch), prBudget);
+          }
+          applyPowerResult(pr);
+          // Even in `paired_joint` `power_first`, persist a `power_done` anchor for subsequent rollback_and_reorder!
+          if (
+            compared &&
+            orderMode === 'power_first' &&
+            pr &&
+            req.workspaceDir &&
+            !isVirtualPack &&
+            !req.sandboxControl?.outlineCompare &&
+            pr.summary.hard_errors.length === 0 &&
+            (powerBundles.length > 0 || returnBundles.length > 0)
+          ) {
+            powerCheckpointId = saveJoint(req.workspaceDir, {
+              epoch: state.revision,
+              stage: 'power_done',
+              layout_fingerprint: layoutFingerprint,
+              order_mode: 'power_first',
+              stamp,
+              required: mergePromises(promisesFor(packed), pr.verifiedPowerGroups),
+              bundles: [],
+              ...(powerBundles.length ? { power_bundles: [...powerBundles] } : {}),
+              ...(returnBundles.length ? { return_bundles: [...returnBundles] } : {}),
+              power_return: pr.summary,
+              ...(activeNudges ? { block_nudges: activeNudges } : {}),
+              ...(activeReshaped ? { reshaped_variants: activeReshaped } : {}),
+              report: {
+                status: pr.summary.power.full_open_rails.length === 0 ? 'verified' : 'partial',
+                requested: [], verified: [], unfinished: [], unverified: [],
+                attempts: [], sealed: [], rejected: [], windows: [], seams: [],
+                layers: joint?.layers ?? resolveDefaultRoutingLayers(scene),
+                retained_connections: 0,
+                added_segments: pr.summary.power.added_segments + pr.summary.gnd_return.persisted_segments,
+                added_vias: pr.summary.power.added_vias + pr.summary.gnd_return.persisted_vias,
+              },
+              control,
+              poses: packed.placedBlocks.map(({ blockId, variantId, originXMm, originYMm, rotationDeg }) => ({
+                blockId, variantId, originXMm, originYMm, rotationDeg,
+              })),
+            });
+          }
+        }
+      }
+      if (jointReport) {
+        required=mergePromises(required,jointReport.verified);
+        jointRecord={
+          stamp,epoch:state.revision,
+          stage:'cross_block',
+          layout_fingerprint:layoutFingerprint,
+          order_mode:orderMode,
+          ...(powerCheckpointId ? { power_checkpoint_id: powerCheckpointId } : {}),
+          ...(req.sandboxControl?.rollbackToCheckpointId ? { parent_checkpoint_id: req.sandboxControl.rollbackToCheckpointId } : {}),
+          required,bundles,
+          ...(powerBundles.length ? { power_bundles: powerBundles } : {}),
+          ...(returnBundles.length ? { return_bundles: returnBundles } : {}),
+          ...(powerReturnSummary ? { power_return: powerReturnSummary } : {}),
+          ...(activeNudges ? { block_nudges: activeNudges } : {}),
+          ...(activeReshaped ? { reshaped_variants: activeReshaped } : {}),
+          ...(activeBlockSides ? { block_sides: activeBlockSides } : {}),
+          report:jointReport,control,
+          poses:packed.placedBlocks.map(({blockId,variantId,originXMm,originYMm,rotationDeg})=>({blockId,variantId,originXMm,originYMm,rotationDeg}))};
+        packed.placedBlocks=withBundles(packed.placedBlocks,[...bundles,...powerBundles,...returnBundles]);
+      }
+    } else if (jointMode && !packed.ok && failedCompared) {
+      // Preserve diagnostic telemetry (unverified/sealed/unfinished/attempts/power_return) when both paired candidates fail.
+      jointReport = failedCompared.report;
+      powerReturnSummary = failedComparedPowerReturn?.summary;
+    }
     const diagnostics = {
+      ...(jointReport?{joint_escape:jointReport}:{}),
+      ...(powerReturnSummary?{power_return:powerReturnSummary}:{}),
+      ...(req.trial_interfaces ? {interface_trial:interfaceTrial} : {}),
       collisions: packed.collisionPairs,
+      rotation_candidates: packRotations(packed.placedBlocks, [
+        ...lockedRefs, ...scene.parts.filter(p => p.fixed).map(p => p.ref),
+      ]),
       board_violations: packed.boardViolationBlocks,
       side_utilization: packed.sideUtilization,
       displacements: packed.displacements,
       inherited_copper_dropped: packed.inheritedCopper?.droppedNets ?? [],
+      copper_budget:packed.inheritedCopper?.budget,
+      ...(packed.autoNudgedBlocks?.length ? { auto_nudged_blocks: packed.autoNudgedBlocks } : {}),
+      ...(packed.allocatedStreets?.length ? { allocated_streets: packed.allocatedStreets } : {}),
+      ...(packIcAudit.shouldRelaxLayout || packIcAudit.tightStreetCount > 0
+        ? { ic_street_audit: packIcAudit }
+        : {}),
     };
     if (scene.outlineMissing) {
       packed.warnings.unshift(
         '实板尚未绘制板框（Layer 11 为空），本次已按虚拟试拼板框推演并给出 metrics.recommendedBoardMm；请先经 ask_user 与用户确认后调 eda_pcb_set_board_outline 画实板框，再重跑 eda_pcb_block_pack 生成待审 staged_id。',
       );
     }
+    // Keep the verified copper between preview and acceptance. Reuse requires
+    // exactly the same input geometry and promises, and still goes through
+    // full post-pack verification below. Never cache a partial route.
+    let trialCopper: InterfaceTrial | undefined;
+    if (req.trial_interfaces && !isVirtualPack && version && packed.ok && version.required.length) {
+      const initial = checkPackConnectivity({scene,patch:packed.patch,placed:packed.placedBlocks,required,rules});
+      const nets = version.required.map(g=>g.net).filter(net=>initial.report.failed_nets.includes(net));
+      interfaceTrial.nets = [...new Set(nets)];
+      if (!nets.length) interfaceTrial.status='already_connected';
+      else try {
+        const stamp=packStamp(scene,chosen,lockedRefs,rules,packed.patch,required,packed.placedBlocks,brief);
+        const saved=version.trial;
+        if (saved?.stamp===stamp && saved.checksum===digest([stamp,saved.tracks,saved.vias])) {
+          trialCopper=saved;
+          interfaceTrial.status='replayed';
+        } else {
+          const trial = await buildRoute3DPatchFromScene(initial.candidate.after.scene,{
+            nets:interfaceTrial.nets, timeout_ms:15000, incremental:true, probe_mode:true,
+            protect_unrouted_escapes:true, allow_fine_pitch_neck_down:false, corner_style:'none',
+            protected_nets:rules.protectedNets, protected_primitive_ids:rules.protectedPrimitiveIds,
+          },req.workspaceDir);
+          if (trial.budgetStopped || trial.fallbackTimedOut || trial.unresolved.length) {
+            interfaceTrial.status=trial.budgetStopped || trial.fallbackTimedOut ? 'inconclusive' : 'partial';
+            interfaceTrial.reason=trial.unresolved[0]?.reason;
+          } else {
+            const tracks=trial.patch.addTracks ?? [], vias=trial.patch.addVias ?? [];
+            trialCopper={stamp,tracks,vias,checksum:digest([stamp,tracks,vias])};
+            interfaceTrial.status='proposed';
+          }
+        }
+        if (trialCopper) {
+          const {tracks,vias}=trialCopper;
+          if ([...tracks,...vias].some(op=>!interfaceTrial.nets.includes(op.net))) throw new Error('试布超出接口范围');
+          packed.patch={...packed.patch,addTracks:[...(packed.patch.addTracks??[]),...tracks],
+            addVias:[...(packed.patch.addVias??[]),...vias]};
+          interfaceTrial.added_tracks=tracks.length;
+          interfaceTrial.added_vias=vias.length;
+        }
+      } catch (err) {
+        trialCopper=undefined;
+        interfaceTrial.status='inconclusive';
+        interfaceTrial.reason=String(err).slice(0,200);
+      }
+    }
     const validation = validatePcbPatchOffline(scene, packed.patch, {
       lockedRefs,
       enforceBoardContainment: !isVirtualPack,
       minClearanceMm: DEFAULT_CLEARANCE_MM,
     });
+    const audit = checkPackConnectivity({
+      scene, patch: packed.patch, placed: packed.placedBlocks, required, rules,
+      dropped: diagnostics.inherited_copper_dropped, virtual: isVirtualPack,
+    });
+    const guard: PackGuard = {
+      plan_epoch: state.revision,
+      ...(stored?.control?{control_id:stored.control.id}:{}),
+      ...(netlist?{joint_netlist:netlist.stamp}:{}),
+      stamp: packStamp(scene, chosen, lockedRefs, rules, packed.patch, required, packed.placedBlocks, brief),
+      block_ids: chosen.map(b => b.blockId), required_connections: required, dropped: diagnostics.inherited_copper_dropped,
+    };
+    if (jointRecord && jointReport && req.workspaceDir && !isVirtualPack && !req.sandboxControl?.outlineCompare) {
+      // An individually verified subset can seed a retry. Missing membership,
+      // changed inputs, power/return hard errors, or a broken previously verified group cannot be saved.
+      const delivered=jointReport.verified;
+      const powerHardBlocked = Boolean(powerReturnSummary?.hard_errors.length);
+      const safe=validation.ok && !powerHardBlocked && delivered.length && !checkPackConnectivity({
+        scene,patch:packed.patch,placed:packed.placedBlocks,required:delivered,rules,
+      }).errors.length;
+      if (safe && (joint || (req.sandboxControl && stored?.stamp!==jointRecord.stamp))) {
+        const current=readPhysical(req.workspaceDir);
+        const active=selected(current);
+        const latest=active?workingBlocks(active):loadAllBlocks(req.workspaceDir,true);
+        const reread=chosen.map(b=>latest.find(x=>x.blockId===b.blockId));
+        if (state.revision!==current.revision || digest(reread)!==digest(chosen) ||
+            digest(packRules(req.workspaceDir))!==digest(rules) || digest(readPcbBrief(req.workspaceDir))!==digest(brief) ||
+            (netlist && jointNetlist(req.workspaceDir,scene).stamp!==netlist.stamp)) {
+          throw new Error('联合试布期间输入已变化，拒绝迟到结果');
+        }
+        checkSource(req.workspaceDir,current,scene,getLockedRefs(scene,req.workspaceDir));
+        const {checkpoint_id:priorId,reused:priorReuse,...evidence}=jointRecord.report;
+        const checkpoint_id=saveJoint(req.workspaceDir,{...jointRecord,report:evidence});
+        diagnostics.joint_escape={...jointReport,checkpoint_id,reused:!!stored};
+      }
+      if (jointReport.status!=='verified' || !safe) {
+        validation.ok=false;
+        audit.report.status='blocked';
+        if (powerHardBlocked && powerReturnSummary) {
+          audit.report.followup='检查 diagnostics.power_return，先解除供电焊盘封死或参考地回流断链';
+          validation.errors.push(...powerReturnSummary.hard_errors);
+        } else {
+          audit.report.followup='检查 diagnostics.joint_escape，补齐未验端点或换开口重布';
+          validation.errors.push('联合逃线仍有未完成、未核验或失效的端点，只保留独立复验通过的子集');
+        }
+      }
+    }
+    if (packed.macroPrior?.decision?.eligible===false) {
+      validation.ok=false;
+      validation.errors.push('候选均未通过验收，请查看 macro_prior.decision.candidates');
+    }
+    if (audit.errors.length) {
+      validation.ok = false;
+      validation.errors.push(...audit.errors);
+    }
 
     const rendered = packed.boardInfo
       ? await renderMacroPackColorPng({
@@ -2768,8 +4221,9 @@ return {
           ...(typeof req.include_local_copper_visual === 'boolean'
             ? { includeLocalCopper: req.include_local_copper_visual }
             : {}),
+          renderLayer: parseRenderLayerFilter(req.render_layer),
           headerNote: packed.macroPrior
-            ? `style=${packed.macroPrior.styleChosen}${packed.macroPrior.used ? ' (Macro ONNX)' : ''}`
+            ? `style=${packed.macroPrior.styleChosen}${packed.macroPrior.selected ? ' (Macro ONNX)' : ''}`
             : undefined,
         })
       : null;
@@ -2785,6 +4239,7 @@ return {
         return {
           ok: false,
           packed: restPacked,
+          pack_connectivity: audit.report,
           diagnostics,
           patch_summary: validation.summary,
           validation_ok: validation.ok,
@@ -2808,6 +4263,7 @@ return {
       }
       const res = await args.patchService.applyPatch({
         patch: packed.patch,
+        sceneMatches: matchesPack(guard, packed.patch, packed.placedBlocks, req.workspaceDir),
         workspaceDir: req.workspaceDir,
         session: req.session,
         options: { minClearanceMm: 0.15 },
@@ -2820,6 +4276,7 @@ return {
         return {
           ok: false,
           packed: restPacked,
+          pack_connectivity: audit.report,
           diagnostics,
           patch_summary: res.validation.summary,
           validation_ok: false,
@@ -2841,11 +4298,27 @@ return {
           patch,
         };
       }
-    } else if (!isVirtualPack) {
+    } else if (state.draft && !req.accept_plan && req.workspaceDir && trialCopper && packed.ok && validation.ok) {
+      if (interfaceTrial.status==='proposed') {
+        checkSource(req.workspaceDir,state,scene,getLockedRefs(scene,req.workspaceDir));
+        writePhysical(req.workspaceDir,state,{...state,draft:{...state.draft,trial:trialCopper}});
+      }
+    } else if (!req.sandboxControl && !joint && !isVirtualPack && packed.ok && validation.ok && (!state.draft || req.accept_plan)) {
+      if (state.draft && req.workspaceDir) {
+        checkSource(req.workspaceDir,state,scene,getLockedRefs(scene,req.workspaceDir));
+        state = commitPhysical(req.workspaceDir,state,required,trialCopper);
+        guard.plan_epoch = state.revision;
+        if (jointRecord) {
+          const {checkpoint_id:oldId,reused,...report}=jointRecord.report;
+          const checkpoint_id=saveJoint(req.workspaceDir,{...jointRecord,report,epoch:state.revision});
+          diagnostics.joint_escape={...report,checkpoint_id,reused:true};
+        }
+      }
       // Automatically stage real-board sandbox macro-pack result for `pcb_review` audit & landing
       // (Never pollute `.eda-agent/pcb-staged/` with `virtual_board_mm` or outline-less pre-outline estimates!)
       const staged = saveStagedPatch(req.workspaceDir, {
         source: 'block_pack',
+        pack_guard: guard,
         label: packed.patch.label ?? `block-pack-${chosen.length}`,
         scene_stamp: computeSceneStamp(scene, lockedRefs),
         validation_ok: packed.ok && validation.ok,
@@ -2862,6 +4335,11 @@ return {
     return {
       ok: packed.ok && validation.ok,
       packed: restPacked,
+      ...(version ? {physical_plan:planStatus(state)} : {}),
+      pack_connectivity: audit.report,
+      ...(!isVirtualPack && !req.sceneOverride && (applied || stagedId)
+        ? globalReport(scene, req.workspaceDir, 'block_pack', applied ? 'applied' : 'preview', audit.candidate, checkpointId)
+        : {}),
       diagnostics,
       patch_summary: validation.summary,
       validation_ok: validation.ok,
@@ -2872,7 +4350,7 @@ return {
             applied,
             checkpoint_id: checkpointId,
             canvas_result: canvasResult,
-            ...(applied ? { semantic_diff: buildPatchSemanticDiff(scene, patch) } : {}),
+            ...(applied ? { semantic_diff: buildPatchSemanticDiff(scene, patch, audit.candidate.diff) } : {}),
           }
         : {}),
       ...(rendered
@@ -2890,6 +4368,650 @@ return {
         : {}),
       patch,
     };
+  }
+
+  // Each advance reserves exactly one solver slice. A losing preview is
+  // discarded and the previous concrete checkpoint is replayed, never undone.
+  type PackRequest=Parameters<typeof packBlocks>[0];
+  type PackOutput=Awaited<ReturnType<typeof packBlocks>>;
+  async function controlledPack(req:Omit<PackRequest,'sandboxControl'> & {routing_control?:unknown}):Promise<PackOutput> {
+    const {routing_control:raw,...base}=req;
+    if (raw===undefined) return packBlocks(base);
+    const request=raw as {action?:string;control_id?:string};
+    const action=request?.action??'advance';
+    const ws=req.workspaceDir;
+    if (!ws || !raw || typeof raw!=='object' || Array.isArray(raw) ||
+        !['advance','restore','status'].includes(action) || req.apply || req.accept_plan ||
+        req.trial_interfaces || req.joint_escape_id!==undefined || req.options?.virtualBoardMm ||
+        req.options?.includeLocalCopper===false) {
+      throw new Error('routing_control 仅在工程真实板框沙箱使用，不能确认、直接写板或混用其他试布记录');
+    }
+    const state=readPhysical(ws);
+    requireRevision(state,req.plan_revision);
+    const scene=await resolveScene(req.sceneOverride,req.session,{workspaceDir:ws});
+    const version=selected(state);
+    const locks=getLockedRefs(scene,ws);
+    checkSource(ws,state,scene,locks);
+    const blocks=version?workingBlocks(version):loadAllBlocks(ws,true);
+    if (req.block_ids?.length) checkRefs(blocks.map(b=>b.blockId),req.block_ids);
+    if (version) checkRefs(version.assignments.map(g=>g.id),blocks.map(b=>b.blockId));
+    if (!blocks.length||scene.outlineMissing) throw new Error('请先完成全部成块和实板板框');
+    const rules=packRules(ws);
+    const snapshotOf=(parts:ModuleBlock[],epoch:string)=>{
+      const brief=readPcbBrief(ws);
+      return sandboxSnapshot(scene,parts,getLockedRefs(scene,ws),packRules(ws),brief,
+        brief?jointNetlist(ws,scene).stamp:undefined,epoch);
+    };
+    const snapshot=snapshotOf(blocks,state.revision);
+    const resume=request.control_id;
+    if ((resume!==undefined && (typeof resume!=='string'||!resume)) || (!resume && action!=='advance'))
+      throw new Error('恢复或查询比较需要已保存的 control_id');
+    if (resume && (req.joint_escape!==undefined || req.required_connections!==undefined ||
+        Object.keys(req.options??{}).length || 'max_trials' in request || 'critical_nets' in request)) {
+      throw new Error('续跑仅需 control_id 和当前分组版本，变更试验参数请新建比较');
+    }
+    const initial=resume?undefined:createControl(snapshot,controlConfig(raw,req.joint_escape,req.options??{},
+      parsePackConnections(req.required_connections),blocks.map(b=>b.blockId).sort(),{scene,blocks}));
+    let c=loadControl(ws,resume??initial!.id,initial);
+    if (c.snapshot!==snapshot) throw new Error('比较快照已变化，请按新网表、板况、约束和分组重新规划');
+    if (c.pending && c.pending.until<Date.now()) c=finishTrial(ws,c,failedTrial('中断的试验已计入预算','interrupted'));
+    if (c.pending && action==='advance') throw new Error('该沙箱正在试布，请等待本轮完成');
+    const shared:PackRequest={...base,workspaceDir:ws,sceneOverride:scene,apply:false,
+      block_ids:c.config.block_ids,required_connections:c.config.required,joint_escape:undefined,
+      sandboxControl:{
+        id:c.id,snapshot,critical:c.config.critical,criticalPower:c.config.critical_power,
+        feedback:c.history.at(-1)?.costs,estimatedBudget:c.config.automatic,
+      }};
+    const verifySnapshot=()=>{
+      const now=readPhysical(ws);
+      const current=selected(now);
+      if (snapshotOf(current?workingBlocks(current):loadAllBlocks(ws,true),now.revision)!==snapshot)
+        throw new Error('试验期间输入已变化，拒绝旧结果');
+    };
+    const effectiveAssemblySides =
+      c.config.options.assemblySides ?? rules.constraints?.assembly_sides;
+    const boardAreaMm2ForCtx =
+      ((scene.board.maxXNm - scene.board.minXNm) / 1e6) *
+      ((scene.board.maxYNm - scene.board.minYNm) / 1e6);
+    const ctxBacksideCandidates = analyzeBacksideBlockCandidates({
+      scene,
+      blocks,
+      boardAreaMm2: Math.max(1, boardAreaMm2ForCtx),
+      assemblySides: effectiveAssemblySides,
+      hasCongestionOrCollision: true,
+    }).map((item) => ({
+      blockId: item.blockId,
+      priority: item.priority,
+      freeTopMm2: item.freeTopMm2,
+    }));
+    const nextCtx = {
+      board: scene.board,
+      outlineMissing: scene.outlineMissing,
+      boardOutlineKind: scene.boardOutlineKind,
+      boardPolygon: scene.boardPolygon,
+      boardHoles: scene.boardHoles,
+      assemblySides: effectiveAssemblySides,
+      ...(ctxBacksideCandidates.length > 0 ? { backsideCandidates: ctxBacksideCandidates } : {}),
+    };
+    const buildIntraBlockPlan = (p: PackOutput): IntraBlockPlan | undefined => {
+      const after = measureCandidate(scene, p.patch).after;
+      if (!after.open.size) return undefined;
+      const briefNow = readPcbBrief(ws);
+      const demand = channelDemand(
+        { brief: briefNow, constraints: rules.constraints, protectedNets: rules.protectedNets },
+        c.config.joint.layers ?? resolveDefaultRoutingLayers(scene),
+      );
+      const ownerOfRef = new Map<string, string>();
+      for (const pb of p.packed.placedBlocks) {
+        for (const pw of pb.partsWorld) ownerOfRef.set(normalizeRefKey(pw.ref), pb.blockId);
+      }
+      const blocksByNet = new Map<string, Set<string>>();
+      for (const part of after.scene.parts) {
+        const bId = ownerOfRef.get(normalizeRefKey(part.ref));
+        if (!bId) continue;
+        for (const pin of part.pins) {
+          const n = pin.net?.trim();
+          if (!n || isGndNetName(n)) continue;
+          const s = blocksByNet.get(n) ?? new Set<string>();
+          s.add(bId);
+          blocksByNet.set(n, s);
+        }
+      }
+      const byBlockMap = new Map<string, { nets: string[]; open_connections: number }>();
+      const candidateNets: string[] = [];
+      for (const [net, openCount] of after.open) {
+        if (openCount <= 0) continue;
+        if (demand.kind(net) !== 'signal') continue;
+        const ownersSet = blocksByNet.get(net);
+        if (!ownersSet || ownersSet.size !== 1) continue;
+        const bId = [...ownersSet][0];
+        candidateNets.push(net);
+        const row = byBlockMap.get(bId) ?? { nets: [], open_connections: 0 };
+        row.nets.push(net);
+        row.open_connections += openCount;
+        byBlockMap.set(bId, row);
+      }
+      if (candidateNets.length === 0) return undefined;
+      const by_block = [...byBlockMap.entries()]
+        .map(([blockId, v]) => ({ blockId, nets: v.nets.sort(), open_connections: v.open_connections }))
+        .sort((a, b) => b.open_connections - a.open_connections || a.blockId.localeCompare(b.blockId));
+      return {
+        total_open_non_gnd: after.metrics.non_gnd,
+        candidate_nets: candidateNets.sort(),
+        by_block,
+      };
+    };
+    const extractGeometryHints = (p: PackOutput) => {
+      const pr = p.diagnostics.power_return;
+      const blockers: string[] = [];
+      for (const s of p.diagnostics.joint_escape?.sealed ?? []) {
+        if (s.pad) blockers.push(s.pad.split('.')[0]);
+      }
+      for (const sp of pr?.power.sealed_power_pads ?? []) {
+        if (sp.offender && !/^[A-Z0-9_]+$/i.test(sp.offender)) continue;
+        if (sp.offender) blockers.push(sp.offender);
+      }
+      for (const ref of p.diagnostics.ic_street_audit?.passivesBlockingStreets ?? []) {
+        blockers.push(ref);
+      }
+      // Pick top bottleneck block for `reshape_block`
+      let reshapeTarget: { blockId: string; mode: 'wider_street' | 'taller' | 'wider' } | undefined;
+      const pinned = new Set(c.config.options.pinnedBlockIds ?? []);
+      const worstCand = p.packed.macroPrior?.decision?.candidates?.find((cd) => cd.channels?.worst?.deficit_mm);
+      if (worstCand?.channels?.worst?.blocks?.length) {
+        const bId = worstCand.channels.worst.blocks.find((id) => !pinned.has(id));
+        if (bId) reshapeTarget = { blockId: bId, mode: 'wider_street' };
+      }
+      if (!reshapeTarget && p.diagnostics.ic_street_audit?.tightStreets?.length) {
+        const refA = p.diagnostics.ic_street_audit.tightStreets[0].refA;
+        const ownerBlock = p.packed.placedBlocks.find(
+          (pb) => !pinned.has(pb.blockId) && pb.partsWorld.some((pw) => normalizeRefKey(pw.ref) === normalizeRefKey(refA)),
+        );
+        if (ownerBlock) reshapeTarget = { blockId: ownerBlock.blockId, mode: 'wider_street' };
+      }
+      if (!reshapeTarget && p.diagnostics.collisions.length > 0) {
+        const col = p.diagnostics.collisions[0];
+        const bId = [col.blockA, col.blockB].find((id) => id && !pinned.has(id));
+        if (bId) {
+          const pb = p.packed.placedBlocks.find((x) => x.blockId === bId);
+          reshapeTarget = {
+            blockId: bId,
+            mode: pb && pb.aabb.width >= pb.aabb.height ? 'taller' : 'wider',
+          };
+        }
+      }
+      if (!reshapeTarget && p.diagnostics.board_violations.length > 0) {
+        const viol = p.diagnostics.board_violations.find((v) => !pinned.has(v.blockId));
+        if (viol) {
+          const bId = viol.blockId;
+          const pb = p.packed.placedBlocks.find((x) => x.blockId === bId);
+          reshapeTarget = {
+            blockId: bId,
+            mode: pb && pb.aabb.width >= pb.aabb.height ? 'taller' : 'wider',
+          };
+        }
+      }
+      return { blockerCandidates: [...new Set(blockers)], reshapeTarget };
+    };
+    const assess=(p:PackOutput,elapsed_ms:number,geometryChanges?:GeometryChangesSummary)=>{
+      const j=p.diagnostics.joint_escape;
+      const pr=p.diagnostics.power_return;
+      const geomHints=extractGeometryHints(p);
+      if (!p.packed.ok || !j) {
+        const decision=p.packed.macroPrior?.decision;
+        const boundaryHit = Boolean(
+          p.packed.metrics.boardViolations > 0 ||
+          p.validation_errors.some((e) => /板框|板边/.test(e)) ||
+          decision?.candidates.some((e) => e.boundary),
+        );
+        if (decision?.mode==='paired_joint' && !decision.eligible) {
+          const failures=decision.candidates.map(e=>e.rejection).filter(Boolean);
+          const unverified = j ? [...new Set(j.unverified.map((u) => u.net))].sort() : [];
+          const blockers = j?.sealed ?? [];
+          const nets = j ? [...new Set([...j.unfinished, ...j.rejected.map((r) => r.net), ...(pr?.power.open_rails ?? [])])].sort() : [];
+          const costs = j ? costSamples(j) : undefined;
+          const powerBlocked = Boolean(pr?.hard_errors.length);
+          return {
+            ...failedTrial(failures.join(' / '), powerBlocked ? 'power_blocked' : 'joint_rejected'),
+            unverified,
+            blockers,
+            nets,
+            costs,
+            boundary: boundaryHit,
+            ...(pr ? { power_return: pr } : {}),
+            ...(geomHints.blockerCandidates.length ? { blocker_candidates: geomHints.blockerCandidates } : {}),
+            ...(geomHints.reshapeTarget ? { reshape_target: geomHints.reshapeTarget } : {}),
+            ...(geometryChanges ? { geometry_changes: geometryChanges } : {}),
+            timed_out: decision.candidates.some(e=>e.trial?.timed_out) || Boolean(j?.attempts.some((a) => a.timeout)),
+          };
+        }
+        return {
+          ...failedTrial(p.validation_errors[0]??'拼板几何不通过','geometry'),
+          boundary: boundaryHit,
+          ...(pr ? { power_return: pr } : {}),
+          ...(geomHints.blockerCandidates.length ? { blocker_candidates: geomHints.blockerCandidates } : {}),
+          ...(geomHints.reshapeTarget ? { reshape_target: geomHints.reshapeTarget } : {}),
+          ...(geometryChanges ? { geometry_changes: geometryChanges } : {}),
+        };
+      }
+      const rotation=p.diagnostics.rotation_candidates.find(r=>!r.pinned && !r.edge && r.target_deg!==undefined);
+      let promises=c.config.required;
+      for (const b of blocks) if (b.delivery && p.packed.placedBlocks.some(pb=>
+        pb.blockId===b.blockId&&pb.variantId===b.delivery!.variant_id)) promises=mergePromises(promises,b.delivery.local_groups);
+      const layoutFp = digest(p.packed.placedBlocks.map((pb) => pb.partsWorld));
+      const ckptMeta =
+        j.checkpoint_id && ws
+          ? (() => {
+              try { return readJoint(ws, j.checkpoint_id, state.revision); } catch { return undefined; }
+            })()
+          : undefined;
+      const intraPlan =
+        j.unfinished.length === 0 && (pr?.power.full_open_connections ?? 0) === 0
+          ? buildIntraBlockPlan(p)
+          : undefined;
+      const batch1Ops =
+        (p.patch.moveParts?.length ?? 0) +
+        (p.patch.addTracks?.reduce((s, t) => s + Math.max(0, t.pointsMm.length - 1), 0) ?? 0) +
+        (p.patch.addVias?.length ?? 0);
+      const deliveryBatches: DeliveryBatchSpec[] | undefined =
+        j.checkpoint_id && p.validation_ok
+          ? [
+              {
+                batch_index: 1,
+                stage: 'cross_block',
+                checkpoint_id: j.checkpoint_id,
+                ops: batch1Ops,
+                max_ops: 4000,
+                valid_offline: batch1Ops <= 4000,
+                retained_connections: j.retained_connections + (pr?.power.verified_connections ?? 0),
+                board_open_after: p.pack_connectivity.after,
+                requires_live_readback_before_next: true,
+                summary: `跨块+供电首批交付（${batch1Ops}/4000 ops，整板剩余非地未连 ${p.pack_connectivity.after}）`,
+              },
+            ]
+          : undefined;
+      return assessTrial({scene,patch:p.patch,placed:p.packed.placedBlocks,required:promises,
+        rules,critical:c.config.critical,joint:j,elapsed_ms,lockedRefs:locks,
+        powerReturn:pr,
+        blockerCandidates:geomHints.blockerCandidates,
+        reshapeTarget:geomHints.reshapeTarget,
+        geometryChanges,
+        layoutFingerprint:layoutFp,
+        powerCheckpointId:ckptMeta?.power_checkpoint_id,
+        parentCheckpointId:ckptMeta?.parent_checkpoint_id,
+        stage:ckptMeta?.stage ?? 'cross_block',
+        orderMode:ckptMeta?.order_mode,
+        intraBlockPlan:intraPlan,
+        deliveryBatches,
+        dropped:p.diagnostics.inherited_copper_dropped,tight_gaps:p.diagnostics.ic_street_audit?.tightStreetCount??0,
+        rotation:rotation?{block:rotation.block,angle:rotation.target_deg!}:undefined});
+    };
+    let output:PackOutput|undefined;
+    const plan=action==='advance'?nextTrial(c,nextCtx):undefined;
+    if (plan) {
+      c=reserveTrial(ws,c,plan);
+      const start=Date.now();
+      let decision:ReturnType<typeof assessTrial>;
+      try {
+        let trialNudges: Record<string, BlockPartNudge[]> | undefined;
+        let trialReshaped: Record<string, ModuleBlockVariant> | undefined;
+        let geometryChanges: GeometryChangesSummary | undefined;
+        const briefNow = readPcbBrief(ws);
+        const anchorRefs = briefNow?.modules.flatMap((m) => m.anchor_refs) ?? [];
+
+        if (plan.kind === 'displace_blocker' && plan.blocker_refs?.length) {
+          // Run baseline geometry pack in memory to obtain packed world scene, then solve pockets for movable blockers
+          const refPack = await packBlocks({ ...shared, options: plan.options });
+          const worldAfterPack = applyPatchToSceneInMemory(scene, refPack.patch);
+          const disp = buildBlockerDisplacementNudges(
+            worldAfterPack,
+            blocks,
+            refPack.packed.placedBlocks,
+            plan.blocker_refs,
+            {
+              constraints: rules.constraints,
+              lockedRefs: locks,
+              anchorRefs,
+              protectedNets: rules.protectedNets,
+              protectedPrimitiveIds: rules.protectedPrimitiveIds,
+              maxMoves: 3,
+            },
+          );
+          if (disp) {
+            trialNudges = disp.blockNudges;
+            geometryChanges = { displaced: disp.movedRefs };
+          }
+        } else if (plan.kind === 'reshape_block' && plan.reshape) {
+          const targetBlk = blocks.find((b) => b.blockId === plan.reshape!.blockId);
+          if (targetBlk) {
+            const triedVarIds = new Set(
+              c.history
+                .map((t) => t.geometry_changes?.reshaped?.variantId)
+                .filter((x): x is string => Boolean(x)),
+            );
+            const reshaped = synthesizeReshapedBlockVariant(scene, targetBlk, {
+              preferredMode: plan.reshape.preferredMode,
+              excludeVariantIds: triedVarIds,
+            });
+            if (reshaped) {
+              trialReshaped = { [targetBlk.blockId]: reshaped.variant };
+              geometryChanges = {
+                reshaped: {
+                  blockId: reshaped.blockId,
+                  mode: reshaped.mode,
+                  variantId: reshaped.variant.variantId,
+                  before: reshaped.beforeAabb,
+                  after: reshaped.afterAabb,
+                },
+              };
+            }
+          }
+        }
+
+        if (plan.kind === 'route_intra_block' && plan.parent_checkpoint_id && plan.intra_block_nets?.length) {
+          // V49 P1-3: Automatic Stage-2 -> Intra-Block takeover on top of verified `cross_block` checkpoint,
+          // validating Batch 2 independently (`<= 4000` ops) against ALL prior + new promises!
+          const parentOut = await packBlocks({
+            ...shared,
+            joint_escape_id: plan.parent_checkpoint_id,
+            options: { ...plan.options, useMacroPrior: false, legalizeOnly: true, seedOriginsMm: undefined, seedRotationsDeg: undefined },
+          });
+          const crossScene = applyPatchToSceneInMemory(scene, parentOut.patch);
+          const effRules = resolveEffectiveDesignRules(scene, rules.constraints, ws);
+          const briefNow = readPcbBrief(ws);
+          const netlistNow = briefNow ? jointNetlist(ws, scene) : undefined;
+          const intraBudget = Math.max(4000, Math.min(60_000, plan.joint.budget_ms ?? 30_000));
+          const intraRes = await routeJoint({
+            scene: crossScene,
+            placed: parentOut.packed.placedBlocks,
+            nets: plan.intra_block_nets,
+            layers: plan.joint.layers ?? c.config.joint.layers,
+            budget_ms: intraBudget,
+            contour: true,
+            workspaceDir: ws,
+            brief: briefNow,
+            ...rules,
+            expected: netlistNow?.expected,
+            power: netlistNow?.power,
+          });
+          const batch2Val = validatePcbPatchOffline(crossScene, intraRes.extras, {
+            minClearanceMm: effRules.defaultClearanceMm,
+            effectiveRules: effRules,
+            lockedRefs: locks,
+          });
+          const parentCkpt = readJoint(ws, plan.parent_checkpoint_id, state.revision);
+          const allRequired = mergePromises(parentCkpt.required, intraRes.report.verified);
+          const batch2Conn = checkPackConnectivity({
+            scene: crossScene,
+            patch: intraRes.extras,
+            placed: parentOut.packed.placedBlocks,
+            required: allRequired,
+            rules,
+          });
+          const batch1Ops =
+            (parentOut.patch.moveParts?.length ?? 0) +
+            (parentOut.patch.addTracks?.reduce((s, t) => s + Math.max(0, t.pointsMm.length - 1), 0) ?? 0) +
+            (parentOut.patch.addVias?.length ?? 0);
+          const batch2Ops = batch2Val.summary.totalOps;
+          const batch2Ok = batch2Val.ok && batch2Conn.errors.length === 0 && batch2Conn.candidate.reopened.length === 0;
+          const batch2CkptId =
+            batch2Ok && intraRes.report.verified.length > 0
+              ? saveJoint(ws, {
+                  epoch: state.revision,
+                  stage: 'intra_block',
+                  parent_checkpoint_id: plan.parent_checkpoint_id,
+                  layout_fingerprint: parentCkpt.layout_fingerprint,
+                  order_mode: parentCkpt.order_mode,
+                  stamp: parentCkpt.stamp,
+                  required: allRequired,
+                  bundles: intraRes.accepted.map((b) => ({
+                    blockId: b.blockId,
+                    copper: { addTracks: b.localTracksWorld, addVias: b.localViasWorld },
+                  })),
+                  report: intraRes.report,
+                  control: parentCkpt.control,
+                  poses: parentCkpt.poses,
+                })
+              : undefined;
+          const batches: DeliveryBatchSpec[] = [
+            {
+              batch_index: 1,
+              stage: 'cross_block',
+              checkpoint_id: plan.parent_checkpoint_id,
+              ops: batch1Ops,
+              max_ops: 4000,
+              valid_offline: batch1Ops <= 4000,
+              retained_connections: parentCkpt.required.reduce((s, g) => s + Math.max(0, g.pins.length - 1), 0),
+              board_open_after: parentOut.pack_connectivity.after,
+              requires_live_readback_before_next: true,
+              summary: `批次 1 跨块+供电（${batch1Ops}/4000 ops，整板未连 ${parentOut.pack_connectivity.after}）`,
+            },
+            {
+              batch_index: 2,
+              stage: 'intra_block',
+              ...(batch2CkptId ? { checkpoint_id: batch2CkptId } : {}),
+              ops: batch2Ops,
+              max_ops: 4000,
+              valid_offline: batch2Ok,
+              retained_connections: batch2Conn.report.retained_connections,
+              board_open_after: batch2Conn.report.after,
+              requires_live_readback_before_next: true,
+              summary: `批次 2 块内补线（${batch2Ops}/4000 ops，新通 ${intraRes.report.verified.length} 网，整板未连 ${parentOut.pack_connectivity.after}→${batch2Conn.report.after}）`,
+            },
+          ];
+          const remainingAfter = buildIntraBlockPlan({
+            ...parentOut,
+            patch: appendCopper(parentOut.patch, intraRes.extras),
+          });
+          const heavyBlock = remainingAfter?.by_block.find((b) => b.open_connections >= 25);
+          output = parentOut;
+          // Keep batch1 (`parent_checkpoint_id`) as the first landable checkpoint when cumulative ops > 4000!
+          const combinedOps = batch1Ops + batch2Ops;
+          const landableId = combinedOps <= 4000 && batch2CkptId ? batch2CkptId : plan.parent_checkpoint_id;
+          decision = {
+            eligible: batch2Ok && intraRes.report.retained_connections > 0,
+            stage: 'intra_block',
+            checkpoint_id: batch2Ok ? landableId : undefined,
+            parent_checkpoint_id: plan.parent_checkpoint_id,
+            layout_fingerprint: parentCkpt.layout_fingerprint,
+            order_mode: parentCkpt.order_mode,
+            cause: batch2Ok ? 'verified' : 'hard_conflict',
+            nets: intraRes.report.unfinished,
+            unverified: intraRes.report.unverified.map((u) => u.net),
+            blockers: intraRes.report.sealed,
+            timed_out: intraRes.report.attempts.some((a) => a.timeout),
+            wall_elapsed_ms: Date.now() - start,
+            costs: costSamples(intraRes.report),
+            ...(parentOut.diagnostics.power_return ? { power_return: parentOut.diagnostics.power_return } : {}),
+            ...(remainingAfter ? { intra_block_plan: remainingAfter } : {}),
+            ...(heavyBlock ? { reshape_target: { blockId: heavyBlock.blockId, mode: 'wider_street' as const } } : {}),
+            delivery_batches: batches,
+            detail: batch2Ok ? undefined : (batch2Val.errors[0] ?? batch2Conn.errors[0]),
+            score: {
+              board_open: batch2Conn.report.after,
+              scope_open: 0,
+              scope_total: c.best?.score?.scope_total ?? parentOut.diagnostics.joint_escape?.retained_connections ?? 0,
+              ...(parentOut.diagnostics.power_return ? {
+                power_open: parentOut.diagnostics.power_return.power.full_open_connections,
+                power_trunk_open: parentOut.diagnostics.power_return.power.trunk_open_connections,
+                return_disconnected: parentOut.diagnostics.power_return.gnd_return.disconnected_modules.length,
+              } : {}),
+              tight_gaps: parentOut.diagnostics.ic_street_audit?.tightStreetCount ?? 0,
+              open_span_mm: batch2Conn.candidate.after.metrics.open_span_mm,
+              length_mm: batch2Conn.candidate.after.metrics.length_mm,
+              vias: batch2Conn.candidate.after.metrics.vias,
+              elapsed_ms: Date.now() - start,
+            },
+          };
+        } else if (plan.kind === 'compare_outline' && plan.outline_proposal) {
+          const prop = plan.outline_proposal;
+          const curW = Math.round(((scene.board.maxXNm - scene.board.minXNm) / 1e6) * 100) / 100;
+          const curH = Math.round(((scene.board.maxYNm - scene.board.minYNm) / 1e6) * 100) / 100;
+          const curArea = Math.round(curW * curH * 10) / 10;
+          const expArea = Math.round(prop.width * prop.height * 10) / 10;
+          const expOut = await packBlocks({
+            ...shared,
+            joint_escape: plan.joint,
+            options: {
+              ...plan.options,
+              virtualBoardMm: {
+                width: prop.width,
+                height: prop.height,
+                originX: prop.originX,
+                originY: prop.originY,
+                ...(prop.cornerRadiusMm !== undefined ? { cornerRadiusMm: prop.cornerRadiusMm } : {}),
+                ...(prop.preserveHoles ? { preserveHoles: true } : {}),
+              },
+            },
+            sandboxControl: { ...shared.sandboxControl!, outlineCompare: true },
+          });
+          const expJoint = expOut.diagnostics.joint_escape;
+          const expPr = expOut.diagnostics.power_return;
+          const expSigVerified = expJoint?.retained_connections ?? 0;
+          const expPowerOpen = expPr?.power.full_open_connections ?? expPr?.power.open_connections;
+          const expBoardOpen = expOut.pack_connectivity.after;
+          const expEligible = Boolean(
+            expOut.packed.ok &&
+            expSigVerified > 0 &&
+            !(expPr?.hard_errors.length) &&
+            !(expJoint?.unverified.length),
+          );
+          const refTrial = c.best ?? c.history.at(-1);
+          const baseSigVerified = refTrial?.score ? refTrial.score.scope_total - refTrial.score.scope_open : 0;
+          const basePowerOpen = refTrial?.score?.power_open ?? refTrial?.power_return?.power.full_open_connections;
+          const baseBoardOpen = refTrial?.score?.board_open;
+          const worthExpanding = Boolean(
+            expEligible &&
+            (!c.best ||
+              (basePowerOpen !== undefined && expPowerOpen !== undefined && expPowerOpen < basePowerOpen) ||
+              expSigVerified > baseSigVerified ||
+              (baseBoardOpen !== undefined && expBoardOpen < baseBoardOpen)),
+          );
+          const outlineComparison: OutlineComparison = {
+            baseline: {
+              width_mm: curW,
+              height_mm: curH,
+              area_mm2: curArea,
+              kind: prop.kind,
+              ...(prop.cornerRadiusMm !== undefined ? { corner_radius_mm: prop.cornerRadiusMm } : {}),
+              eligible: Boolean(c.best?.eligible),
+              board_open: baseBoardOpen,
+              signal_verified: baseSigVerified,
+              power_open: basePowerOpen,
+              return_status: refTrial?.power_return?.gnd_return.status,
+            },
+            expanded: {
+              width_mm: prop.width,
+              height_mm: prop.height,
+              area_mm2: expArea,
+              area_delta_pct: curArea > 0 ? Math.round(((expArea - curArea) / curArea) * 1000) / 10 : 0,
+              kind: prop.kind,
+              ...(prop.cornerRadiusMm !== undefined ? { corner_radius_mm: prop.cornerRadiusMm } : {}),
+              eligible: expEligible,
+              board_open: expBoardOpen,
+              signal_verified: expSigVerified,
+              power_open: expPowerOpen,
+              return_status: expPr?.gnd_return.status,
+            },
+            worth_expanding: worthExpanding,
+            requires_user_confirmation: true,
+            summary: worthExpanding
+              ? `虚拟扩板（${prop.kind === 'rounded_rect' ? `保留圆角 R=${prop.cornerRadiusMm ?? '?'}mm` : '矩形'}）${curW}×${curH} → ${prop.width}×${prop.height} mm（面积 +${curArea > 0 ? Math.round(((expArea - curArea) / curArea) * 1000) / 10 : 0}%）实测改善可布通性（信号通 ${baseSigVerified}→${expSigVerified}，供电未通 ${basePowerOpen ?? 'n/a'}→${expPowerOpen ?? 'n/a'}），需用户确认后方可修改实板板框。`
+              : `虚拟扩板 ${prop.width}×${prop.height} mm 未显著改善实布结果，暂不建议扩板。`,
+          };
+          decision = {
+            ...failedTrial(outlineComparison.summary, 'outline_compared'),
+            eligible: false,
+            wall_elapsed_ms: Date.now() - start,
+            ...(expPr ? { power_return: expPr } : {}),
+            outline_comparison: outlineComparison,
+          };
+        } else if (plan.kind === 'displace_blocker' && !trialNudges) {
+          const prev = c.history.at(-1);
+          decision = {
+            ...failedTrial('候选阻塞器件均受锁定/不可移或无 0 碰撞避让口袋，跳过重复试布', 'geometry'),
+            wall_elapsed_ms: Date.now() - start,
+            ...(prev?.reshape_target ? { reshape_target: prev.reshape_target } : {}),
+          };
+        } else if (plan.kind === 'reshape_block' && !trialReshaped) {
+          const prev = c.history.at(-1);
+          decision = {
+            ...failedTrial('目标模块暂无可用的无碰撞替代形态，跳过重复试布', 'geometry'),
+            wall_elapsed_ms: Date.now() - start,
+            ...(prev?.blocker_candidates?.length ? { blocker_candidates: prev.blocker_candidates } : {}),
+          };
+        } else {
+          output = await packBlocks({
+            ...shared,
+            joint_escape: plan.joint,
+            options: plan.options,
+            sandboxControl: {
+              ...shared.sandboxControl!,
+              ...(trialNudges ? { blockNudges: trialNudges } : {}),
+              ...(trialReshaped ? { reshapedVariants: trialReshaped } : {}),
+              ...(plan.block_sides ? { blockSides: plan.block_sides } : {}),
+              ...(plan.rollback_to_checkpoint_id ? { rollbackToCheckpointId: plan.rollback_to_checkpoint_id } : {}),
+            },
+          });
+          decision = { ...assess(output, Date.now() - start, geometryChanges), macro: output.packed.macroPrior };
+        }
+      } catch (err) {
+        decision=failedTrial(String(err));
+      }
+      try {verifySnapshot();} catch (err) {
+        finishTrial(ws,c,failedTrial(String(err),'input_changed'));
+        throw err;
+      }
+      c=finishTrial(ws,c,decision);
+    }
+    const restore=!!c.best && (!plan || !c.history.at(-1)?.kept);
+    if (restore && c.best && c.best.stage !== 'intra_block') {
+      // A controller restore must never rerun model inference or the competing placer.
+      output=await packBlocks({...shared,joint_escape_id:c.best.checkpoint_id,options:{
+        ...c.best.plan.options,useMacroPrior:false,legalizeOnly:true,
+        seedOriginsMm:undefined,seedRotationsDeg:undefined,
+      }});
+      verifySnapshot();
+      const checked=assess(output,c.best.score!.elapsed_ms,c.best.geometry_changes);
+      if (!checked.eligible || digest(checked.score)!==digest(c.best.score)) {
+        throw new Error('历史最佳的真实端点或整板指标已变，拒绝复用，请重新核对');
+      }
+    }
+    if (!output) {
+      output=await packBlocks({...shared,options:c.config.options});
+      output.ok=false;
+      output.validation_ok=false;
+      output.validation_errors.push('尚无通过复验的比较结果');
+    }
+    const receipt=controlReceipt(c,restore,nextCtx);
+    if (receipt.best && output.diagnostics.joint_escape?.checkpoint_id && c.best?.stage !== 'intra_block')
+      receipt.best.checkpoint_id=output.diagnostics.joint_escape.checkpoint_id;
+    if (!receipt.best) {
+      output.ok=false;
+      output.validation_ok=false;
+      if (output.diagnostics.joint_escape) delete output.diagnostics.joint_escape.checkpoint_id;
+    }
+    // Sync sandbox progress & staged delivery batches into the shared EngineeringLedger for Stage 3 handoff!
+    recordSandboxProgressInLedger(
+      ws,
+      {
+        control_id: c.id,
+        stage: receipt.stage,
+        layout_fingerprint: c.best?.layout_fingerprint ?? c.history.at(-1)?.layout_fingerprint,
+        order_mode: c.best?.order_mode ?? c.history.at(-1)?.order_mode,
+        power_checkpoint_id: c.best?.power_checkpoint_id ?? c.history.at(-1)?.power_checkpoint_id,
+        best_checkpoint_id: receipt.best?.checkpoint_id,
+        power_full_open: receipt.best?.score?.power_open,
+        return_evidence_level: receipt.best?.power_return?.gnd_return.evidence_level,
+        board_open: receipt.best?.score?.board_open,
+        bottleneck_blocks: receipt.intra_block_plan?.by_block.slice(0, 3).map((b) => b.blockId),
+        delivery_batches: receipt.delivery_batches,
+      },
+      resolveEffectiveDesignRules(scene, rules.constraints, ws),
+    );
+    output.diagnostics.routing_control=receipt;
+    output.routing_global=globalReport(scene,ws,'block_pack','preview',measureCandidate(scene,output.patch)).routing_global;
+    return output;
   }
 
   function checkSchematicConsistencyForPatch(
@@ -3061,10 +5183,13 @@ return {
       return { ok: false, error: `未找到指定沙箱暂存单：${targetId}` };
     }
 
-    const scene = await resolveScene(req.sceneOverride, req.session);
+    const scene = await resolveScene(req.sceneOverride, req.session, {
+      workspaceDir: req.workspaceDir,
+    });
     const lockedRefs = getLockedRefs(scene, req.workspaceDir);
     const currentStamp = computeSceneStamp(scene, lockedRefs);
-    const staleBoard = Boolean(staged.scene_stamp && staged.scene_stamp !== currentStamp);
+    const pack = recheckPack(scene, staged, req.workspaceDir);
+    const staleBoard = Boolean(pack?.stale || (staged.scene_stamp && staged.scene_stamp !== currentStamp));
 
     const val = validatePcbPatchOffline(scene, staged.patch, {
       lockedRefs,
@@ -3170,7 +5295,8 @@ return {
       });
     }
 
-    const readyToLand = val.ok && sch.ok && (staged.status === 'pending_review' || staged.status === 'superseded');
+    const readyToLand = val.ok && sch.ok && !pack?.errors.length &&
+      (staged.status === 'pending_review' || staged.status === 'superseded');
     return {
       ok: true,
       verdict: readyToLand ? 'pass' : 'fail',
@@ -3178,6 +5304,7 @@ return {
       staged_id: staged.staged_id,
       status: staged.status,
       stale_board: staleBoard,
+      ...(pack ? { pack_connectivity: pack.report } : {}),
       source: staged.source,
       label: staged.label,
       created_at: staged.created_at,
@@ -3252,7 +5379,9 @@ return {
     let checkpointId: string | undefined;
     let writing = false;
     try {
-      const scene = await resolveScene(undefined, req.session);
+      const scene = await resolveScene(undefined, req.session, {
+        workspaceDir: req.workspaceDir,
+      });
       const sch = checkSchematicConsistencyForPatch(scene, staged.patch, req.workspaceDir);
       if (!sch.ok) {
         return {
@@ -3262,9 +5391,24 @@ return {
           schematic_consistency: sch,
         };
       }
+      const pack = recheckPack(scene, staged, req.workspaceDir);
+      if (pack?.errors.length) return {
+        ok: false, staged_id: staged.staged_id, applied: false,
+        error: pack.errors.join('；'), pack_connectivity: pack.report,
+      };
+      const candidate = pack?.candidate ?? (isRoutingTool(staged.source) ? measureCandidate(scene, staged.patch) : undefined);
+      if (candidate && !pack) {
+        const error = rejectRoutingCandidate(staged.source, candidate, req.workspaceDir, staged.allow_global_regression);
+        if (error) return {
+          ok: false, staged_id: staged.staged_id, applied: false, error,
+          ...globalReport(scene, req.workspaceDir, staged.source, 'rejected', candidate),
+        };
+      }
       writing = true;
       const res = await args.patchService.applyPatch({
         patch: staged.patch,
+        sceneMatches: pack?.matches ?? (candidate ? requireSameBoard(scene) : undefined),
+        ...(pack && staged.pack_guard?.control_id ? {controlled:{id:staged.pack_guard.control_id,expected:pack.candidate.after.scene,staged_id:staged.staged_id}} : {}),
         workspaceDir: req.workspaceDir,
         session: req.session,
         options: {
@@ -3272,14 +5416,23 @@ return {
           minClearanceMm: req.min_clearance_mm ?? DEFAULT_CLEARANCE_MM,
         },
       });
-      if (res.ok) {
+      const landingHeld = res.ok && res.landing_check?.status === 'hold';
+      if (res.ok && !landingHeld) {
         finalStatus = 'applied';
+        checkpointId = res.checkpointId;
+      } else if (landingHeld) {
+        // Keep staged patch in `unconfirmed` during an active landing hold so `reconcile_landing`
+        // can cleanly promote to `applied` (matched) or restore to `pending_review` (original).
+        finalStatus = 'unconfirmed';
         checkpointId = res.checkpointId;
       }
       return {
         ...res,
         ...(res.checkpointId ? { checkpoint_id: res.checkpointId } : {}),
-        ...(res.ok ? { semantic_diff: buildPatchSemanticDiff(scene, staged.patch) } : {}),
+        ...(res.ok ? { semantic_diff: buildPatchSemanticDiff(scene, staged.patch, candidate?.diff) } : {}),
+        ...(pack ? { pack_connectivity: pack.report } : {}),
+        ...(candidate && !landingHeld ? globalReport(scene, req.workspaceDir, staged.source,
+          res.ok ? 'applied' : 'failed', candidate, res.checkpointId) : {}),
         staged_id: staged.staged_id,
       };
     } catch (err) {
@@ -3311,6 +5464,7 @@ return {
     doc_method?: string;
     read_only?: boolean;
     block_id?: string;
+    neighbor_block_ids?: string[];
     boundModuleId?: string;
     boundReworkRefs?: string[];
     apply?: boolean;
@@ -3350,6 +5504,7 @@ return {
         script: req.script,
         params,
         session: req.session,
+        workspaceDir: req.workspaceDir,
         callerRole: req.callerRole,
         readOnly: req.read_only === true,
         timeoutMs: req.timeout_ms,
@@ -3358,7 +5513,11 @@ return {
 
     // Mode C: Inline ephemeral sandbox script
     if (inferredMode === 'sandbox' && req.script?.trim()) {
-      const scene = await resolveScene(req.sceneOverride, req.session, { allowMissingOutline: req.apply !== true });
+      const startedEpoch = readPhysical(req.workspaceDir).revision;
+      const scene = await resolveScene(req.sceneOverride, req.session, {
+        allowMissingOutline: req.apply !== true,
+        workspaceDir: req.workspaceDir,
+      });
       const sb = await executePcbSandboxScript({
         scriptSource: req.script,
         scene,
@@ -3416,8 +5575,25 @@ return {
           );
           const activeVar = block.variants[activeIdx];
           if (activeVar) {
+            let neighborObstacles: BlockRectMm[] | undefined;
+            if (Array.isArray(req.neighbor_block_ids) && req.neighbor_block_ids.length > 0 && block.pinnedWorldPosMm) {
+              const allSaved = loadAllBlocks(req.workspaceDir);
+              const ox = block.pinnedWorldPosMm.xMm;
+              const oy = block.pinnedWorldPosMm.yMm;
+              const nbRects: BlockRectMm[] = [];
+              for (const nbId of req.neighbor_block_ids) {
+                const nb = allSaved.find((b) => normalizeIdMapKey(b.blockId) === normalizeIdMapKey(nbId));
+                if (!nb || !nb.pinnedWorldPosMm) continue;
+                const nbVar = nb.variants.find((v) => v.variantId === nb.activeVariantId) ?? nb.variants[0];
+                if (!nbVar) continue;
+                const nbPlaced = transformBlockVariant(nb, nbVar, nb.pinnedWorldPosMm.xMm, nb.pinnedWorldPosMm.yMm, nb.pinnedWorldPosMm.rotationDeg ?? 0);
+                for (const rc of nbPlaced.collisionRects) nbRects.push(translateRectMm(rc, -ox, -oy));
+              }
+              if (nbRects.length > 0) neighborObstacles = nbRects;
+            }
             const previewRoute = await runBlockPreviewRoute(scene, block, activeVar, {
               constraints,
+              ...(neighborObstacles ? { neighborObstacles } : {}),
               netWidthsMm: parseNumericMap(req.params?.net_widths_mm),
               netClearancesMm: parseNumericMap(req.params?.net_clearances_mm),
               ...(typeof req.params?.via_hole_mm === 'number' && Number.isFinite(req.params.via_hole_mm)
@@ -3437,7 +5613,7 @@ return {
             }
           }
         }
-        const savedPath = saveBlock(req.workspaceDir, block);
+        const savedPath = saveBlock(req.workspaceDir, block, scene, params.plan_revision, startedEpoch);
         const rendered = await renderLocalBlockColorPng({
           block,
           scene,
@@ -3542,19 +5718,31 @@ return {
     }
 
     // Saved or builtin `cli_script`
+    const startedEpoch = runtime.kind === 'block' ? readPhysical(req.workspaceDir).revision : '';
     if (runtime.kind === 'cli_script') {
       try {
+        // Associate official results only with a stable capture. A reporting failure
+        // must not suppress the original CLI response.
+        const capture = () => resolveScene(req.sceneOverride, req.session, {
+          workspaceDir: req.workspaceDir,
+        }).catch(() => undefined);
+        const initial = toolId === 'cli.drc_ratlines_read' && req.workspaceDir ? await capture() : undefined;
         const res =
           runtime.source === 'script' && runtime.script_source
             ? await args.patchService.runCliScript({
                 script: runtime.script_source,
                 params,
                 session: req.session,
+                workspaceDir: req.workspaceDir,
                 callerRole: req.callerRole,
                 readOnly: req.read_only === true,
                 timeoutMs: req.timeout_ms,
               })
             : await executeBuiltinCliTool(runtime.builtin_key ?? toolId, params, req.workspaceDir, req.session);
+        const final = initial ? await capture() : undefined;
+        const official = initial && final && routingStamp(initial, true) === routingStamp(final, true)
+          ? globalReport(final, req.workspaceDir, toolId, 'official', undefined, undefined, res)
+          : {};
         toolStore.recordUsage(toolId, Boolean((res as { ok?: boolean })?.ok !== false));
         return {
           ok: (res as { ok?: boolean })?.ok !== false,
@@ -3562,6 +5750,7 @@ return {
           source: runtime.source,
           result_kind: 'cli_script',
           ...res,
+          ...official,
         };
       } catch (err) {
         toolStore.recordUsage(toolId, false);
@@ -3569,11 +5758,17 @@ return {
       }
     }
 
-    const scene = await resolveScene(req.sceneOverride, req.session, { allowMissingOutline: req.apply !== true });
+    const scene = await resolveScene(req.sceneOverride, req.session, {
+      allowMissingOutline: req.apply !== true,
+      workspaceDir: req.workspaceDir,
+    });
 
     if (runtime.source === 'script' && runtime.script_source) {
       if (runtime.status !== 'verified') {
         throw new Error(`PCB 脚本工具库脚本工具 ${toolId} 尚未通过沙盒自测验证（status=${runtime.status}），禁止直接执行`);
+      }
+      if (runtime.kind === 'block' && startedEpoch !== readPhysical(req.workspaceDir).revision) {
+        throw new Error('物理分组版本已变化，拒绝迟到的脚本成块请求');
       }
       const res = await runTool({
         mode: 'sandbox',
@@ -3593,7 +5788,24 @@ return {
       return { ...res, tool_id: toolId, source: 'script' };
     }
 
+    const tracked = isRoutingTool(toolId) || toolId === 'analyze.congestion_probe';
+    const request = tracked && req.apply === true ? routingRequest(scene, req.workspaceDir, toolId, params,
+      req.workspaceDir ? readPcbConstraints(req.workspaceDir) : null) : undefined;
+    const report = (outcome: 'applied' | 'rejected' | 'failed' | 'no_patch' | 'deferred', candidate?: RoutingCandidate, checkpoint?: string) =>
+      tracked ? globalReport(scene, req.workspaceDir, toolId,
+        req.apply === true && isRoutingTool(toolId) ? outcome : 'preview', candidate, checkpoint, undefined, request?.id) : {};
     try {
+      if (request?.defer) return {
+        ok: false, tool_id: toolId, source: 'builtin', applied: false, ...report('deferred'),
+        error: '同一整板状态和参数已连续两次未落盘，本轮跳过重复求解。请扩大返工区或更换布局后再试。',
+      };
+      if (toolId === 'analyze.routing_global') {
+        toolStore.recordUsage(toolId, true);
+        return {
+          ok: true, tool_id: toolId, source: 'builtin', result_kind: 'analyze',
+          ...globalReport(scene, req.workspaceDir, toolId, 'snapshot'),
+        };
+      }
       const requestedBlockId =
         req.block_id?.trim() ||
         (typeof params.block_id === 'string' && params.block_id.trim() ? params.block_id.trim() : '') ||
@@ -3638,8 +5850,25 @@ return {
           );
           const activeVar = finalBlock.variants[activeIdx];
           if (activeVar) {
+            let neighborObstacles: BlockRectMm[] | undefined;
+            if (Array.isArray(req.neighbor_block_ids) && req.neighbor_block_ids.length > 0 && finalBlock.pinnedWorldPosMm) {
+              const allSaved = loadAllBlocks(req.workspaceDir);
+              const ox = finalBlock.pinnedWorldPosMm.xMm;
+              const oy = finalBlock.pinnedWorldPosMm.yMm;
+              const nbRects: BlockRectMm[] = [];
+              for (const nbId of req.neighbor_block_ids) {
+                const nb = allSaved.find((b) => normalizeIdMapKey(b.blockId) === normalizeIdMapKey(nbId));
+                if (!nb || !nb.pinnedWorldPosMm) continue;
+                const nbVar = nb.variants.find((v) => v.variantId === nb.activeVariantId) ?? nb.variants[0];
+                if (!nbVar) continue;
+                const nbPlaced = transformBlockVariant(nb, nbVar, nb.pinnedWorldPosMm.xMm, nb.pinnedWorldPosMm.yMm, nb.pinnedWorldPosMm.rotationDeg ?? 0);
+                for (const rc of nbPlaced.collisionRects) nbRects.push(translateRectMm(rc, -ox, -oy));
+              }
+              if (nbRects.length > 0) neighborObstacles = nbRects;
+            }
             const previewRoute = await runBlockPreviewRoute(scene, finalBlock, activeVar, {
               constraints,
+              ...(neighborObstacles ? { neighborObstacles } : {}),
               netWidthsMm: parseNumericMap(params.net_widths_mm),
               netClearancesMm: parseNumericMap(params.net_clearances_mm),
               ...(typeof params.via_hole_mm === 'number' && Number.isFinite(params.via_hole_mm)
@@ -3659,7 +5888,7 @@ return {
             }
           }
         }
-        const savedPath = saveBlock(req.workspaceDir, finalBlock);
+        const savedPath = saveBlock(req.workspaceDir, finalBlock, scene, params.plan_revision, startedEpoch);
         const rendered = await renderLocalBlockColorPng({
           block: finalBlock,
           scene,
@@ -3687,17 +5916,331 @@ return {
       }
       if (out.resultKind === 'patch' && out.patch) {
         const silkscreenOnly = req.callerRole === 'pcb_silkscreen';
-        const val = validatePcbPatchOffline(scene, out.patch, {
-          lockedRefs: getLockedRefs(scene, req.workspaceDir),
+        const lockedRefs = getLockedRefs(scene, req.workspaceDir);
+        const constraintsForDt = req.workspaceDir ? readPcbConstraints(req.workspaceDir) : null;
+        const protection = resolveEffectiveProtection(req.workspaceDir, params);
+
+        let activeOut = out;
+        let activePatch = out.patch;
+        let difftestResult: LocalDifftestResult | null = null;
+        let difftestAutoRetry:
+          | {
+              retried: true;
+              resolved: boolean;
+              strategy?: 'zero_rerun_strip' | 'rust_rerun';
+              excluded_offending_nets: string[];
+              prioritized_sealed_nets: string[];
+              retry_nets: string[];
+            }
+          | undefined;
+
+        const runGateDifftest = (
+          candidatePatch: PcbPatch,
+          candidateMeta: Record<string, unknown> | undefined,
+        ): LocalDifftestResult => {
+          const unresolvedRaw = Array.isArray(candidateMeta?.unresolved)
+            ? (candidateMeta!.unresolved as Array<{ net?: string; reason?: string }>)
+                .filter((u) => typeof u?.net === 'string' && u.net.trim().length > 0)
+                .map((u) => ({ net: String(u.net), ...(u.reason ? { reason: String(u.reason) } : {}) }))
+            : undefined;
+          const diagRaw = Array.isArray(candidateMeta?.bottleneck_diagnostics)
+            ? (candidateMeta!.bottleneck_diagnostics as Array<{
+                net: string;
+                status?: string;
+                widest_clearance_mm?: number;
+                required_clearance_mm?: number;
+                blockers?: Array<{
+                  kind?: string;
+                  label?: string;
+                  net?: string;
+                  layer?: number;
+                  xMm?: number;
+                  yMm?: number;
+                  clearanceMm?: number;
+                }>;
+              }>)
+            : undefined;
+          const netWidthsMm =
+            (candidateMeta?.net_widths_mm as Record<string, number> | undefined) ??
+            parseNumericMap(params.net_widths_mm);
+          const netClearancesMm =
+            (candidateMeta?.net_clearances_mm as Record<string, number> | undefined) ??
+            parseNumericMap(params.net_clearances_mm);
+          return runLocalPatchDifftest({
+            scene,
+            patch: candidatePatch,
+            constraints: constraintsForDt,
+            protectedNets: protection.protectedNets,
+            protectedPrimitiveIds: protection.protectedPrimitiveIds,
+            ...(unresolvedRaw?.length ? { unresolvedNets: unresolvedRaw } : {}),
+            ...(diagRaw?.length ? { bottleneckDiagnostics: diagRaw } : {}),
+            ...(netWidthsMm ? { netWidthsMm } : {}),
+            ...(netClearancesMm ? { netClearancesMm } : {}),
+            defaultClearanceMm:
+              typeof params.clearance_mm === 'number' && Number.isFinite(params.clearance_mm)
+                ? params.clearance_mm
+                : DEFAULT_CLEARANCE_MM,
+            // Fanout escape tool (`route.qfn_escape`) naturally fans adjacent IC pins out simultaneously;
+            // keep D1/D3 hard gates while demoting D2 self-sealing to advisory warnings.
+            ...(toolId === 'route.qfn_escape' ? { skipD2HardBlock: true } : {}),
+            allowViaEscape: params.allow_vias !== false,
+          });
+        };
+
+        if (!silkscreenOnly && LOCAL_DIFFTEST_GATED_TOOLS.has(toolId)) {
+          difftestResult = runGateDifftest(activePatch, activeOut.meta);
+
+          // Automatic non-poisoning recovery for multi-net `route.rust_3d(apply=true)` when D2 self-sealing fires!
+          // Step 1 (Fast <100ms): Zero-rerun patch strip — drop ONLY offending nets' tracks/vias from `activePatch`
+          // and re-verify via local difftest so all clean routed nets land immediately without paying another 60s Rust run.
+          // Step 2 (Fallback): Once-only capped Rust re-run prioritizing sealed-in-batch nets ahead of remaining clean nets.
+          if (
+            toolId === 'route.rust_3d' &&
+            req.apply === true &&
+            !difftestResult.ok &&
+            difftestResult.d1NewShorts.length === 0 &&
+            difftestResult.d3ProtectedViolations.length === 0 &&
+            difftestResult.d2SelfSealing.length > 0 &&
+            difftestResult.offendingNewNets.length > 0 &&
+            Array.isArray(params.nets) &&
+            params.nets.length > 1
+          ) {
+            const origNets = (params.nets as unknown[]).map((n) => String(n ?? '').trim()).filter(Boolean);
+            const origNetByUpper = new Map<string, string>();
+            for (const n of origNets) {
+              const key = n.toUpperCase();
+              if (!origNetByUpper.has(key)) origNetByUpper.set(key, n);
+            }
+            const offenderSet = new Set(difftestResult.offendingNewNets.map((n) => n.toUpperCase()));
+            // Restrict prioritized sealed nets strictly to members of `origNets` so external unrouted nets
+            // are NEVER injected into the batch and never defeat the `retryNets.length < origNets.length` check!
+            const sealedInBatch = [
+              ...new Set(
+                difftestResult.d2SelfSealing
+                  .map((s) => origNetByUpper.get(s.sealedNet.toUpperCase()))
+                  .filter((n): n is string => typeof n === 'string' && n.length > 0 && !offenderSet.has(n.toUpperCase())),
+              ),
+            ];
+            const nonOffenderOrig = origNets.filter((n) => !offenderSet.has(n.toUpperCase()));
+            const retryNets = [...new Set([...sealedInBatch, ...nonOffenderOrig])];
+            let stripResolved = false;
+
+            // Step 1: Zero-rerun clean-net strip (instant, preserves all non-offending tracks/vias!)
+            const keptTracks = (activePatch.addTracks ?? []).filter(
+              (t) => !offenderSet.has(String(t?.net ?? '').trim().toUpperCase()),
+            );
+            const keptVias = (activePatch.addVias ?? []).filter(
+              (v) => !offenderSet.has(String(v?.net ?? '').trim().toUpperCase()),
+            );
+            if (keptTracks.length > 0 || keptVias.length > 0) {
+              const strippedPatch: PcbPatch = {
+                ...activePatch,
+                label: `${activePatch.label ?? 'route-rust3d'}-clean-strip`,
+                addTracks: keptTracks,
+                ...(keptVias.length > 0 ? { addVias: keptVias } : { addVias: undefined }),
+              };
+              const strippedDt = runGateDifftest(strippedPatch, undefined);
+              if (strippedDt.ok) {
+                difftestAutoRetry = {
+                  retried: true,
+                  resolved: true,
+                  strategy: 'zero_rerun_strip',
+                  excluded_offending_nets: difftestResult.offendingNewNets,
+                  prioritized_sealed_nets: sealedInBatch,
+                  retry_nets: retryNets,
+                };
+                activePatch = strippedPatch;
+                activeOut = { ...activeOut, patch: strippedPatch };
+                difftestResult = strippedDt;
+                stripResolved = true;
+              }
+            }
+
+            // Step 2: Fallback capped Rust re-run only when zero-rerun strip didn't resolve cleanly
+            if (!stripResolved && retryNets.length > 0 && retryNets.length < origNets.length) {
+              try {
+                const retryTimeoutMs = Math.min(
+                  25_000,
+                  typeof effectiveParams.timeout_ms === 'number' && Number.isFinite(effectiveParams.timeout_ms)
+                    ? effectiveParams.timeout_ms
+                    : 25_000,
+                );
+                const retryOut = await executeBuiltinTool(
+                  'route.rust_3d',
+                  scene,
+                  { ...effectiveParams, nets: retryNets, timeout_ms: retryTimeoutMs },
+                  req.workspaceDir,
+                  req.session,
+                  { callerRole: req.callerRole, boundReworkRefs: req.boundReworkRefs },
+                );
+                if (retryOut.resultKind === 'patch' && retryOut.patch) {
+                  const retryDt = runGateDifftest(retryOut.patch, retryOut.meta);
+                  if (retryDt.ok) {
+                    difftestAutoRetry = {
+                      retried: true,
+                      resolved: true,
+                      strategy: 'rust_rerun',
+                      excluded_offending_nets: difftestResult.offendingNewNets,
+                      prioritized_sealed_nets: sealedInBatch,
+                      retry_nets: retryNets,
+                    };
+                    activeOut = retryOut;
+                    activePatch = retryOut.patch;
+                    difftestResult = retryDt;
+                  } else {
+                    difftestAutoRetry = {
+                      retried: true,
+                      resolved: false,
+                      strategy: 'rust_rerun',
+                      excluded_offending_nets: difftestResult.offendingNewNets,
+                      prioritized_sealed_nets: sealedInBatch,
+                      retry_nets: retryNets,
+                    };
+                  }
+                }
+              } catch {
+                difftestAutoRetry = {
+                  retried: true,
+                  resolved: false,
+                  strategy: 'rust_rerun',
+                  excluded_offending_nets: difftestResult.offendingNewNets,
+                  prioritized_sealed_nets: sealedInBatch,
+                  retry_nets: retryNets,
+                };
+              }
+            }
+          }
+        }
+
+        const val = validatePcbPatchOffline(scene, activePatch, {
+          lockedRefs,
           ...(silkscreenOnly ? { silkscreenOnly: true } : {}),
         });
+        const rulerConflicts = activeOut.rulerConflicts ?? [];
+        const hasDifftestFailure = Boolean(difftestResult && !difftestResult.ok);
+        const hasRulerConflicts = rulerConflicts.length > 0;
+        const candidate = tracked ? measureCandidate(scene, activePatch) : undefined;
+        const allowRipup = toolId === 'route.ripup_nets' && params.allow_global_regression === true;
+
+        // Auto-attach top-3 `single_part_escape_hints` onto route.rust_3d / place.rework_region / route.joint_reroute
+        // receipts whenever unresolved > 0!
+        const SINGLE_PART_HINT_TOOLS = new Set(['route.rust_3d', 'place.rework_region', 'route.joint_reroute']);
+        const unresolvedForHints = Array.isArray(activeOut.meta?.unresolved)
+          ? (activeOut.meta!.unresolved as Array<{ net?: string; reason?: string }>)
+              .filter((u) => typeof u?.net === 'string' && u.net.trim().length > 0)
+              .map((u) => ({ net: String(u.net), ...(u.reason ? { reason: String(u.reason) } : {}) }))
+          : [];
+        let singlePartEscapeHints: SinglePartEscapeHint[] | undefined;
+        if (SINGLE_PART_HINT_TOOLS.has(toolId) && unresolvedForHints.length > 0) {
+          if (difftestResult?.singlePartEscapeHints && difftestResult.singlePartEscapeHints.length > 0) {
+            singlePartEscapeHints = difftestResult.singlePartEscapeHints.slice(0, 3);
+          } else {
+            try {
+              const postScene = applyPatchToSceneInMemory(scene, activePatch);
+              const computed = computeSinglePartEscapeHints(postScene, {
+                constraints: constraintsForDt,
+                lockedRefs,
+                protectedNets: protection.protectedNets,
+                protectedPrimitiveIds: protection.protectedPrimitiveIds,
+                unresolvedNets: unresolvedForHints,
+                limit: 3,
+              });
+              if (computed.length > 0) singlePartEscapeHints = computed.slice(0, 3);
+            } catch {
+              /* non-fatal best-effort hints */
+            }
+          }
+        }
+
+        // Mandatory Quarantine Gate before live apply when localDifftest OR deterministic ruler conflicts fail.
+        // Protected-copper/coil violations (D3) are NEVER overridable via force_apply_partial!
+        const hasHardUnoverridableDifftest = Boolean(
+          difftestResult && difftestResult.d3ProtectedViolations.length > 0,
+        );
+        if (
+          req.apply === true &&
+          (hasHardUnoverridableDifftest ||
+            ((hasDifftestFailure || hasRulerConflicts) && params.force_apply_partial !== true))
+        ) {
+          const rulerErrs = rulerConflicts.slice(0, 8).map((c) => `${c.label}: ${c.reason}`);
+          const staged = saveStagedPatch(req.workspaceDir, {
+            source: toolId,
+            label: activePatch.label ?? toolId,
+            scene_stamp: computeSceneStamp(scene, lockedRefs),
+            validation_ok: false,
+            validation_errors: [
+              ...val.errors,
+              ...(hasDifftestFailure && difftestResult ? [difftestResult.summary] : []),
+              ...rulerErrs,
+            ],
+            patch_summary: val.summary,
+            patch: activePatch,
+            ...(activeOut.reworkScope ? { rework_scope: activeOut.reworkScope } : {}),
+          });
+          return {
+            ok: false,
+            tool_id: toolId,
+            source: 'builtin',
+            result_kind: 'patch',
+            staged_id: staged.staged_id,
+            applied: false,
+            quarantined: true,
+            ...report('rejected', candidate),
+            ...(difftestResult ? { difftest: formatCompactDifftest(difftestResult) } : {}),
+            ...(singlePartEscapeHints?.length ? { single_part_escape_hints: singlePartEscapeHints } : {}),
+            ...(hasRulerConflicts ? { ruler_conflicts: rulerConflicts.slice(0, 12) } : {}),
+            ...(difftestAutoRetry ? { difftest_auto_retry: difftestAutoRetry } : {}),
+            validation: { ok: val.ok, errors: val.errors, warnings: val.warnings, summary: val.summary },
+            meta: activeOut.meta,
+            ...(activeOut.previewPngBase64 ? { preview_png_base64: activeOut.previewPngBase64 } : {}),
+            ...(req.include_patch === true ? { patch: activePatch } : {}),
+            error: buildQuarantineMessage(toolId, difftestResult, staged.staged_id, rulerConflicts),
+          };
+        }
+
         if (req.apply === true && val.ok) {
+          const error = candidate && rejectRoutingCandidate(toolId, candidate, req.workspaceDir, allowRipup);
+          if (error) return {
+            ok: false, tool_id: toolId, source: 'builtin', result_kind: 'patch',
+            applied: false, error, meta: activeOut.meta, ...report('rejected', candidate),
+          };
           const applied = await args.patchService.applyPatch({
-            patch: out.patch,
+            patch: activePatch,
+            sceneMatches: candidate ? requireSameBoard(scene) : undefined,
             workspaceDir: req.workspaceDir,
             session: req.session,
             options: silkscreenOnly ? { silkscreenOnly: true } : undefined,
           });
+          let protectedCopperReceipt:
+            | { net: string; track_ids_count: number; via_ids_count: number }
+            | undefined;
+          if (applied.ok && toolId === 'coil.planar_spiral') {
+            const coilNet = String(
+              (activeOut.meta as { net?: unknown } | undefined)?.net ??
+                activePatch.addTracks?.[0]?.net ??
+                '',
+            ).trim();
+            const cr = (applied.canvasResult ?? {}) as Record<string, unknown>;
+            const createdTrackIds = Array.isArray(cr.createdTrackIds)
+              ? cr.createdTrackIds.map(String)
+              : [];
+            const createdViaIds = Array.isArray(cr.createdViaIds)
+              ? cr.createdViaIds.map(String)
+              : [];
+            if (coilNet || createdTrackIds.length > 0 || createdViaIds.length > 0) {
+              recordProtectedCopper(req.workspaceDir, {
+                source: 'coil.planar_spiral',
+                net: coilNet,
+                trackIds: createdTrackIds,
+                viaIds: createdViaIds,
+              });
+              protectedCopperReceipt = {
+                net: coilNet,
+                track_ids_count: createdTrackIds.length,
+                via_ids_count: createdViaIds.length,
+              };
+            }
+          }
           return {
             ok: applied.ok,
             tool_id: toolId,
@@ -3707,35 +6250,77 @@ return {
             checkpoint_id: applied.checkpointId,
             validation: applied.validation,
             canvas_result: applied.canvasResult,
-            ...(applied.ok ? { semantic_diff: buildPatchSemanticDiff(scene, out.patch) } : {}),
-            meta: out.meta,
-            patch: out.patch,
-            ...(out.previewPngBase64 ? { preview_png_base64: out.previewPngBase64 } : {}),
+            ...(applied.ok ? { semantic_diff: buildPatchSemanticDiff(scene, activePatch, candidate?.diff) } : {}),
+            ...report(applied.ok ? 'applied' : 'failed', candidate, applied.checkpointId),
+            ...(difftestResult ? { difftest: formatCompactDifftest(difftestResult) } : {}),
+            ...(singlePartEscapeHints?.length ? { single_part_escape_hints: singlePartEscapeHints } : {}),
+            ...(difftestAutoRetry ? { difftest_auto_retry: difftestAutoRetry } : {}),
+            ...(protectedCopperReceipt ? { protected_copper: protectedCopperReceipt } : {}),
+            meta: activeOut.meta,
+            patch: activePatch,
+            ...(activeOut.previewPngBase64 ? { preview_png_base64: activeOut.previewPngBase64 } : {}),
             ...(applied.error ? { error: applied.error } : {}),
           };
         }
+        const stagedOk = val.ok && !hasDifftestFailure && !hasRulerConflicts;
         const staged = saveStagedPatch(req.workspaceDir, {
           source: toolId,
-          label: out.patch.label ?? toolId,
-          scene_stamp: computeSceneStamp(scene, getLockedRefs(scene, req.workspaceDir)),
-          validation_ok: val.ok,
-          validation_errors: val.errors,
+          label: activePatch.label ?? toolId,
+          scene_stamp: computeSceneStamp(scene, lockedRefs),
+          validation_ok: stagedOk,
+          ...(allowRipup ? { allow_global_regression: true } : {}),
+          validation_errors: [
+            ...val.errors,
+            ...(hasDifftestFailure && difftestResult ? [difftestResult.summary] : []),
+            ...rulerConflicts.slice(0, 8).map((c) => `${c.label}: ${c.reason}`),
+          ],
           patch_summary: val.summary,
-          patch: out.patch,
-          ...(out.reworkScope ? { rework_scope: out.reworkScope } : {}),
+          patch: activePatch,
+          ...(activeOut.reworkScope ? { rework_scope: activeOut.reworkScope } : {}),
         });
         return {
-          ok: val.ok,
+          ok: stagedOk,
+          ...report('rejected', candidate),
           tool_id: toolId,
           source: 'builtin',
           result_kind: 'patch',
           staged_id: staged.staged_id,
           applied: false,
+          ...(difftestResult ? { difftest: formatCompactDifftest(difftestResult) } : {}),
+          ...(singlePartEscapeHints?.length ? { single_part_escape_hints: singlePartEscapeHints } : {}),
+          ...(hasRulerConflicts ? { ruler_conflicts: rulerConflicts.slice(0, 12) } : {}),
           validation: { ok: val.ok, errors: val.errors, warnings: val.warnings, summary: val.summary },
-          meta: out.meta,
-          ...(out.previewPngBase64 ? { preview_png_base64: out.previewPngBase64 } : {}),
-          ...(req.include_patch === true ? { patch: out.patch } : {}),
+          meta: activeOut.meta,
+          ...(activeOut.previewPngBase64 ? { preview_png_base64: activeOut.previewPngBase64 } : {}),
+          ...(req.include_patch === true ? { patch: activePatch } : {}),
         };
+      }
+      // Also attach `single_part_escape_hints` onto analyze-fallback receipts of route.rust_3d / place.rework_region / route.joint_reroute when unresolved > 0
+      let analyzeEscapeHints: SinglePartEscapeHint[] | undefined;
+      if (
+        (toolId === 'route.rust_3d' || toolId === 'place.rework_region' || toolId === 'route.joint_reroute') &&
+        Array.isArray(out.meta?.unresolved) &&
+        (out.meta!.unresolved as unknown[]).length > 0
+      ) {
+        try {
+          const unresolvedList = (out.meta!.unresolved as Array<{ net?: string; reason?: string }>)
+            .filter((u) => typeof u?.net === 'string' && u.net.trim().length > 0)
+            .map((u) => ({ net: String(u.net), ...(u.reason ? { reason: String(u.reason) } : {}) }));
+          if (unresolvedList.length > 0) {
+            const protection = resolveEffectiveProtection(req.workspaceDir, params);
+            const computed = computeSinglePartEscapeHints(scene, {
+              constraints: req.workspaceDir ? readPcbConstraints(req.workspaceDir) : null,
+              lockedRefs: getLockedRefs(scene, req.workspaceDir),
+              protectedNets: protection.protectedNets,
+              protectedPrimitiveIds: protection.protectedPrimitiveIds,
+              unresolvedNets: unresolvedList,
+              limit: 3,
+            });
+            if (computed.length > 0) analyzeEscapeHints = computed.slice(0, 3);
+          }
+        } catch {
+          /* non-fatal best-effort hints */
+        }
       }
       return {
         ok: true,
@@ -3743,11 +6328,14 @@ return {
         source: 'builtin',
         result_kind: 'analyze',
         analysis: out.analysis,
+        ...report('no_patch'),
         meta: out.meta,
+        ...(analyzeEscapeHints?.length ? { single_part_escape_hints: analyzeEscapeHints } : {}),
         ...(out.previewPngBase64 ? { preview_png_base64: out.previewPngBase64 } : {}),
       };
     } catch (err) {
       toolStore.recordUsage(toolId, false);
+      if (tracked && req.apply === true) report('failed');
       throw err;
     }
   }
@@ -3799,7 +6387,7 @@ return {
     let scene: Scene | null = req.sceneOverride ?? null;
     if (!scene) {
       try {
-        scene = (await args.patchService.captureLiveScene(req.session)).scene;
+        scene = (await args.patchService.captureLiveScene(req.session, { workspaceDir: req.workspaceDir })).scene;
       } catch {
         scene = null;
       }
@@ -3881,12 +6469,15 @@ return {
     getBlock: (workspaceDir: string | undefined, blockId: string) =>
       loadAllBlocks(workspaceDir).find((b) => b.blockId === blockId) ?? null,
     deleteBlocks,
+    physicalPlanAction,
+    blockPlanStatus,
     listStagedPatches,
     loadStagedPatch,
+    reconcileStagedLandingStatus,
     reviewStagedPatch,
     applyStagedPatch,
     buildBlock,
-    packBlocks,
+    packBlocks:controlledPack,
     runTool,
     saveScriptTool,
   };

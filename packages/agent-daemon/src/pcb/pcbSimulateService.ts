@@ -230,6 +230,8 @@ const STACKUP_TABLE: Record<JlcpcbStackupPresetName, StackupParams> = {
 
 const GND_RE = /^(?:[adp]?gnd|ground|gnd[_-]?\d*|vss[a-z0-9_]*)$/i;
 const PWR_RE = /^(?:vbus|vin|vbat|vdd|vcc|vsys|avdd|dvdd|pvdd|vcore|vref|pwr|\+?3v3|\+?5v|\+?12v|\+?24v|3\.3v|5\.0v|v_\d)/i;
+export const HIGH_Z_SENSE_CTRL_RE =
+  /(?:^|_)(?:SENSE|SNS|MON|DET|FB|ADC|DIV|REF|EN|PG|FLT|RST|INT|LPD|FD)(?:$|_)/i;
 const HS_AGGRESSOR_RE = /(?:clk|sck|sclk|mclk|bclk|pwm|sw|switch|mosi|miso|spi|sdio|usb|dp|dm|tx|rx|can|eth|mdc|mdio|rf|ant)/i;
 const VICTIM_RE = /(?:ain|adc|vref|agnd|sens|mic|audio|xtal|osc|xin|xout|rst|reset|nrst|int|irq|sda|scl|i2c|fb|comp)/i;
 const CRYSTAL_REF_RE = /^(?:Y|X|XTAL|OSC)\d+/i;
@@ -244,9 +246,14 @@ function isGndNet(net: string): boolean {
   return GND_RE.test((net ?? '').trim());
 }
 
+export function isHighZSenseControlNet(net: string): boolean {
+  const s = (net ?? '').trim();
+  return Boolean(s) && HIGH_Z_SENSE_CTRL_RE.test(s);
+}
+
 function isPowerNet(net: string): boolean {
   const s = (net ?? '').trim();
-  if (!s || isGndNet(s)) return false;
+  if (!s || isGndNet(s) || isHighZSenseControlNet(s)) return false;
   return PWR_RE.test(s);
 }
 
@@ -544,14 +551,25 @@ export async function runPcbSimulationOnScene(
     viasByNet.set(v.net, arr);
   }
 
-  // Collect power rails
+  // Index pcb-brief.yaml net metadata (`current_ma`, `signal_class`) for accurate PDN load modeling
+  const briefNetByUpper = new Map<string, NonNullable<PcbBrief['nets']>[number]>();
+  for (const bn of brief?.nets ?? []) {
+    if (bn.name?.trim()) briefNetByUpper.set(bn.name.trim().toUpperCase(), bn);
+  }
+
+  // Collect power rails (excluding high-impedance sense/control nets unless explicitly passed in power_loads)
   const powerLoadMap = new Map<string, PowerLoadSpec>();
   for (const pl of opts.power_loads ?? []) {
     if (pl.net?.trim()) powerLoadMap.set(pl.net.trim().toUpperCase(), pl);
   }
   const powerNets = new Set<string>();
   for (const pl of opts.power_loads ?? []) if (pl.net?.trim()) powerNets.add(pl.net.trim());
-  for (const net of tracksByNet.keys()) if (isPowerNet(net)) powerNets.add(net);
+  for (const net of tracksByNet.keys()) {
+    const bn = briefNetByUpper.get(net.toUpperCase());
+    if (isPowerNet(net) || (bn?.signal_class === 'power_rail' && !isHighZSenseControlNet(net))) {
+      powerNets.add(net);
+    }
+  }
   for (const part of scene.parts) {
     for (const pin of part.pins) {
       if (isPowerNet(pin.net)) powerNets.add(pin.net);
@@ -570,8 +588,25 @@ export async function runPcbSimulationOnScene(
       if (netTracks.length === 0) continue;
 
       const userLoad = powerLoadMap.get(net.toUpperCase());
-      const currentA = userLoad?.current_a ?? (/VBUS|VIN|5V|12V|24V|VBAT/i.test(net) ? 0.5 : 0.3);
-      if (!userLoad) {
+      const briefNet = briefNetByUpper.get(net.toUpperCase());
+      const briefCurrentMa =
+        typeof briefNet?.current_ma === 'number' && Number.isFinite(briefNet.current_ma) && briefNet.current_ma > 0
+          ? briefNet.current_ma
+          : undefined;
+      if (!userLoad && isHighZSenseControlNet(net)) {
+        // Never apply default 0.5A/0.3A PDN load assumptions to high-Z sense/control nets (e.g. VBAT_SENSE)
+        continue;
+      }
+      const currentA =
+        userLoad?.current_a ??
+        (briefCurrentMa !== undefined
+          ? r3(briefCurrentMa / 1000)
+          : /VBUS|VIN|5V|12V|24V|VBAT/i.test(net)
+            ? 0.5
+            : 0.3);
+      if (!userLoad && briefCurrentMa !== undefined) {
+        assumptions.push(`电源网 ${net} 按 pcb-brief.yaml 声明电流 ${briefCurrentMa} mA (${currentA} A) 执行压降与温升筛查`);
+      } else if (!userLoad) {
         assumptions.push(`电源网 ${net} 未指定负载电流，按默认名义电流 ${currentA} A 执行压降与温升筛查`);
         missingEvidence.add(`power_load_current:${net}`);
       }

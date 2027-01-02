@@ -5,6 +5,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { readModuleArtifactSummary, readPlanFiles, savePlanFiles, setPlanTaskStatus, submitModuleArtifact, syncModuleBlueprint, type ModuleBlueprintSyncPatch } from '../../tools/workflowService.js';
+import {
+  applyPinSwapToBlueprints,
+  applyPinSwapToLiveSchematic,
+  listPinSwapEcoProposals,
+  loadPinSwapEcoProposal,
+  verifyPinSwapOnPcbScene,
+} from '../../pcb/pinSwapEco.js';
+import { capturePcbSceneReadOnly } from '../../pcb/layoutService.js';
 import { getPartsMemoryService } from '../../tools/partsMemoryService.js';
 import { getLessonSkillStore } from '../../tools/lessonSkillStore.js';
 
@@ -125,6 +133,155 @@ export async function handleWorkflowMemoryRoutes(
       return true;
     }
 
+    if (urlPath === '/api/workflow/eco/pin-swap' && req.method === 'POST') {
+      try {
+        const body = await readJsonBody();
+        const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'list';
+        const callerRoleHeader = String(req.headers['x-eda-agent-role'] ?? body.role ?? '')
+          .trim()
+          .toLowerCase();
+        if (
+          (action === 'apply_blueprint' || action === 'apply_schematic') &&
+          callerRoleHeader.startsWith('pcb_')
+        ) {
+          sendJson(403, {
+            ok: false,
+            code: 'pcb_cannot_mutate_schematic_eco',
+            error: `角色 ${callerRoleHeader} 属于 PCB 侧，严禁直接执行 ${action} 修改原理图蓝图或原理图画布！请调用 subsession(action="request_sch_eco", eco_id="<eco_id>") 将 ECO 工单提交给 SCH 编排统一同步 circuit.yaml 并唤醒原本负责该模块的脚本返工，待其回调唤醒后再调 eda_eco_pin_swap(action="sync_to_pcb") 官方导入同步。`,
+          });
+          return true;
+        }
+        if (action === 'apply_schematic' && callerRoleHeader === 'orchestrator') {
+          sendJson(403, {
+            ok: false,
+            code: 'orchestrator_must_delegate_schematic_rework',
+            error:
+              'SCH 编排主脑只负责同步 circuit.yaml 蓝图与派工，严禁直接写原理图画布！请先执行 apply_blueprint，再按 ECO 工单中列出的原脚本会话 ID 调用 subsession(action="message", session_id=...)（或 rework=true 重新派发 script）由原本负责的脚本完成原理图改线与页级验收。',
+          });
+          return true;
+        }
+        const allowedRoles =
+          action === 'list' || action === 'inspect' || action === 'verify_pcb'
+            ? ['pcb_floorplan', 'pcb_layout', 'pcb_review', 'orchestrator', 'script', 'audit', 'general']
+            : action === 'sync_to_pcb'
+              ? ['pcb_floorplan', 'general']
+              : action === 'apply_blueprint'
+                ? ['orchestrator', 'audit', 'general']
+                : ['script', 'audit', 'general'];
+        const rbac = reqCtx.enforceAgentRbac({ allowedRoles, body });
+        if (!rbac.ok) return true;
+
+        const cwd =
+          typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : options.workspaceDir;
+        if (action === 'list') {
+          const proposals = listPinSwapEcoProposals(cwd);
+          sendJson(200, { ok: true, count: proposals.length, proposals });
+          return true;
+        }
+
+        const ecoId = typeof body.eco_id === 'string' ? body.eco_id.trim() : '';
+        if (!ecoId) {
+          sendJson(400, { ok: false, error: `action="${action}" 必须提供 eco_id` });
+          return true;
+        }
+        const eco = loadPinSwapEcoProposal(cwd, ecoId);
+        if (!eco) {
+          sendJson(404, { ok: false, error: `未找到 Pin-Swap ECO 提案：${ecoId}` });
+          return true;
+        }
+
+        if (action === 'inspect') {
+          sendJson(200, { ok: true, proposal: eco });
+          return true;
+        }
+
+        if (action === 'apply_blueprint') {
+          const res = await applyPinSwapToBlueprints(cwd, eco);
+          sendJson(res.ok ? 200 : 400, {
+            ok: res.ok,
+            eco_id: res.eco.ecoId,
+            status: res.eco.status,
+            applied_tasks: res.appliedTasks,
+            ...(res.error ? { error: res.error } : {}),
+            ...(res.eco.schHandoffBrief ? { sch_handoff_brief: res.eco.schHandoffBrief } : {}),
+          });
+          return true;
+        }
+
+        if (action === 'apply_schematic') {
+          const targetPage =
+            typeof body.target_page === 'string' && body.target_page.trim()
+              ? body.target_page.trim()
+              : undefined;
+          const dryRun = body.dry_run === true;
+          const res = await reqCtx.withReqCanvasLock(
+            () => applyPinSwapToLiveSchematic(serverCtx.bridge, cwd, eco, { targetPage, dryRun }),
+            { operation: `eco_pin_swap_${ecoId}` },
+          );
+          sendJson(res.ok ? 200 : 400, {
+            ok: res.ok,
+            eco_id: res.eco.ecoId,
+            status: res.eco.status,
+            dry_run: res.dryRun,
+            swapped_wires: res.swappedWires,
+            swapped_flags_ports: res.swappedFlagsPorts,
+            blocked_pins: res.blockedPins,
+            ...(res.schHandoffBrief ? { sch_handoff_brief: res.schHandoffBrief } : {}),
+            ...(res.error ? { error: res.error } : {}),
+          });
+          return true;
+        }
+
+        if (action === 'sync_to_pcb' || action === 'verify_pcb') {
+          const requestedSession =
+            typeof body.session === 'string' && body.session.trim() ? body.session.trim() : undefined;
+          let importResult: unknown;
+          if (action === 'sync_to_pcb') {
+            importResult = await serverCtx.pcbPatchService.runNativeOp({
+              op: {
+                action: 'import_changes',
+                ...(typeof body.schematic_uuid === 'string' && body.schematic_uuid.trim()
+                  ? { schematicUuid: body.schematic_uuid.trim() }
+                  : {}),
+                force: body.force !== false,
+              },
+              workspaceDir: cwd,
+              session: requestedSession,
+            });
+          }
+          const snap = await capturePcbSceneReadOnly(
+            options.pcbCliOverride ?? serverCtx.bridge,
+            serverCtx.withCanvasLock,
+            requestedSession,
+            cwd,
+          );
+          const verified = verifyPinSwapOnPcbScene(snap.scene, cwd, eco);
+          sendJson(verified.ok ? 200 : 400, {
+            ok: verified.ok,
+            eco_id: verified.eco.ecoId,
+            status: verified.eco.status,
+            matched_pins: verified.matchedPins,
+            total_pins: eco.pinRemaps.length,
+            mismatches: verified.mismatches,
+            ...(importResult !== undefined ? { import_result: importResult } : {}),
+            ...(verified.ok
+              ? { note: 'PCB 实板网表已全部对齐 ECO 换脚目标，可重建相关模块拼块或继续布线。' }
+              : { error: `尚有 ${verified.mismatches.length} 根引脚在 PCB 实板上未更新（请先确认原理图已保存并同步至 PCB）` }),
+          });
+          return true;
+        }
+
+        sendJson(400, {
+          ok: false,
+          error: `不支持的 action="${action}"（允许：list / inspect / apply_blueprint / apply_schematic / sync_to_pcb / verify_pcb）`,
+        });
+      } catch (err) {
+        const status = err instanceof InvalidJsonBodyError || err instanceof SyntaxError ? 400 : 500;
+        sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
     if (urlPath === '/api/workflow/artifact' && req.method === 'POST') {
       try {
         const body = await readJsonBody();
@@ -153,6 +310,15 @@ export async function handleWorkflowMemoryRoutes(
               ? body.verdict
               : undefined,
           summary: typeof body.summary === 'string' ? body.summary : '',
+          ...(body.script_status === 'blocked' || body.script_status === 'completed'
+            ? { script_status: body.script_status }
+            : {}),
+          ...(typeof body.blocker_kind === 'string' && body.blocker_kind.trim()
+            ? { blocker_kind: body.blocker_kind.trim() }
+            : {}),
+          ...(typeof body.suggested_fix === 'string' && body.suggested_fix.trim()
+            ? { suggested_fix: body.suggested_fix.trim() }
+            : {}),
           write_mode: body.write_mode === 'append' ? 'append' : 'replace',
           finalize: body.finalize !== false,
           ...(body.verification_checks &&

@@ -1536,6 +1536,9 @@ export async function submitModuleArtifact(
     target_page?: string;
     verdict?: 'pass' | 'pass_with_warnings' | 'fail';
     summary?: string;
+    script_status?: 'completed' | 'blocked';
+    blocker_kind?: string;
+    suggested_fix?: string;
     write_mode?: ArtifactWriteMode;
     finalize?: boolean;
     verification_checks?: Partial<VerificationReceiptChecks>;
@@ -1551,6 +1554,7 @@ export async function submitModuleArtifact(
 ): Promise<{
   ok: boolean;
   finalized?: boolean;
+  blocked?: boolean;
   task_id: string;
   status?: string;
   verdict?: 'pass' | 'pass_with_warnings' | 'fail';
@@ -2073,6 +2077,45 @@ export async function submitModuleArtifact(
 
   if (input.role === 'script') {
     const incomingText = (input.design_md && input.design_md.trim() ? input.design_md : summaryText).trim();
+    if (input.script_status === 'blocked') {
+      const blockerKind = (input.blocker_kind ?? '').trim();
+      const suggestedFix = (input.suggested_fix ?? '').trim();
+      if (!incomingText && !suggestedFix) {
+        return {
+          ok: false,
+          finalized: false,
+          blocked: false,
+          task_id: safeId,
+          error: '脚本上报施工阻塞（status="blocked"）时必须提供 summary / design_md 说明具体冲突与证据',
+        };
+      }
+      const lines = [
+        `\n\n## 施工阻塞上报（待主会话修正 · ${new Date().toISOString().slice(0, 19).replace('T', ' ')}）`,
+        '',
+        ...(blockerKind ? [`- **阻塞类别**: \`${blockerKind}\``] : []),
+        ...(incomingText ? [`- **阻塞详情**: ${incomingText}`] : []),
+        ...(suggestedFix ? [`- **建议修法**: ${suggestedFix}`] : []),
+        '',
+      ];
+      const existing = await readTextIfExists(designPath);
+      if (existing.trim()) {
+        await fs.writeFile(designPath, existing.trimEnd() + lines.join('\n'), 'utf8');
+      } else {
+        await fs.writeFile(designPath, `# ${safeId} 施工记录${lines.join('\n')}`, 'utf8');
+      }
+      // Deliberately keep plan.yaml task status at its current state (e.g. 'scripting'), never 'completed'.
+      return {
+        ok: true,
+        finalized: false,
+        blocked: true,
+        task_id: safeId,
+        status: 'blocked',
+        verdict: 'fail',
+        design_md_path: designPath.replace(/\\/g, '/'),
+        note: '施工阻塞已记录到 design.md（未标记 completed），正在自动唤醒主会话（编排）裁决修正。',
+      };
+    }
+
     if (!finalize) {
       if (!incomingText) {
         return {

@@ -2,6 +2,7 @@ import type { BuiltinPcbToolDef } from '../../tools/toolLibraryStore.js';
 import type { MacroPriorSummary } from '../blockMacroPacker.js';
 import { PLANAR_COIL_SANDBOX_RECIPE_JS } from '../coilGenerator.js';
 import type { PlacedModuleBlock } from '../moduleBlock.js';
+import type { PackGuard } from './packConnectivity.js';
 import type { PcbPatch, validatePcbPatchOffline } from '../pcbPatch.js';
 
 export const PCB_BLOCKS_DIR_REL = '.eda-agent/pcb-blocks';
@@ -20,11 +21,13 @@ export interface StagedPcbPatchRecord {
   status: 'pending_review' | 'applying' | 'unconfirmed' | 'applied' | 'superseded';
   applied_checkpoint_id?: string;
   scene_stamp?: string;
+  allow_global_regression?: boolean;
   validation_ok: boolean;
   validation_errors: string[];
   patch_summary: ReturnType<typeof validatePcbPatchOffline>['summary'];
   patch: PcbPatch;
   placed_blocks?: PlacedModuleBlock[];
+  pack_guard?: PackGuard;
   macro_prior?: MacroPriorSummary;
   rework_scope?: {
     allowed_refs: string[];
@@ -240,6 +243,36 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
     ],
   },
   {
+    tool_id: 'block.ic_bus_bank',
+    kind: 'block',
+    category: 'block_synth',
+    title: '多 IC 逻辑阵列 / 总线级联成块器（走廊感知 + 质心排布 + 阻容离街）',
+    summary:
+      '专为 ≥3 颗多脚 IC 组成的计数器/译码器/驱动器/存储阵模块设计：按信号流分层与 3 轮 1D 质心列排序消除排间大 X 飞线交叉，逐颗优选 0°/180° 引脚朝向，按排间总线带宽自动预留 3.5~10 mm 纯空行间布线街道，并将退耦电容/上拉电阻强制放于 IC 左右端头（或双面板背面）严禁堵占引脚前方的水平总线跑道',
+    tags: ['block', 'bus_bank', 'logic', 'array', 'routing_street', 'barycenter', 'sop', 'non_rect'],
+    builtin_key: 'block.ic_bus_bank',
+    params_schema: {
+      type: 'object',
+      required: ['block_id', 'refs'],
+      properties: {
+        block_id: { type: 'string', description: '模块 ID，如 T3-counter-bank' },
+        refs: { type: 'array', items: { type: 'string' }, description: '块内全部 IC 与配套阻容位号' },
+        rows: { type: 'number', description: '可选：强制排数（省略自动按 IC 数量选均衡排数）' },
+        cols: { type: 'number', description: '可选：强制每排列数' },
+        row_street_mm: { type: 'number', description: '可选：显式指定行间布线走廊净宽 mm（省略则按排间总线数自动计算 3.5~10 mm）' },
+        col_gap_mm: { type: 'number', description: '可选：同排 IC 单元格列间距 mm，默认 1.4' },
+        ic_rotation_deg: { type: 'number', enum: [0, 90, 180, 270], description: '可选：强制统一 IC 朝向角' },
+        port_side_hints: {
+          type: 'object',
+          description: '可选：上下游模块端口方位提示 { north?: string[], south?: string[] }（支持末尾通配 *）',
+        },
+        allow_bottom_flip: { type: 'boolean', description: '双面板时额外产出背面退耦变体' },
+        edge_preference: { type: 'string', enum: ['N', 'S', 'E', 'W'] },
+      },
+    },
+    returns_spec: 'ModuleBlock（含自动行间布线走廊、离街退耦、多排/单排及可选背面退耦变体）',
+  },
+  {
     tool_id: 'block.passive_array',
     kind: 'block',
     category: 'block_synth',
@@ -370,7 +403,12 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
       type: 'object',
       required: ['nets'],
       properties: {
-        nets: { type: 'array', items: { type: 'string' }, description: '待布线网络名列表' },
+        nets: { type: 'array', items: { type: 'string' }, description: '待布线网络名列表（自动按 P0→P5 电气优先级与 pcb-brief.yaml 排序；P0/P1 进入 Rust ≥100 保护通道）' },
+        priority_nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：显式置顶的最高优先级网络列表（顺序即优先序，直接进入 Rust priority≥150 保护通道，如 ["NFC_ANT","NFC_AC0","NFC_AC1"]）',
+        },
         layers: {
           type: 'array',
           items: { type: 'number' },
@@ -427,7 +465,7 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
       },
     },
     returns_spec:
-      'PcbPatch（addTracks + addVias，已自动执行拐角平滑）、already_routed_nets 已连通跳过清单、net_widths_mm / net_clearances_mm / net_vias_mm 生效规格、unresolved 未布通明细及 routing_hints 调宽/铺铜建议',
+      'PcbPatch（addTracks + addVias，已自动执行拐角平滑）、already_routed_nets 已连通跳过清单、routing_priority_plan（P0→P5 多实例分组布线优先级队列）、net_widths_mm / net_clearances_mm / net_vias_mm 生效规格、unresolved 未布通明细及 routing_hints 调宽/铺铜建议',
   },
   {
     tool_id: 'via.resize',
@@ -544,6 +582,7 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
       type: 'object',
       required: ['nets'],
       properties: {
+        allow_global_regression: { type: 'boolean', description: '仅在明确需要分步拆线且已有恢复计划时允许临时增加整板非地未通数。默认拦截，优先联合重布。' },
         nets: {
           type: 'array',
           items: { type: 'string' },
@@ -1245,10 +1284,13 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
         net_widths_mm: { type: 'object', description: '可选：按网络名覆写线宽 mm' },
         net_clearances_mm: { type: 'object', description: '可选：按网络名覆写间距 mm' },
         corner_style: { type: 'string', enum: ['chamfer45', 'bezier', 'none'], description: '走线平滑风格，默认 chamfer45' },
+        render_layer: {
+          description: '可选：预览图渲染层筛选（省略时默认按实际铜层严格分栏渲染 TOP/INNER1/INNER2/BOTTOM；传 1/2/15..20 或 "top"/"bottom"/"inner1".."inner6" 可单独高清渲染指定铜层）',
+        },
         timeout_ms: { type: 'number', description: '重布超时 ms，默认 35000' },
       },
     },
-    returns_spec: 'staged_id + triage_status(solved|partial|boundary_blocked|physically_infeasible) + before/after未通数 + blocking_outside_nets[] + 局部高清预览 PNG',
+    returns_spec: 'staged_id + triage_status(geometry_only|solved|partial|boundary_blocked|physically_infeasible) + before/after未通数 + blocking_outside_nets[] + 局部高清预览 PNG',
     examples: [
       {
         title: '沙盘推演 U1 热区：大胆裁剪旧线 + 外推紧贴阻容 + 自动合法化 + 联合重布',
@@ -1290,6 +1332,17 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
     returns_spec: 'improved、ripped_blocking_nets[]、before/after未通数、regressed_blocking_nets[]、hotspots_mm[] 与 recommended_rework_refs[]',
   },
   {
+    tool_id: 'analyze.routing_global',
+    kind: 'analyze',
+    category: 'analysis',
+    title: '整板布线进度、历史最佳与布局替代方案',
+    summary: '读取整板非地未通估算、最近官方飞线和 DRC、停滞轮数、可疏散器件与模块旋转收益。只读，不推进轮次。',
+    tags: ['analyze', 'routing', 'global', 'history', '全局', '停滞', '拓扑'],
+    builtin_key: 'analyze.routing_global',
+    params_schema: { type: 'object', properties: {} },
+    returns_spec: 'routing_global 全局摘要，analysis.recent 最近实板尝试记录',
+  },
+  {
     tool_id: 'analyze.congestion_probe',
     kind: 'analyze',
     category: 'analysis',
@@ -1309,6 +1362,455 @@ export const BUILTIN_PCB_TOOLS: BuiltinPcbToolDef[] = [
       },
     },
     returns_spec: 'rescue_state、routed/total、unresolved_nets[]、hotspots_mm[]、nudge_proposals_mm[]、recommended_rework_refs[] 与 recommendation',
+  },
+  // ---- Deterministic CAD Drafting Rulers & Declarative Surgical Editor ----
+  {
+    tool_id: 'place.relative',
+    kind: 'patch',
+    category: 'block_pack',
+    title: '确定性相对锚点紧贴摆件尺子（零隐藏挪件 + OBB / 安装孔 1.3mm 禁布核验）',
+    summary:
+      '相对指定 anchor_ref（或 anchor_bbox_mm）沿 N/S/E/W 方向按精确间距（默认 0.35mm）与 start/center/end 对齐顺排 refs[]，通过 BoardObstacleIndex 核验旋转 OBB、板边与安装孔 +1.3mm 禁布区，冲突如实上报绝不乱挪其他件；pcb_layout 仅限 apply=false 沙箱推演',
+    tags: ['place', 'relative', 'ruler', 'obb', 'align', 'spacing', 'mounting_hole', '相对摆件', '尺子'],
+    builtin_key: 'place.relative',
+    params_schema: {
+      type: 'object',
+      required: ['refs'],
+      properties: {
+        anchor_ref: { type: 'string', description: '锚点器件位号（与 anchor_bbox_mm 二选一）' },
+        anchor_bbox_mm: { type: 'array', items: { type: 'number' }, description: '显式锚点框 [minX, minY, maxX, maxY]（mm）' },
+        refs: { type: 'array', items: { type: 'string' }, description: '待顺排器件位号列表（也可传 { ref, rotation_deg }）' },
+        side: { type: 'string', enum: ['N', 'S', 'E', 'W'], description: '贴靠锚点的方位，默认 E' },
+        align: { type: 'string', enum: ['start', 'center', 'end'], description: '沿垂直轴对齐方式，默认 center' },
+        rotation_deg: { type: 'number', description: '可选：统一旋转角度（度）' },
+        board_side: { type: 'string', enum: ['top', 'bottom'], description: '可选：目标贴装面，省略跟随锚点面' },
+        spacing_mm: { type: 'number', description: '首件距锚点净距 mm，默认 0.35' },
+        chain_gap_mm: { type: 'number', description: '相邻串联件净距 mm，默认同 spacing_mm' },
+        measure_layer: { type: 'string', enum: ['body', 'silk', 'pad'], description: '外框测量基准层，默认 body' },
+        clearance_mm: { type: 'number', description: '碰撞校验最小件间距 mm，默认 0.25' },
+        hole_keepout_mm: { type: 'number', description: '安装孔螺帽禁布环半径 mm，默认 1.3' },
+      },
+    },
+    returns_spec: 'PcbPatch（moveParts[]）+ items[] 坐标明细 + conflicts[] 精确碰撞清单',
+  },
+  {
+    tool_id: 'place.array',
+    kind: 'patch',
+    category: 'block_pack',
+    title: 'IPC-7351 阻容阵列 + 28mil 过孔街道尺子（零自动挪件）',
+    summary:
+      '按显式 origin_mm、side、rotation_deg、cols 展开精确多行阻容阵列，强制 body_gap_mm >= 0.25（默认 0.36）与默认 0.72mm (28mil) 行间过孔街道，经 BoardObstacleIndex 核验板障与安装孔禁布环；pcb_layout 仅限 apply=false 沙箱推演',
+    tags: ['place', 'array', 'ruler', 'ipc7351', 'via_street', 'passive', '阵列', '过孔街道', '尺子'],
+    builtin_key: 'place.array',
+    params_schema: {
+      type: 'object',
+      required: ['refs', 'origin_mm'],
+      properties: {
+        refs: { type: 'array', items: { type: 'string' }, description: '有序器件位号列表（或 { ref, rotation_deg }）' },
+        origin_mm: { type: 'array', items: { type: 'number' }, description: '阵列第 0 行第 0 列中心坐标 [x_mm, y_mm]' },
+        side: { type: 'string', enum: ['top', 'bottom'], description: '贴装面，默认 top' },
+        rotation_deg: { type: 'number', description: '默认旋转角度（度），默认 0' },
+        cols: { type: 'number', description: '每行列数（默认全部放 1 行）' },
+        body_gap_mm: { type: 'number', description: '同行列间件距 mm，默认 0.36（底线 >= 0.25）' },
+        row_gap_mm: { type: 'number', description: '行间过孔街道净距 mm，默认 0.72（28mil，放 0.6/0.3mm 过孔防焊盘死锁）' },
+        col_dir: { type: 'string', enum: ['+x', '-x'], description: '列递增方向，默认 +x' },
+        row_dir: { type: 'string', enum: ['+y', '-y'], description: '行递增方向，默认 +y' },
+        clearance_mm: { type: 'number', description: '碰撞校验最小件间距 mm，默认 0.25' },
+        hole_keepout_mm: { type: 'number', description: '安装孔螺帽禁布环 mm，默认 1.3' },
+      },
+    },
+    returns_spec: 'PcbPatch（moveParts[]）+ items[] + conflicts[] + via_street_ready 摘要',
+  },
+  {
+    tool_id: 'route.qfn_escape',
+    kind: 'patch',
+    category: 'routing',
+    title: '细间距 QFN / UDFN / TSSOP 奇偶双排错位逃逸尺子（自适应颈缩 + 45° 外扇）',
+    summary:
+      '专为 0.5mm/0.4mm 细间距 IC（如 U4/U5/U1）开路：自动按 N/S/E/W 四边排序周边 SMD 焊盘，偶数脚近排、奇数脚远排错位打孔，线宽自动自适应 min(netWidth, padWidth)，可选 45° 外向错位扇出，全程经 BoardObstacleIndex 与阻焊坝核验，放不下的脚列进 blocked[] 绝不撞焊盘',
+    tags: ['route', 'qfn', 'udfn', 'escape', 'fanout', 'fine_pitch', 'ruler', '细间距', '双排逃逸', '尺子'],
+    builtin_key: 'route.qfn_escape',
+    params_schema: {
+      type: 'object',
+      required: ['refs'],
+      properties: {
+        refs: { type: 'array', items: { type: 'string' }, description: '目标 IC 位号列表（如 ["U4", "U5"]）' },
+        nets: { type: 'array', items: { type: 'string' }, description: '可选：仅扇出指定网络集合' },
+        exclude_nets: { type: 'array', items: { type: 'string' }, description: '可选：跳过的网络列表' },
+        edges: { type: 'array', items: { type: 'string', enum: ['N', 'S', 'E', 'W'] }, description: '可选：限定扇出边' },
+        near_offset_mm: { type: 'number', description: '偶数脚近排过孔中心偏移 mm，默认 0.66' },
+        far_offset_mm: { type: 'number', description: '奇数脚远排过孔中心偏移 mm，默认 1.17' },
+        stub_width_mm: { type: 'number', description: '可选：出线颈宽 mm（省略自动取 min(netWidth, padWidth)）' },
+        via_diameter_mm: { type: 'number', description: '过孔外径 mm（省略读约束默认）' },
+        via_hole_mm: { type: 'number', description: '过孔钻孔内径 mm（省略读约束默认）' },
+        clearance_mm: { type: 'number', description: '安全间距 mm，默认 0.15' },
+        splay_45: { type: 'boolean', description: '直出受阻时是否启用 45° 外向扇出，默认 true' },
+        enforce_solder_dam: { type: 'boolean', description: '是否强制阻焊坝净距校验，默认 true' },
+      },
+    },
+    returns_spec: 'PcbPatch（addVias + addTracks）+ placed[] + blocked[] + summary',
+  },
+  {
+    tool_id: 'analyze.via_pockets',
+    kind: 'analyze',
+    category: 'analysis',
+    title: '确定性空闲过孔口袋扫描器（单孔 + 差分双孔 · 纯只读）',
+    summary:
+      '零寻路空间格点扫描，毫秒级返回指定区域或锚点周边所有经 BoardObstacleIndex 实证合法的单过孔坐标与配对差分双过孔坐标（满足铜距、孔壁距、板边、槽孔与阻焊坝），直接喂给 route.edit_explicit 精准打孔',
+    tags: ['analyze', 'via', 'pockets', 'diff_pair', 'readonly', 'ruler', '过孔口袋', '空位扫描'],
+    builtin_key: 'analyze.via_pockets',
+    params_schema: {
+      type: 'object',
+      properties: {
+        bbox_mm: { type: 'array', items: { type: 'number' }, description: '扫描范围 [minX, minY, maxX, maxY]（mm）' },
+        near_mm: { type: 'array', items: { type: 'number' }, description: '可选：锚点 [x, y]（mm），结果按距锚点由近到远排序' },
+        radius_mm: { type: 'number', description: '传 near_mm 且省 bbox_mm 时的扫描半径 mm，默认 5.0' },
+        net: { type: 'string', description: '可选：目标过孔网络名（自动跳过同网铜皮）' },
+        layers: { type: 'array', items: { type: 'number' }, description: '可选：校验铜层列表' },
+        via_diameter_mm: { type: 'number', description: '过孔外径 mm' },
+        via_hole_mm: { type: 'number', description: '过孔孔径 mm' },
+        clearance_mm: { type: 'number', description: '最小铜距 mm，默认 0.15' },
+        stride_mm: { type: 'number', description: '格点扫描步长 mm，默认 0.25' },
+        find_pairs: { type: 'boolean', description: '是否同时搜索差分对双过孔口袋，默认 false' },
+        pair_pitch_mm: { type: 'number', description: '可选：差分对双孔目标中心距 mm' },
+        limit: { type: 'number', description: '最大返回条数，默认 50' },
+      },
+    },
+    returns_spec: '{ single_pockets[], paired_pockets[], bbox_mm, rules, summary }',
+  },
+  {
+    tool_id: 'route.power_fanout',
+    kind: 'patch',
+    category: 'routing',
+    title: '去耦电容 / 电源 / 地焊盘短颈罗盘打孔扇出尺子',
+    summary:
+      '沿显式罗盘方向（auto_clear 或 N/S/E/W/NE/NW/SE/SW）为指定 refs[] 或 pads[]（如 ["C21.2","C23.2"]）拉短颈并落盘外过孔，经 BoardObstacleIndex 与同批碰撞校验，受阻焊盘清晰列进 blocked[]',
+    tags: ['route', 'power', 'gnd', 'decoupling', 'fanout', 'via', 'ruler', '电源扇出', '去耦打孔'],
+    builtin_key: 'route.power_fanout',
+    params_schema: {
+      type: 'object',
+      properties: {
+        refs: { type: 'array', items: { type: 'string' }, description: '目标器件位号列表（自动选择其电源/地焊盘）' },
+        pads: { type: 'array', description: '目标焊盘列表，如 ["C21.2", "C23.2"] 或 { ref, pin, direction?, offset_mm? }' },
+        nets: { type: 'array', items: { type: 'string' }, description: '可选：按网络过滤目标焊盘' },
+        direction: {
+          type: 'string',
+          enum: ['auto_clear', 'N', 'S', 'E', 'W', 'NE', 'NW', 'SE', 'SW'],
+          description: '出线打孔方向，默认 auto_clear（优先正交四向且取最大安全余量）',
+        },
+        offset_mm: { type: 'number', description: '焊盘中心到过孔中心距离 mm（省略自动按焊盘+过孔+阻焊坝计算）' },
+        stub_width_mm: { type: 'number', description: '短颈线宽 mm' },
+        via_diameter_mm: { type: 'number', description: '过孔外径 mm' },
+        via_hole_mm: { type: 'number', description: '过孔孔径 mm' },
+        clearance_mm: { type: 'number', description: '安全间距 mm，默认 0.15' },
+      },
+    },
+    returns_spec: 'PcbPatch（addVias + addTracks）+ placed[] + blocked[] + summary',
+  },
+  {
+    tool_id: 'analyze.bundle_inspect',
+    kind: 'analyze',
+    category: 'analysis',
+    title: '多网 / 差分总线规划眼（自然无交叉线序 + 障碍清单 + 5mm 网格高清图 · 纯只读）',
+    summary:
+      '只读分析一组总线网络或差分对的源/宿端焊盘排布，计算自然无交叉线序（recommended_net_order 与 natural_crossing_count）、通道内障碍明细，并可选渲染带 5mm 坐标网格与 REF.PIN 标注的规划预览图 PNG',
+    tags: ['analyze', 'bundle', 'bus', 'diff_pair', 'order', 'crossing', 'png', 'readonly', '总线规划'],
+    builtin_key: 'analyze.bundle_inspect',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: { type: 'array', items: { type: 'string' }, description: '待分析总线网络名列表' },
+        pairs: { type: 'array', description: '可选：差分对列表 [[p_net, n_net], ...]' },
+        layer: { type: 'number', description: '可选：限定检视铜层（1=Top, 2=Bottom, 15..20=Inner1..Inner6）' },
+        render_layer: { description: '可选：与 layer 等价，支持传数字(1/2/15..20)或层名("top"/"bottom"/"inner1".."inner6")单独渲染该层' },
+        bbox_mm: { type: 'array', items: { type: 'number' }, description: '可选：显式检视范围 [minX, minY, maxX, maxY]' },
+        margin_mm: { type: 'number', description: '自动包络外扩边距 mm，默认 4.0' },
+        render_png: { type: 'boolean', description: '是否渲染带 5mm 网格 + REF.PIN 标注的规划图 PNG，默认 false' },
+        grid_step_mm: { type: 'number', description: 'PNG 坐标网格步距 mm，默认 5.0' },
+      },
+    },
+    returns_spec: '{ recommended_net_order, natural_crossing_count, recommended_pair_order, obstacles_summary } + 可选 preview_png_base64',
+  },
+  {
+    tool_id: 'analyze.part_escape_hints',
+    kind: 'analyze',
+    category: 'analysis',
+    title: '单件微调逃逸提示器（2脚阻容旋转 / P1-P3 空位口袋 + 局部 ±5mm 高亮图 · 纯只读）',
+    summary:
+      '扫描未通网端点/瓶颈周边 3.5mm 内的未锁定 2 脚贴片阻容（R/C/L），自动评估原地 0°/90°/180°/270° 旋转消交叉与 ±5mm 周边 P1/P2/P3 无碰撞空位口袋（按同网焊盘/过孔/地铜亲和度排序），并默认渲染局部 ±5mm 高清 PNG（黄圈标出推荐微调件 + 绿虚线框标出 P1/P2/P3 空位与 REF.PIN 标签）',
+    tags: [
+      'analyze',
+      'escape',
+      'hints',
+      'pocket',
+      'passive',
+      'rotate',
+      'slide',
+      'c21',
+      'readonly',
+      'png',
+      '单件微调',
+      '空位口袋',
+      '旋转消交叉',
+    ],
+    builtin_key: 'analyze.part_escape_hints',
+    params_schema: {
+      type: 'object',
+      properties: {
+        refs: { type: 'array', items: { type: 'string' }, description: '可选：限定评估的 2 脚阻容位号列表（如 ["C21", "C23"]）' },
+        nets: { type: 'array', items: { type: 'string' }, description: '可选：目标未通网络名列表（省略则自动探测当前未通非地网）' },
+        radius_mm: { type: 'number', description: '搜索空位口袋半径 mm，默认 5.0' },
+        max_parts: { type: 'number', description: '最多返回建议件数，默认 3' },
+        render_png: { type: 'boolean', description: '是否渲染带黄圈 + 绿虚线 P1/P2/P3 口袋的高清局部 PNG，默认 true' },
+        render_layer: { description: '可选：单层渲染筛选（1/2/15..20 或 "top"/"bottom"/"inner1".."inner6"）；省略时全部铜层按各层色带区分渲染' },
+      },
+    },
+    returns_spec: '{ hints: SinglePartEscapeHint[], target_nets[], summary } + 默认局部 ±5mm preview_png_base64',
+  },
+  {
+    tool_id: 'analyze.render_layer',
+    kind: 'analyze',
+    category: 'analysis',
+    title: '多层铜皮分栏 / 单层独立高清渲染器（Top / Inner1..6 / Bottom · 纯只读）',
+    summary:
+      '默认按叠层顺序严格分栏渲染全板或局部视口内的全部启用铜层（Top L1 / Inner1 L15 / Inner2 L16 / Bottom L2，2×2 四宫格零串层），也支持传入 render_layer（如 15 / "inner1" / 16 / "bottom"）单独高清渲染任意单层铜皮、过孔、铺铜与指定焦点网络/器件',
+    tags: [
+      'analyze',
+      'render',
+      'layer',
+      'inner',
+      'inner1',
+      'inner2',
+      'split',
+      'png',
+      'visual',
+      'readonly',
+      '分栏渲染',
+      '单层渲染',
+      '内层渲染',
+    ],
+    builtin_key: 'analyze.render_layer',
+    params_schema: {
+      type: 'object',
+      properties: {
+        render_layer: {
+          description: '可选：单独渲染某一层（1=Top, 2=Bottom, 15..20=Inner1..Inner6，或 "top"/"bottom"/"inner1".."inner6"）；省略时默认分栏渲染所有铜层',
+        },
+        layers: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '可选：自定义分栏对比的铜层列表（如 [15, 16] 仅并排对比内层一/二）',
+        },
+        bbox_mm: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '可选：视口裁剪范围 [minX_mm, minY_mm, maxX_mm, maxY_mm]',
+        },
+        refs: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：聚焦器件位号列表（自动框选周边视口并高亮）',
+        },
+        nets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：聚焦高亮网络名列表（其他网络淡灰，焦点网络带编号胶囊）',
+        },
+        include_pours: {
+          type: 'boolean',
+          description: '是否在所属铜层淡色显示铺铜区域，默认 true',
+        },
+      },
+    },
+    returns_spec: '{ rendered_layers, render_mode, track_counts_by_layer, viewport_mm } + 分栏或单层高清 preview_png_base64',
+    examples: [
+      { title: '默认四层分栏检查 U34/R34 周边', params: { refs: ['U34', 'R34'] } },
+      { title: '单独高清渲染内层 Inner1 (L15)', params: { render_layer: 15, refs: ['U34', 'R34'] } },
+    ],
+  },
+  {
+    tool_id: 'analyze.pin_swap_candidates',
+    kind: 'analyze',
+    category: 'analysis',
+    title: '等价引脚 / 排阻通道 0 交叉换脚分析与 ECO 提案（PCB↔SCH · 纯只读）',
+    summary:
+      '自动识别隔离型等值排阻（如 RN6..RN16 4联独立排阻 1-8/2-7/3-6/4-5，同 BOM 同阻值支持跨排阻重分配）及可选无极性 2 脚阻容，基于真实焊盘坐标求解最小交叉重映射表并严格验证电路图 100% 同构、BOM 零变更；支持针对 Stage-1 局部块（传 block_id）或实板分析，并自动落盘 eco_id 供 eda_eco_pin_swap 执行蓝图/原理图/PCB 同步闭环',
+    tags: [
+      'analyze',
+      'pin_swap',
+      'eco',
+      'resistor_array',
+      'rn',
+      'crossing',
+      'back_annotation',
+      'readonly',
+      '排阻换脚',
+      '等价引脚',
+      '零交叉',
+    ],
+    builtin_key: 'analyze.pin_swap_candidates',
+    params_schema: {
+      type: 'object',
+      properties: {
+        block_id: {
+          type: 'string',
+          description: '可选：对指定 Stage-1 拼块（如 "T4-time-display"）的沙箱坐标进行分析，提前在成块期消除排阻交叉；省略时基于实板坐标分析',
+        },
+        refs: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：限定分析的器件位号清单（如 ["RN6","RN7","RN8"]）',
+        },
+        allow_cross_package: {
+          type: 'boolean',
+          description: '是否允许同 BOM 同阻值隔离排阻之间跨颗重分通道（如 RN6..RN16 统一按物理 X 顺序分配），默认 true',
+        },
+        include_two_pin_passives: {
+          type: 'boolean',
+          description: '是否同时评估无极性 2 脚阻容 1<->2 引脚互换，默认 false',
+        },
+        save_proposal: {
+          type: 'boolean',
+          description: '发现可消交叉的换脚方案时是否落盘保存为 .eda-agent/eco/pin-swap/<eco_id>.json，默认 true',
+        },
+      },
+    },
+    returns_spec: '{ eco_id, saved_path?, summary, totals, equivalence_proof, groups[], pin_remaps[], blueprint_patches[], sch_handoff_brief? }',
+    examples: [
+      { title: '分析 T4 块内全部排阻并生成跨排阻 0 交叉 ECO 提案', params: { block_id: 'T4-time-display', allow_cross_package: true } },
+    ],
+  },
+  {
+    tool_id: 'route.bus_river',
+    kind: 'patch',
+    category: 'routing',
+    title: '多线并行 45° 同心总线丝带尺子（含单调 45° 扇入扇出）',
+    summary:
+      '按有序 nets[] 与骨架折点 waypoints_mm 生成等距同心 45° 平行丝带走线，支持自动 45° 单调扇入/扇出至端点焊盘，并经 BoardObstacleIndex 逐段校验真实板障与线间净距（零寻路）',
+    tags: ['route', 'bus', 'river', 'ribbon', 'parallel', '45deg', 'ruler', '并行总线', '丝带'],
+    builtin_key: 'route.bus_river',
+    params_schema: {
+      type: 'object',
+      required: ['nets', 'waypoints_mm'],
+      properties: {
+        nets: { type: 'array', items: { type: 'string' }, description: '有序总线网络名列表（推荐先用 analyze.bundle_inspect 获取自然无交叉顺序）' },
+        waypoints_mm: { type: 'array', description: '总线中心骨架折点 [[x_mm, y_mm], ...]（至少 2 点）' },
+        layer: { type: 'number', description: '目标铜层（1=Top, 2=Bottom, 15..20=Inner），默认 1' },
+        track_width_mm: { type: 'number', description: '单线宽 mm，默认 0.15' },
+        gap_mm: { type: 'number', description: '线间净距 mm，默认 0.15' },
+        auto_fanin: { type: 'boolean', description: '是否自动从起点附近同网焊盘生成 45° 单调扇入，默认 false' },
+        auto_fanout: { type: 'boolean', description: '是否自动扇出到终点附近同网焊盘，默认 false' },
+        starts: { description: '可选：显式起点映射 { net: "REF.PIN"|[x,y] } 或与 nets 等长的数组' },
+        ends: { description: '可选：显式终点映射 { net: "REF.PIN"|[x,y] } 或与 nets 等长的数组' },
+      },
+    },
+    returns_spec: 'PcbPatch（addTracks[]）+ net_metrics[] + collisions[] + summary',
+  },
+  {
+    tool_id: 'route.prune_redundant',
+    kind: 'patch',
+    category: 'routing',
+    title: '并查集连通守恒零损冗余走线 / 过孔剪枝器（自动保护线圈与关键网）',
+    summary:
+      '按长度降序尝试删除冗余绕行链、死线头与多余过孔，每步用并查集严格证明焊盘连通分量与铺铜锚点 100% 不变；自动保护 protected_nets（含平面线圈）、差分对、晶振、电源/地网与锁定图元',
+    tags: ['route', 'prune', 'redundant', 'cleanup', 'union_find', 'ruler', '剪枝', '去冗余'],
+    builtin_key: 'route.prune_redundant',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: { type: 'array', items: { type: 'string' }, description: '可选：限定剪枝的网络名列表；省略则扫描全板普通信号网' },
+        exclude_nets: { type: 'array', items: { type: 'string' }, description: '可选：额外排除的网络列表' },
+        protected_nets: { type: 'array', items: { type: 'string' }, description: '可选：受保护网络（自动合并已登记线圈）' },
+        protect_diff_pairs: { type: 'boolean', description: '自动保护差分对，默认 true' },
+        protect_crystals: { type: 'boolean', description: '自动保护晶振网络，默认 true' },
+        protect_power_gnd: { type: 'boolean', description: '未显式指定 nets 时自动保护电源/地网，默认 true' },
+        prune_tracks: { type: 'boolean', description: '是否剪枝冗余走线，默认 true' },
+        prune_vias: { type: 'boolean', description: '是否剪枝冗余过孔，默认 true' },
+      },
+    },
+    returns_spec: 'PcbPatch（deleteTrackIds + deleteViaIds）+ per_net[] + protected_nets + saved_track_length_mm',
+  },
+  {
+    tool_id: 'route.gloss_45',
+    kind: 'patch',
+    category: 'routing',
+    title: '锚点锁定 45° 几何光滑与去锯齿 / 消锐角尺子（经 BoardObstacleIndex 逐段核验）',
+    summary:
+      '锁定所有焊盘、过孔与 T 结锚点，消除 <0.25mm 网格微台阶与 <60° 锐角抖动；每条 0°/45°/90° 替换弦段必须通过 BoardObstacleIndex.checkSegment 无碰撞核验才替换，保证零拓扑损失',
+    tags: ['route', 'gloss', '45deg', 'acute', 'staircase', 'smooth', 'dfm', 'ruler', '光滑', '消锐角'],
+    builtin_key: 'route.gloss_45',
+    params_schema: {
+      type: 'object',
+      properties: {
+        nets: { type: 'array', items: { type: 'string' }, description: '可选：待光滑网络名列表；省略则扫描全板信号线' },
+        layers: { type: 'array', items: { type: 'number' }, description: '可选：限定铜层' },
+        clearance_mm: { type: 'number', description: '替换弦段必须满足的最小异网间距 mm，默认 0.15' },
+        staircase_max_seg_mm: { type: 'number', description: '微台阶清理段长阈值 mm，默认 0.25' },
+        acute_angle_deg: { type: 'number', description: '锐角/尖角清理阈值（度），默认 89（含 <60° 锐角）' },
+      },
+    },
+    returns_spec: 'PcbPatch（deleteTrackIds + addTracks）+ staircases_collapsed / acute_angles_fixed 统计',
+  },
+  {
+    tool_id: 'route.edit_explicit',
+    kind: 'patch',
+    category: 'routing',
+    title: '声明式手术刀显式编辑器 + 护栏式外层铺地铜（全面取代手写 cli_script 画铜线）',
+    summary:
+      '单事务原子执行精准改件（strict authored_only）、画折线 tracks[]、打过孔 vias[]、画实心功率铜块 fills[]、建禁铜护栏区 regions[]、护栏式外层铺地 outer_layer_gnd_pour（自动绕开晶振/高速/线圈生成 PROHIBIT COPPER/POUR 护栏）及删线/删孔/删网（自动保护线圈）；落盘前强制经 localDifftest 拦截任何新增短路（D1）、自封锁（D2）与保护铜皮入侵（D3）',
+    tags: [
+      'route',
+      'edit',
+      'explicit',
+      'surgical',
+      'tracks',
+      'vias',
+      'fills',
+      'regions',
+      'pour',
+      'gnd',
+      '手术刀',
+      '显式编辑',
+      '取代cli_script',
+    ],
+    builtin_key: 'route.edit_explicit',
+    params_schema: {
+      type: 'object',
+      properties: {
+        units: { type: 'string', enum: ['mm', 'mil'], description: '输入坐标单位，默认 mm' },
+        placements: {
+          type: 'array',
+          description: '严格 authored_only 精准挪件 [{ ref, x_mm, y_mm, rotation_deg?, layer? }]',
+        },
+        tracks: {
+          type: 'array',
+          description: '显式走线 [{ net, layer, width_mm?, points: [[x, y], ...], lock? }]',
+        },
+        vias: {
+          type: 'array',
+          description: '显式过孔 [{ net, x_mm, y_mm, diameter_mm?, hole_mm? }]',
+        },
+        fills: {
+          type: 'array',
+          description: '显式实心功率铜块 [{ net?, layer, polygon: [[x, y], ...], fill_mode? }]',
+        },
+        regions: {
+          type: 'array',
+          description: '显式禁铜/禁铺铜护栏区 [{ layer, polygon: [[x, y], ...], prohibit_types: ["COPPER","POUR"] }]',
+        },
+        outer_layer_gnd_pour: {
+          type: 'object',
+          description:
+            '护栏式外层铺地铜 { enabled: true, net?: "GND", layers?: [1,2], edge_inset_mm?: 0.5, hs_clearance_mm?: 0.5, crystal_clearance_mm?: 0.8, keep_island?: false }',
+        },
+        remove_track_ids: { type: 'array', items: { type: 'string' }, description: '显式删除指定走线 ID' },
+        remove_via_ids: { type: 'array', items: { type: 'string' }, description: '显式删除指定过孔 ID' },
+        remove_nets: { type: 'array', items: { type: 'string' }, description: '按网络名/通配拆线与过孔（自动跳过 protected_nets）' },
+        rebuild_copper: { type: 'boolean', description: '是否在落盘末尾重建铺铜' },
+        force_apply_partial: { type: 'boolean', description: '仅在人工确认反例后强制跳过局部快验隔离，默认 false' },
+      },
+    },
+    returns_spec: 'PcbPatch + difftest（D1/D2/D3 快验报告）+ 原子落盘回执或 quarantined 隔离暂存单',
   },
   // ---- Built-in High-Frequency EasyEDA CLI Recipes (kind = 'cli_script') ----
   {

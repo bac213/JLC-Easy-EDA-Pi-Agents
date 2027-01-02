@@ -8,8 +8,13 @@
  * Outputs exact non-rectangular `ModuleBlock`s with real `collisionRects[]`, real external
  * boundary `ports[]`, and multi-shape `variants[]` for Stage 2 Macro Tetris packing.
  */
-import type { PcbConstraints } from '@eda-pi/protocol';
+import crypto from 'node:crypto';
+import type { PcbBrief, PcbConstraints } from '@eda-pi/protocol';
+import { classifyBlockBranches, type BlockDeliveryOrderHint } from './block-first/blockDelivery.js';
+import { resolveEffectiveDesignRules } from './designRules.js';
 import { classifyGnnNet } from './gnnSubcircuit.js';
+import { previewBudgetMs } from './block-first/routingBudget.js';
+import { computeSinglePartEscapeHints } from './localDifftest.js';
 import { resolveNetRoutingRule } from './localStageService.js';
 import {
   buildMicroHybridProposal,
@@ -19,6 +24,7 @@ import {
 } from './microLayoutPlacer.js';
 import {
   buildModuleBlockVariantFromPoses,
+  rotatePointCcwMm,
   type BlockJudgeAlert,
   type BlockPortSpec,
   type BlockPreviewRoute,
@@ -27,6 +33,7 @@ import {
   type CardinalSide,
   type ModuleBlock,
   type ModuleBlockVariant,
+  type PlacedModuleBlock,
 } from './moduleBlock.js';
 import { computeMovedPartBoundsNm, isBoardEdgeOverhangPart, normalizeAngleDeg, normalizeRefKey } from './pcbPatch.js';
 import type { Proposal } from './peripheralPolicy.js';
@@ -57,6 +64,7 @@ export interface BlockPartNudge {
 
 export type BuiltinBlockStrategy =
   | 'block.ic_star_micro'
+  | 'block.ic_bus_bank'
   | 'block.passive_array'
   | 'block.power_loop'
   | 'block.edge_connector_bank'
@@ -73,6 +81,10 @@ export interface SynthesizeBlockOptions {
   netMeta?: Record<string, { signal_class?: string; priority?: 'critical' | 'high' | 'normal' | 'low' }>;
   /** Optional persisted project constraints (`net_rules`, `priority_targets`, `assembly_sides`, etc.). */
   constraints?: PcbConstraints | null;
+  /** Optional project brief (enables decoupling/signal-class branch classification during Stage 1). */
+  brief?: PcbBrief | null;
+  /** Optional `physicalPlan` work order (`opening`, `boundaryPorts`, `subUnits`) driving street width & unit locality (P1-1). */
+  physicalOrder?: BlockDeliveryOrderHint | null;
   /** Allow ONNX Micro + Rust `pcb_legalize` to flip eligible small SMD passives onto Bottom (Layer 2). */
   allowBottomFlip?: boolean;
   /** Optional target SMD placement layer for the block (`1` = Top, `2` = Bottom). */
@@ -605,6 +617,979 @@ export function synthesizePassiveArrayBlock(
 }
 
 /**
+ * Builtin `block.ic_bus_bank`: Routing-street-aware multi-IC logic/driver/decoder/memory bank synthesizer.
+ *
+ * Solves the classic SOP/TSSOP/QFP multi-IC congestion collapse where naive compact packing leaves
+ * only 1.5~2.5 mm between facing pin rows and jams decoupling caps right into the bus corridor:
+ *  1. Signal-flow row tiering + 3-pass 1D Barycenter Min-Crossing column ordering (eliminates X-spaghetti);
+ *  2. Per-IC horizontal alignment + 0°/180° (or 90°/270°) pin-side flip optimizing toward upstream/downstream rows;
+ *  3. Bus-bandwidth-driven inter-row routing streets (`street_mm = max(3.5, ceil(N_bus * pitch / 2) + 1.8)`);
+ *  4. Strict "off-street" placement of decoupling caps & pull-ups on IC East/West flanks (or Bottom on double-sided boards),
+ *     keeping North/South pin-face bus corridors 100% open for parallel trunks and via landing strips.
+ */
+export function synthesizeIcBusBankBlock(
+  scene: Scene,
+  opts: SynthesizeBlockOptions,
+): ModuleBlock {
+  const bodies = resolveModuleBodies(scene, opts.refs);
+  if (bodies.length === 0) {
+    throw new Error(`模块 ${opts.blockId} 在当前 PCB 快照中未找到任何有效器件`);
+  }
+
+  const isGlobalPowerOrGnd = (net: string): boolean => {
+    const u = net.trim().toUpperCase();
+    if (!u) return true;
+    return /^(?:GND|AGND|DGND|PGND|VSS|AVSS|DVSS|EARTH|CHASSIS|0V|VCC|VDD|VBUS|VIN|VBAT|VSYS|VREF|3V3|5V|1V8|12V|24V)(?:$|[_+-])/.test(
+      u,
+    );
+  };
+
+  const partSignalNets = (b: Body): Set<string> => {
+    const s = new Set<string>();
+    for (const p of b.pins) {
+      const n = (p.net ?? '').trim();
+      if (n && !isGlobalPowerOrGnd(n)) s.add(n.toUpperCase());
+    }
+    return s;
+  };
+  const partAllNonGndNets = (b: Body): Set<string> => {
+    const s = new Set<string>();
+    for (const p of b.pins) {
+      const n = (p.net ?? '').trim();
+      if (!n) continue;
+      if (/^(?:GND|AGND|DGND|PGND|VSS|AVSS|DVSS|EARTH|CHASSIS|0V)(?:$|[_+-])/i.test(n)) continue;
+      s.add(n.toUpperCase());
+    }
+    return s;
+  };
+
+  // 1. Partition into primary array ICs vs support passives (decoupling caps, pull-ups, RN* arrays, etc.)
+  const primaryIcs = bodies.filter((b) => /^(?:U|IC)\d/i.test(b.ref) && b.pins.length >= 6);
+  const ics =
+    primaryIcs.length >= 1
+      ? primaryIcs
+      : bodies.filter((b) => b.pins.length >= 4);
+  const icRefSet = new Set(ics.map((b) => normalizeRefKey(b.ref)));
+  const supportParts = bodies.filter((b) => !icRefSet.has(normalizeRefKey(b.ref)));
+
+  if (ics.length === 0) {
+    return synthesizePassiveArrayBlock(scene, opts);
+  }
+
+  // Signal net sets per IC (excluding ultra-high-fanout global nets that touch > 80% of ICs unless few ICs)
+  const rawSigByIc = new Map<string, Set<string>>();
+  const netIcFreq = new Map<string, number>();
+  for (const ic of ics) {
+    const sigs = partSignalNets(ic);
+    rawSigByIc.set(ic.id, sigs);
+    for (const n of sigs) netIcFreq.set(n, (netIcFreq.get(n) ?? 0) + 1);
+  }
+
+  const pairSignalWeight = (a: Body, b: Body): number => {
+    const sa = rawSigByIc.get(a.id);
+    const sb = rawSigByIc.get(b.id);
+    if (!sa || !sb) return 0;
+    let w = 0;
+    for (const n of sa) {
+      if (!sb.has(n)) continue;
+      const freq = netIcFreq.get(n) ?? 2;
+      // Point-to-point & small fanout links weigh much higher than whole-bank clock/reset rails
+      w += freq <= 2 ? 3.0 : freq <= 4 ? 1.5 : 0.4;
+    }
+    return w;
+  };
+
+  // Parse optional external port-side hints (e.g. `{ north: ['SEG_*'], south: ['DEC1_*'] }`)
+  const parseHintNets = (raw: unknown): Set<string> => {
+    const out = new Set<string>();
+    if (Array.isArray(raw)) {
+      for (const x of raw) {
+        if (typeof x === 'string' && x.trim()) out.add(x.trim().toUpperCase());
+      }
+    }
+    return out;
+  };
+  const hintsObj =
+    opts.params?.port_side_hints &&
+    typeof opts.params.port_side_hints === 'object' &&
+    !Array.isArray(opts.params.port_side_hints)
+      ? (opts.params.port_side_hints as Record<string, unknown>)
+      : null;
+  const northHintNets = parseHintNets(hintsObj?.north ?? hintsObj?.N);
+  const southHintNets = parseHintNets(hintsObj?.south ?? hintsObj?.S);
+  const matchesHint = (netUpper: string, hints: ReadonlySet<string>): boolean => {
+    if (hints.size === 0) return false;
+    if (hints.has(netUpper)) return true;
+    for (const pat of hints) {
+      if (pat.endsWith('*') && netUpper.startsWith(pat.slice(0, -1))) return true;
+    }
+    return false;
+  };
+
+  // Attach each support passive (decoupling cap / resistor / diode) to its strongest-connected IC,
+  // balancing shared-VCC ties evenly across ICs (preferring numerically adjacent designator or fewest assigned caps).
+  const refNum = (ref: string): number => {
+    const m = /(\d+)$/.exec(ref.trim());
+    return m ? Number(m[1]) : Number.NaN;
+  };
+  const attachedPassives = new Map<string, Body[]>();
+  const subUnitByRef = new Map<string, string>();
+  for (const su of opts.physicalOrder?.subUnits ?? []) {
+    for (const r of su.refs) subUnitByRef.set(normalizeRefKey(r), su.unitId);
+  }
+  for (const ic of ics) attachedPassives.set(ic.id, []);
+  const orphanPassives: Body[] = [];
+  for (const sp of supportParts) {
+    const spSig = partSignalNets(sp);
+    const spAll = partAllNonGndNets(sp);
+    const spNum = refNum(sp.ref);
+    const spUnit = subUnitByRef.get(normalizeRefKey(sp.ref));
+    let bestIc: Body | null = null;
+    let bestScore = 0;
+    let bestLoad = Infinity;
+    let bestRefDist = Infinity;
+    for (const ic of ics) {
+      let sc = 0;
+      if (spUnit && subUnitByRef.get(normalizeRefKey(ic.ref)) === spUnit) {
+        sc += 50;
+      }
+      const icSig = rawSigByIc.get(ic.id)!;
+      for (const n of spSig) {
+        if (icSig.has(n)) sc += 10;
+      }
+      if (sc === 0) {
+        const icAll = partAllNonGndNets(ic);
+        for (const n of spAll) {
+          if (icAll.has(n)) sc += 1;
+        }
+      }
+      if (sc === 0) continue;
+      const load = attachedPassives.get(ic.id)!.length;
+      const icNum = refNum(ic.ref);
+      const refDist = Number.isFinite(spNum) && Number.isFinite(icNum) ? Math.abs(spNum - icNum) : 1e6;
+      if (
+        sc > bestScore ||
+        (sc === bestScore && (load < bestLoad || (load === bestLoad && refDist < bestRefDist)))
+      ) {
+        bestScore = sc;
+        bestLoad = load;
+        bestRefDist = refDist;
+        bestIc = ic;
+      }
+    }
+    if (bestIc) {
+      attachedPassives.get(bestIc.id)!.push(sp);
+    } else {
+      orphanPassives.push(sp);
+    }
+  }
+  // Distribute orphan passives evenly across ICs so none float into routing streets
+  if (orphanPassives.length > 0) {
+    for (let i = 0; i < orphanPassives.length; i++) {
+      attachedPassives.get(ics[i % ics.length].id)!.push(orphanPassives[i]);
+    }
+  }
+
+  // Exact bounds helper for a body rotated to `targetRot` on `targetLayer`
+  const offsetsAtPose = (b: Body, rotDeg: number, layer: 1 | 2) => {
+    const moved = computeMovedPartBoundsNm(b, 0, 0, normalizeAngleDeg(rotDeg), layer).bounds;
+    const left = Math.max(0.1, -moved.minXNm / 1e6);
+    const right = Math.max(0.1, moved.maxXNm / 1e6);
+    const bottom = Math.max(0.1, -moved.minYNm / 1e6);
+    const top = Math.max(0.1, moved.maxYNm / 1e6);
+    return { left, right, bottom, top, w: left + right, h: bottom + top };
+  };
+
+  // Determine the horizontal-pin-row candidate rotations (`[0, 180]` or `[90, 270]`) for an IC
+  const explicitIcRot =
+    opts.params?.ic_rotation_deg !== undefined && Number.isFinite(Number(opts.params.ic_rotation_deg))
+      ? normalizeAngleDeg(Number(opts.params.ic_rotation_deg))
+      : undefined;
+  const horizontalRotCandidates = (ic: Body): [number, number] => {
+    if (explicitIcRot !== undefined) return [explicitIcRot, explicitIcRot];
+    if (ic.pins.length < 4) return [0, 180];
+    const xf0 = computePartRelativeTransform(ic.layer, normalizeAngleDeg(ic.rotation), 1, 0);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of ic.pins) {
+      const [ox, oy] = transformPartOffset(p.xNm - ic.xNm, p.yNm - ic.yNm, xf0);
+      if (ox < minX) minX = ox;
+      if (ox > maxX) maxX = ox;
+      if (oy < minY) minY = oy;
+      if (oy > maxY) maxY = oy;
+    }
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    // Dual-row SOP/TSSOP/DIP whose pin rows run horizontally along X already has spanX >= spanY at 0°
+    return spanY > spanX * 1.15 ? [90, 270] : [0, 180];
+  };
+
+  // Order a single row by greedy max-connectivity chain (tie-breaking by numeric ref)
+  const orderRowByChain = (rowIcs: Body[]): Body[] => {
+    if (rowIcs.length <= 2) {
+      return [...rowIcs].sort((a, b) => a.ref.localeCompare(b.ref, undefined, { numeric: true }));
+    }
+    // Start from the endpoint IC with lowest internal row degree (so chains read cleanly end-to-end)
+    const remaining = [...rowIcs].sort((a, b) => a.ref.localeCompare(b.ref, undefined, { numeric: true }));
+    let startIdx = 0;
+    let bestDeg = Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      let deg = 0;
+      for (let j = 0; j < remaining.length; j++) {
+        if (i !== j) deg += pairSignalWeight(remaining[i], remaining[j]);
+      }
+      if (deg < bestDeg - 1e-6) {
+        bestDeg = deg;
+        startIdx = i;
+      }
+    }
+    const ordered: Body[] = [remaining.splice(startIdx, 1)[0]];
+    while (remaining.length > 0) {
+      const prev = ordered[ordered.length - 1];
+      let bestIdx = 0;
+      let bestW = -1;
+      for (let i = 0; i < remaining.length; i++) {
+        const w = pairSignalWeight(prev, remaining[i]);
+        if (w > bestW + 1e-6) {
+          bestW = w;
+          bestIdx = i;
+        }
+      }
+      ordered.push(remaining.splice(bestIdx, 1)[0]);
+    }
+    return ordered;
+  };
+
+  // Partition `ics` into `numRows` signal-flow tiers + 3-sweep 1D Barycenter Min-Crossing ordering
+  const buildLayeredRows = (numRows: number): Body[][] => {
+    const clampedRows = Math.max(1, Math.min(numRows, ics.length));
+    const sortedNumeric = [...ics].sort((a, b) => a.ref.localeCompare(b.ref, undefined, { numeric: true }));
+    if (clampedRows === 1) return [orderRowByChain(sortedNumeric)];
+
+    // Score each IC along North(+1) vs South(-1) signal axis if port hints exist, else BFS from boundary seed
+    const northPull = new Map<string, number>();
+    let hasHintSignal = false;
+    for (const ic of sortedNumeric) {
+      let score = 0;
+      for (const n of rawSigByIc.get(ic.id) ?? []) {
+        if (matchesHint(n, northHintNets)) {
+          score += 2;
+          hasHintSignal = true;
+        }
+        if (matchesHint(n, southHintNets)) {
+          score -= 2;
+          hasHintSignal = true;
+        }
+      }
+      northPull.set(ic.id, score);
+    }
+
+    let orderedForSlicing: Body[];
+    if (hasHintSignal) {
+      orderedForSlicing = [...sortedNumeric].sort(
+        (a, b) =>
+          (northPull.get(b.id) ?? 0) - (northPull.get(a.id) ?? 0) ||
+          a.ref.localeCompare(b.ref, undefined, { numeric: true }),
+      );
+    } else {
+      // Greedy connectivity-preserving linear order then balanced tier slicing
+      orderedForSlicing = orderRowByChain(sortedNumeric);
+    }
+
+    const rows: Body[][] = Array.from({ length: clampedRows }, () => []);
+    const basePerRow = Math.floor(orderedForSlicing.length / clampedRows);
+    const extra = orderedForSlicing.length % clampedRows;
+    let cursor = 0;
+    for (let r = 0; r < clampedRows; r++) {
+      const count = basePerRow + (r < extra ? 1 : 0);
+      rows[r] = orderRowByChain(orderedForSlicing.slice(cursor, cursor + count));
+      cursor += count;
+    }
+
+    // 3 forward + backward 1D Barycenter Min-Crossing sweeps across adjacent rows
+    const sweepBarycenter = (targetIdx: number, refIdx: number) => {
+      const refRow = rows[refIdx];
+      const refPos = new Map<string, number>();
+      const refDenom = Math.max(1, refRow.length - 1);
+      refRow.forEach((ic, idx) => refPos.set(ic.id, refRow.length === 1 ? 0.5 : idx / refDenom));
+      const curRow = rows[targetIdx];
+      const curDenom = Math.max(1, curRow.length - 1);
+      const scored = curRow.map((ic, idx) => {
+        let num = 0;
+        let den = 0;
+        for (const other of refRow) {
+          const w = pairSignalWeight(ic, other);
+          if (w > 0) {
+            num += w * (refPos.get(other.id) ?? 0.5);
+            den += w;
+          }
+        }
+        const curNorm = curRow.length === 1 ? 0.5 : idx / curDenom;
+        return {
+          ic,
+          bary: den > 0 ? num / den : curNorm,
+          hasLink: den > 0,
+          origIdx: idx,
+        };
+      });
+      scored.sort((a, b) => a.bary - b.bary || a.origIdx - b.origIdx);
+      rows[targetIdx] = scored.map((s) => s.ic);
+    };
+
+    for (let pass = 0; pass < 3; pass++) {
+      for (let r = 1; r < rows.length; r++) sweepBarycenter(r, r - 1);
+      for (let r = rows.length - 2; r >= 0; r--) sweepBarycenter(r, r + 1);
+    }
+
+    return rows;
+  };
+
+  // P1-1: Drive IC column gap and minimum routing street width directly from `physicalPlan.opening` demand!
+  const openingNeedMm =
+    typeof opts.physicalOrder?.opening?.need_mm === 'number' && Number.isFinite(opts.physicalOrder.opening.need_mm)
+      ? Math.max(0, opts.physicalOrder.opening.need_mm)
+      : 0;
+  const orderColGapFloorMm =
+    openingNeedMm >= 3.0 ? r4(Math.min(2.6, 1.4 + (openingNeedMm - 2.0) * 0.15)) : 1.4;
+  const orderStreetFloorMm =
+    openingNeedMm > 0
+      ? Math.min(11.0, Math.max(3.5, Math.ceil((openingNeedMm * 0.55 + 1.8) * 2) / 2))
+      : 3.5;
+
+  const baseColGapMm = Math.max(
+    0.8,
+    opts.params?.col_gap_mm !== undefined
+      ? finiteNum(opts.params.col_gap_mm, 1.4)
+      : orderColGapFloorMm,
+  );
+  const explicitRowStreetMm =
+    opts.params?.row_street_mm !== undefined && Number.isFinite(Number(opts.params.row_street_mm))
+      ? Math.max(1.5, Number(opts.params.row_street_mm))
+      : undefined;
+  const trackPitchMm = Math.max(0.25, finiteNum(opts.params?.track_pitch_mm, 0.35));
+  const passiveGapMm = Math.max(0.35, finiteNum(opts.params?.passive_gap_mm, 0.55));
+  const defaultLayer: 1 | 2 = opts.defaultLayer === 2 ? 2 : 1;
+  const allowBottomPassives =
+    opts.allowBottomFlip === true || opts.constraints?.assembly_sides === 'double_sided';
+
+  const synthesizeLayoutForRows = (
+    numRows: number,
+    variantId: string,
+    preferBottomDecaps = false,
+  ): ModuleBlockVariant => {
+    const rows = buildLayeredRows(numRows);
+    const rowOfIc = new Map<string, number>();
+    const colOfIc = new Map<string, number>();
+    rows.forEach((row, rIdx) => {
+      row.forEach((ic, cIdx) => {
+        rowOfIc.set(ic.id, rIdx);
+        colOfIc.set(ic.id, cIdx);
+      });
+    });
+
+    // 2. Optimize each IC's pin-side rotation so pins face their strongest pull in BOTH ±Y (row above/below & N/S hints)
+    //    AND ±X (same-row East/West neighbors AND East-flank attached support parts such as `RN*` resistor arrays)!
+    const chosenRotByIc = new Map<string, number>();
+    for (let r = 0; r < rows.length; r++) {
+      for (let c = 0; c < rows[r].length; c++) {
+        const ic = rows[r][c];
+        const deps = attachedPassives.get(ic.id) ?? [];
+        const eastFlankNets = new Set<string>();
+        for (const sp of deps) {
+          for (const n of partSignalNets(sp)) eastFlankNets.add(n);
+        }
+        const [rotA, rotB] = horizontalRotCandidates(ic);
+        let sameRowShared = 0;
+        for (const other of rows[r]) {
+          if (other.id === ic.id) continue;
+          const oSigs = rawSigByIc.get(other.id);
+          if (!oSigs) continue;
+          for (const n of rawSigByIc.get(ic.id) ?? []) {
+            if (oSigs.has(n)) sameRowShared++;
+          }
+        }
+        // When an IC has strong East-flank coupling (e.g. U60 -> RN15) or same-row bus coupling,
+        // evaluate all 4 cardinal angles so its output pin row can directly face East/West toward the flank/neighbor!
+        const hasStrongHorizPull = (eastFlankNets.size >= 2 || sameRowShared >= 2) && explicitIcRot === undefined;
+        const rotCandidates =
+          rotA === rotB
+            ? [rotA]
+            : hasStrongHorizPull
+              ? [...new Set([rotA, rotB, normalizeAngleDeg(rotA + 90), normalizeAngleDeg(rotA + 270)])]
+              : [rotA, rotB];
+        if (rotCandidates.length <= 1) {
+          chosenRotByIc.set(ic.id, rotCandidates[0] ?? 0);
+          continue;
+        }
+        const scoreRot = (rot: number): number => {
+          const xf = computePartRelativeTransform(ic.layer, normalizeAngleDeg(ic.rotation), defaultLayer, rot);
+          let sc = 0;
+          for (const pin of ic.pins) {
+            const netU = (pin.net ?? '').trim().toUpperCase();
+            if (!netU || isGlobalPowerOrGnd(netU)) continue;
+            const [ox, oy] = transformPartOffset(pin.xNm - ic.xNm, pin.yNm - ic.yNm, xf);
+            const rLen = Math.hypot(ox, oy);
+            if (rLen < 100_000) continue;
+            // Smooth unit direction projections (true outward facing strength along ±X / ±Y!)
+            const ux = ox / rLen; // +1 = pure East, -1 = pure West
+            const uy = oy / rLen; // +1 = pure North, -1 = pure South
+            if (matchesHint(netU, northHintNets)) sc += uy * 2.0;
+            if (matchesHint(netU, southHintNets)) sc -= uy * 2.0;
+            // East-flank attached support parts (RN*, decoupling caps, series resistors) sit at +X of this IC!
+            if (eastFlankNets.has(netU)) {
+              sc += ux * 2.8;
+            }
+            // Score against connected ICs in rows above/below (±Y) and same-row left/right (±X)
+            for (const other of ics) {
+              if (other.id === ic.id) continue;
+              if (!rawSigByIc.get(other.id)?.has(netU)) continue;
+              const or = rowOfIc.get(other.id) ?? r;
+              const oc = colOfIc.get(other.id) ?? c;
+              if (or < r) sc += uy * 1.5;
+              else if (or > r) sc -= uy * 1.5;
+              if (or === r) {
+                if (oc > c) sc += ux * 1.4;
+                else if (oc < c) sc -= ux * 1.4;
+              }
+            }
+          }
+          return sc;
+        };
+        let bestRot = rotCandidates[0];
+        let bestScore = scoreRot(bestRot);
+        for (let k = 1; k < rotCandidates.length; k++) {
+          const cand = rotCandidates[k];
+          const s = scoreRot(cand);
+          if (s > bestScore + 0.25) {
+            bestScore = s;
+            bestRot = cand;
+          }
+        }
+        chosenRotByIc.set(ic.id, bestRot);
+      }
+    }
+
+    // 3. Compute bus-bandwidth-driven inter-row routing streets between row r and row r+1
+    const streetAfterRowMm: number[] = [];
+    let maxBusNets = 0;
+    let maxStreetMm = 0;
+    for (let r = 0; r < rows.length - 1; r++) {
+      const upperNets = new Set<string>();
+      const lowerNets = new Set<string>();
+      const rowSharedNets = new Set<string>();
+      const rowNetSeen = new Set<string>();
+      for (let k = 0; k <= r; k++) {
+        for (const ic of rows[k]) {
+          for (const n of partAllNonGndNets(ic)) upperNets.add(n);
+        }
+      }
+      for (let k = r + 1; k < rows.length; k++) {
+        for (const ic of rows[k]) {
+          for (const n of partAllNonGndNets(ic)) lowerNets.add(n);
+        }
+      }
+      for (const ic of [...rows[r], ...rows[r + 1]]) {
+        for (const n of rawSigByIc.get(ic.id) ?? []) {
+          if (rowNetSeen.has(n)) rowSharedNets.add(n);
+          else rowNetSeen.add(n);
+        }
+      }
+      const streetNets = new Set<string>(rowSharedNets);
+      for (const n of upperNets) {
+        if (lowerNets.has(n)) streetNets.add(n);
+      }
+      const nBus = streetNets.size;
+      if (nBus > maxBusNets) maxBusNets = nBus;
+      // 2-layer H/V sharing (~50% on Top street) + 1.8 mm pad-exit & via-band clearance,
+      // floored by `physicalPlan.opening` channel demand (`orderStreetFloorMm`) when no explicit override is set!
+      const autoStreet = Math.min(
+        11.0,
+        Math.max(orderStreetFloorMm, Math.ceil(((nBus * trackPitchMm) / 2.0) * 2) / 2 + 1.8),
+      );
+      const effectiveStreet = explicitRowStreetMm !== undefined ? explicitRowStreetMm : autoStreet;
+      streetAfterRowMm.push(r4(effectiveStreet));
+      if (effectiveStreet > maxStreetMm) maxStreetMm = effectiveStreet;
+    }
+
+    // 4. Place each row cleanly with OFF-STREET East-flank (or Bottom-layer) support passives!
+    const poses: Array<{ ref: string; xMm: number; yMm: number; rotationDeg: number; layer: 1 | 2 }> = [];
+    let rowTopY = 0;
+
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      const icMetrics = row.map((ic) => {
+        const rot = chosenRotByIc.get(ic.id) ?? 0;
+        const off = offsetsAtPose(ic, rot, defaultLayer);
+        return { ic, rot, off };
+      });
+      const rowH = Math.max(2.0, ...icMetrics.map((m) => m.off.h));
+      const rowCenterY = rowTopY - rowH * 0.5;
+      let rowMinY = rowTopY - rowH;
+      const rowMaxY = rowTopY;
+
+      let cursorX = 0;
+      for (const { ic, rot, off } of icMetrics) {
+        const icX = r4(cursorX + off.left);
+        // Align IC center to rowCenterY so North/South pin rows across the entire row form razor-straight streets!
+        const icY = r4(rowCenterY + (off.bottom - off.top) * 0.5);
+        poses.push({
+          ref: ic.ref,
+          xMm: icX,
+          yMm: icY,
+          rotationDeg: rot,
+          layer: defaultLayer,
+        });
+        const icRightX = cursorX + off.w;
+        let cellRightX = icRightX;
+
+        // Place attached support passives strictly OFF-STREET:
+        // - If double-sided & small 2-pin SMD decap, place on opposite copper layer under/beside IC;
+        // - Otherwise stack vertically in East flank column(s) strictly within [rowMinY, rowMaxY]!
+        const deps = attachedPassives.get(ic.id) ?? [];
+        const topDeps: Body[] = [];
+        const botDeps: Body[] = [];
+        const oppositeLayer: 1 | 2 = defaultLayer === 1 ? 2 : 1;
+        // Never place bottom-side SMD caps underneath a through-hole DIP/SIP IC footprint
+        const icHasThroughHolePins = ic.pins.some((p) => p.layer === 12 || p.layer === 3);
+        for (const sp of deps) {
+          const spOff = bodyOffsetsMm(sp);
+          const isSmallSmdCap =
+            preferBottomDecaps &&
+            allowBottomPassives &&
+            !icHasThroughHolePins &&
+            sp.pins.length <= 2 &&
+            !sp.pins.some((p) => p.layer === 12 || p.layer === 3) &&
+            Math.max(spOff.w, spOff.h) <= 4.0 &&
+            !/^(?:SW|KEY|BTN|LED|J|P|CN)/i.test(sp.ref);
+          if (isSmallSmdCap) botDeps.push(sp);
+          else topDeps.push(sp);
+        }
+
+        // Bottom-layer decoupling passives centered cleanly inside IC footprint on opposite layer;
+        // overflow any excess caps to topDeps instead of clamping onto overlapping coordinates!
+        if (botDeps.length > 0) {
+          let bx = cursorX + 0.6;
+          for (const sp of botDeps) {
+            const pRot = normalizeAngleDeg(sp.rotation);
+            const pOff = offsetsAtPose(sp, pRot, oppositeLayer);
+            if (bx + pOff.w > icRightX - 0.1) {
+              topDeps.push(sp);
+              continue;
+            }
+            poses.push({
+              ref: sp.ref,
+              xMm: r4(bx + pOff.left),
+              yMm: r4(rowCenterY + (pOff.bottom - pOff.top) * 0.5),
+              rotationDeg: pRot,
+              layer: oppositeLayer,
+            });
+            bx += pOff.w + passiveGapMm;
+          }
+        }
+
+        // Top-layer off-street East flank columns (strictly inside [rowMinY, rowMaxY] so N/S streets stay 100% open!)
+        // P0: Evaluate all 4 cardinal angles (0/90/180/270) by exact pad-to-IC-pin HPWL + crossing count
+        //     so resistor arrays (RN*) & passives ALWAYS face their connected IC pins instead of flipping backwards!
+        if (topDeps.length > 0) {
+          const icXf = computePartRelativeTransform(ic.layer, normalizeAngleDeg(ic.rotation), defaultLayer, rot);
+          const icPinPosByNet = new Map<string, Array<[number, number]>>();
+          for (const pin of ic.pins) {
+            const nu = (pin.net ?? '').trim().toUpperCase();
+            if (!nu || isGlobalPowerOrGnd(nu)) continue;
+            const [ox, oy] = transformPartOffset((pin.xNm - ic.xNm) / 1e6, (pin.yNm - ic.yNm) / 1e6, icXf);
+            const arr = icPinPosByNet.get(nu) ?? [];
+            arr.push([icX + ox, icY + oy]);
+            icPinPosByNet.set(nu, arr);
+          }
+
+          // Order flank passives from top (+Y) to bottom (-Y) by their connected IC pins' Y barycenter
+          const orderedTopDeps = [...topDeps].sort((a, b) => {
+            const avgY = (sp: Body): number => {
+              let sum = 0;
+              let cnt = 0;
+              for (const pin of sp.pins) {
+                const pts = icPinPosByNet.get((pin.net ?? '').trim().toUpperCase());
+                if (pts) {
+                  for (const [, py] of pts) {
+                    sum += py;
+                    cnt++;
+                  }
+                }
+              }
+              return cnt > 0 ? sum / cnt : rowCenterY;
+            };
+            return avgY(b) - avgY(a) || a.ref.localeCompare(b.ref, undefined, { numeric: true });
+          });
+
+          const countSegCrossings = (segs: Array<[number, number, number, number]>): number => {
+            const ccw = (ax: number, ay: number, bx: number, by: number, cx: number, cy: number) =>
+              (cy - ay) * (bx - ax) - (by - ay) * (cx - ax);
+            let hits = 0;
+            for (let i = 0; i < segs.length; i++) {
+              const [a1, a2, b1, b2] = segs[i];
+              for (let j = i + 1; j < segs.length; j++) {
+                const [c1, c2, d1, d2] = segs[j];
+                if (
+                  (Math.hypot(a1 - c1, a2 - c2) < 1e-3) ||
+                  (Math.hypot(a1 - d1, a2 - d2) < 1e-3) ||
+                  (Math.hypot(b1 - c1, b2 - c2) < 1e-3) ||
+                  (Math.hypot(b1 - d1, b2 - d2) < 1e-3)
+                ) {
+                  continue;
+                }
+                const d1v = ccw(a1, a2, b1, b2, c1, c2);
+                const d2v = ccw(a1, a2, b1, b2, d1, d2);
+                const d3v = ccw(c1, c2, d1, d2, a1, a2);
+                const d4v = ccw(c1, c2, d1, d2, b1, b2);
+                if (((d1v > 1e-6 && d2v < -1e-6) || (d1v < -1e-6 && d2v > 1e-6)) &&
+                    ((d3v > 1e-6 && d4v < -1e-6) || (d3v < -1e-6 && d4v > 1e-6))) {
+                  hits++;
+                }
+              }
+            }
+            return hits;
+          };
+
+          let colX = icRightX + passiveGapMm;
+          let colY = rowMaxY;
+          let colMaxW = 0;
+          for (const sp of orderedTopDeps) {
+            const cands = [0, 90, 180, 270].map((candRot) => {
+              const pOff = offsetsAtPose(sp, candRot, defaultLayer);
+              const useNewCol = colY - pOff.h < rowMinY - 0.05 && colMaxW > 0;
+              const px = (useNewCol ? colX + colMaxW + passiveGapMm : colX) + pOff.left;
+              const py = (useNewCol ? rowMaxY : colY) - pOff.top;
+              const spXf = computePartRelativeTransform(sp.layer, normalizeAngleDeg(sp.rotation), defaultLayer, candRot);
+              const segs: Array<[number, number, number, number]> = [];
+              let hpwl = 0;
+              let backFacePen = 0;
+              for (const pin of sp.pins) {
+                const nu = (pin.net ?? '').trim().toUpperCase();
+                if (!nu || isGlobalPowerOrGnd(nu)) continue;
+                const [ox, oy] = transformPartOffset((pin.xNm - sp.xNm) / 1e6, (pin.yNm - sp.yNm) / 1e6, spXf);
+                const pinX = px + ox;
+                const pinY = py + oy;
+                const targets = icPinPosByNet.get(nu);
+                if (targets && targets.length > 0) {
+                  let bestT = targets[0];
+                  let bestD = Infinity;
+                  for (const t of targets) {
+                    const d = Math.hypot(t[0] - pinX, t[1] - pinY);
+                    if (d < bestD) {
+                      bestD = d;
+                      bestT = t;
+                    }
+                  }
+                  hpwl += bestD;
+                  segs.push([pinX, pinY, bestT[0], bestT[1]]);
+                  // Penalize pins pointing away from their connected IC pin across the component's own body
+                  if (ox * (bestT[0] - px) + oy * (bestT[1] - py) < -0.05) {
+                    backFacePen += 2.5;
+                  }
+                }
+              }
+              const crossings = countSegCrossings(segs);
+              const widthTieBreaker = pOff.w * 0.12 + (pOff.h > rowH + 0.6 ? 1.5 : 0);
+              const cost = crossings * 6.0 + backFacePen + hpwl + widthTieBreaker;
+              return { candRot, pOff, cost, segCount: segs.length };
+            });
+
+            let bestCand = cands[0];
+            if (cands.some((c) => c.segCount > 0)) {
+              cands.sort((a, b) => a.cost - b.cost);
+              bestCand = cands[0];
+            } else {
+              // No IC signal pin ties (e.g. standalone bypass cap): prefer narrower column width
+              const off0 = cands[0].pOff;
+              const off90 = cands[1].pOff;
+              bestCand = off90.w + 0.05 < off0.w && off90.h <= rowH + 0.4 ? cands[1] : cands[0];
+            }
+
+            const pickRot = bestCand.candRot;
+            const pOff = bestCand.pOff;
+
+            if (colY - pOff.h < rowMinY - 0.05 && colMaxW > 0) {
+              // Start next flank column Eastward rather than spilling into the South routing street!
+              colX += colMaxW + passiveGapMm;
+              colY = rowMaxY;
+              colMaxW = 0;
+            }
+            const placedBotY = colY - pOff.h;
+            if (placedBotY < rowMinY) rowMinY = placedBotY;
+            poses.push({
+              ref: sp.ref,
+              xMm: r4(colX + pOff.left),
+              yMm: r4(colY - pOff.top),
+              rotationDeg: pickRot,
+              layer: defaultLayer,
+            });
+            colY -= pOff.h + passiveGapMm;
+            if (pOff.w > colMaxW) colMaxW = pOff.w;
+          }
+          cellRightX = Math.max(cellRightX, colX + colMaxW);
+        }
+
+        cursorX = cellRightX + baseColGapMm;
+      }
+
+      if (r < rows.length - 1) {
+        rowTopY = rowMinY - streetAfterRowMm[r];
+      }
+    }
+
+    const streetDesc =
+      streetAfterRowMm.length > 0
+        ? `street=${maxStreetMm.toFixed(1)}mm, ${maxBusNets} bus nets`
+        : 'single-row open N/S streets';
+    return buildModuleBlockVariantFromPoses({
+      scene,
+      variantId,
+      label: `IC bus-bank ${rows.length}row (${ics.length} ICs, ${streetDesc}${preferBottomDecaps ? ', bot-decap' : ''})`,
+      poses,
+      netMeta: opts.netMeta,
+    });
+  };
+
+  const explicitRows = Number(opts.params?.rows);
+  const explicitCols = Number(opts.params?.cols);
+  const defaultRows =
+    Number.isFinite(explicitRows) && explicitRows >= 1
+      ? Math.min(ics.length, Math.round(explicitRows))
+      : Number.isFinite(explicitCols) && explicitCols >= 1
+        ? Math.max(1, Math.ceil(ics.length / Math.round(explicitCols)))
+        : ics.length <= 4
+          ? 1
+          : ics.length <= 10
+            ? 2
+            : Math.min(4, Math.ceil(ics.length / 6));
+
+  const variants: ModuleBlockVariant[] = [
+    synthesizeLayoutForRows(defaultRows, 'v_bus_bank_balanced', false),
+  ];
+  if (defaultRows > 1 && ics.length <= 10) {
+    variants.push(synthesizeLayoutForRows(1, 'v_bus_bank_single_row', false));
+  } else if (defaultRows === 1 && ics.length >= 4) {
+    variants.push(synthesizeLayoutForRows(2, 'v_bus_bank_2row', false));
+  }
+  if (allowBottomPassives && supportParts.length >= 2) {
+    variants.push(synthesizeLayoutForRows(defaultRows, 'v_bus_bank_bot_decap', true));
+  }
+
+  return {
+    blockId: opts.blockId,
+    title: opts.title ?? opts.blockId,
+    strategy: 'block.ic_bus_bank',
+    refs: bodies.map((b) => b.ref),
+    anchorRef: ics[0]?.ref,
+    edgePreference: opts.edgePreference ?? null,
+    domain: opts.domain ?? 'digital',
+    heatWeight: opts.heatWeight ?? 0,
+    activeVariantId: variants[0].variantId,
+    variants,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export interface IcStreetTightPair {
+  refA: string;
+  refB: string;
+  axis: 'row' | 'col';
+  gapMm: number;
+  recommendedStreetMm: number;
+}
+
+export interface IcStreetDensityAudit {
+  icCount: number;
+  tightStreetCount: number;
+  passivesBlockingStreetCount: number;
+  tightStreets: IcStreetTightPair[];
+  passivesBlockingStreets: string[];
+  boardUtilizationPct?: number;
+  shouldRelaxLayout: boolean;
+  warning?: string;
+}
+
+export interface IcStreetAuditPartInput {
+  ref: string;
+  layer: number;
+  pinCount: number;
+  boundsMm: { minX: number; minY: number; maxX: number; maxY: number };
+  nonGndNetCount: number;
+}
+
+/**
+ * Fast (<2 ms) deterministic pre-landing & pre-routing IC street density audit.
+ * Catches the classic "40% empty board + 1.5~2.5 mm crammed IC rows stuffed with passives" trap
+ * BEFORE Stage 2 lands or BEFORE Stage 3 burns 20 rounds of routing whack-a-mole!
+ */
+export function auditIcStreetDensity(
+  items: ReadonlyArray<IcStreetAuditPartInput>,
+  opts: {
+    boardAreaMm2?: number;
+    occupiedAreaMm2?: number;
+    minRowStreetMm?: number;
+  } = {},
+): IcStreetDensityAudit {
+  const minRowStreetMm = opts.minRowStreetMm ?? 3.0;
+  const isMultiPinIc = (it: IcStreetAuditPartInput) =>
+    it.pinCount >= 8 || (it.pinCount >= 6 && /^(?:U|IC)\d/i.test(it.ref));
+  const isSmallPassive = (it: IcStreetAuditPartInput) =>
+    it.pinCount > 0 && it.pinCount <= 3 && /^(?:C|R|L|FB|D)\d/i.test(it.ref);
+
+  const ics = items.filter(isMultiPinIc);
+  const passives = items.filter(isSmallPassive);
+  const tightStreets: IcStreetTightPair[] = [];
+  const blockingPassiveSet = new Set<string>();
+
+  for (let i = 0; i < ics.length; i++) {
+    const a = ics[i];
+    const aW = Math.max(0.5, a.boundsMm.maxX - a.boundsMm.minX);
+    const aH = Math.max(0.5, a.boundsMm.maxY - a.boundsMm.minY);
+    for (let j = i + 1; j < ics.length; j++) {
+      const b = ics[j];
+      if (a.layer !== b.layer) continue;
+      const bW = Math.max(0.5, b.boundsMm.maxX - b.boundsMm.minX);
+      const bH = Math.max(0.5, b.boundsMm.maxY - b.boundsMm.minY);
+
+      const ovX = Math.min(a.boundsMm.maxX, b.boundsMm.maxX) - Math.max(a.boundsMm.minX, b.boundsMm.minX);
+      const ovY = Math.min(a.boundsMm.maxY, b.boundsMm.maxY) - Math.max(a.boundsMm.minY, b.boundsMm.minY);
+      const gapX = Math.max(0, Math.max(a.boundsMm.minX - b.boundsMm.maxX, b.boundsMm.minX - a.boundsMm.maxX));
+      const gapY = Math.max(0, Math.max(a.boundsMm.minY - b.boundsMm.maxY, b.boundsMm.minY - a.boundsMm.maxY));
+
+      // Row-to-row facing IC pair (overlapping along X, separated vertically along Y)
+      if (ovX >= Math.min(2.0, Math.min(aW, bW) * 0.45) && gapY < 4.0) {
+        const streetMinY = Math.min(a.boundsMm.maxY, b.boundsMm.maxY);
+        const streetMaxY = Math.max(a.boundsMm.minY, b.boundsMm.minY);
+        const streetMinX = Math.max(a.boundsMm.minX, b.boundsMm.minX) - 0.5;
+        const streetMaxX = Math.min(a.boundsMm.maxX, b.boundsMm.maxX) + 0.5;
+        // Detect passives crammed right inside the narrow facing street between IC rows
+        if (streetMaxY > streetMinY + 0.2) {
+          for (const p of passives) {
+            if (p.layer !== a.layer) continue;
+            const pcx = (p.boundsMm.minX + p.boundsMm.maxX) * 0.5;
+            const pcy = (p.boundsMm.minY + p.boundsMm.maxY) * 0.5;
+            if (pcx >= streetMinX && pcx <= streetMaxX && pcy >= streetMinY && pcy <= streetMaxY) {
+              blockingPassiveSet.add(p.ref);
+            }
+          }
+        }
+        const combinedNets = a.nonGndNetCount + b.nonGndNetCount;
+        if (gapY < minRowStreetMm && (gapY < 2.2 || combinedNets >= 10)) {
+          const recStreet = Math.min(7.0, Math.max(3.8, Math.round((combinedNets * 0.16 + 2.0) * 2) / 2));
+          tightStreets.push({
+            refA: a.ref,
+            refB: b.ref,
+            axis: 'row',
+            gapMm: Math.round(gapY * 100) / 100,
+            recommendedStreetMm: recStreet,
+          });
+        }
+      } else if (ovY >= Math.min(2.0, Math.min(aH, bH) * 0.45) && gapX < 1.2) {
+        // Side-by-side ICs packed < 1.2 mm apart (zero room for flanking passives or vertical vias)
+        tightStreets.push({
+          refA: a.ref,
+          refB: b.ref,
+          axis: 'col',
+          gapMm: Math.round(gapX * 100) / 100,
+          recommendedStreetMm: 1.8,
+        });
+      }
+    }
+  }
+
+  tightStreets.sort((x, y) => x.gapMm - y.gapMm);
+  const boardUtilizationPct =
+    typeof opts.boardAreaMm2 === 'number' &&
+    opts.boardAreaMm2 > 1 &&
+    typeof opts.occupiedAreaMm2 === 'number'
+      ? Math.round((opts.occupiedAreaMm2 / opts.boardAreaMm2) * 1000) / 10
+      : undefined;
+
+  const hasBoardSlack = boardUtilizationPct === undefined || boardUtilizationPct < 60;
+  const rowTightStreets = tightStreets.filter((t) => t.axis === 'row');
+  const rowTightCount = rowTightStreets.length;
+  const shouldRelaxLayout =
+    hasBoardSlack &&
+    (rowTightCount >= 2 ||
+      blockingPassiveSet.size >= 2 ||
+      (rowTightCount >= 1 && rowTightStreets[0].gapMm < 2.0));
+
+  let warning: string | undefined;
+  if (shouldRelaxLayout) {
+    const sample = tightStreets
+      .slice(0, 3)
+      .map((t) => `${t.refA}↔${t.refB}(${t.gapMm}mm,建议≥${t.recommendedStreetMm}mm)`)
+      .join('、');
+    const utilPart =
+      boardUtilizationPct !== undefined
+        ? `当前板面利用率仅 ${boardUtilizationPct}%（尚有大片空地），但`
+        : '';
+    const passivePart =
+      blockingPassiveSet.size > 0
+        ? `，且 ${blockingPassiveSet.size} 颗阻容（${[...blockingPassiveSet].slice(0, 5).join(', ')}）塞在芯片引脚排间的走廊缝里`
+        : '';
+    warning =
+      `[过密布线走廊预警] ${utilPart}检测到 ${tightStreets.length} 处多脚 IC 排间净距过窄（${sample || '行距<3.0mm'}）${passivePart}。` +
+      `落盘后极易陷入跨板长网布线死胡同！强烈建议先用 block.ic_bus_bank（增大 row_street_mm 至 4.5~6.0 mm、阻容离街）或 eda_pcb_block_pack(dynamic_streets=true) / place.rework_region 疏散芯片排，切勿带着过密布局硬扛布线。`;
+  }
+
+  return {
+    icCount: ics.length,
+    tightStreetCount: tightStreets.length,
+    passivesBlockingStreetCount: blockingPassiveSet.size,
+    tightStreets: tightStreets.slice(0, 12),
+    passivesBlockingStreets: [...blockingPassiveSet].slice(0, 12),
+    ...(boardUtilizationPct !== undefined ? { boardUtilizationPct } : {}),
+    shouldRelaxLayout,
+    ...(warning ? { warning } : {}),
+  };
+}
+
+/** Convenience wrapper running `auditIcStreetDensity` directly on an in-board `Scene`. */
+export function auditSceneIcStreetDensity(scene: Scene): IcStreetDensityAudit {
+  const isGnd = (net: string) =>
+    /^(?:GND|AGND|DGND|PGND|VSS|AVSS|DVSS|EARTH|CHASSIS|0V)(?:$|[_+-])/i.test(net.trim());
+  let occupiedAreaMm2 = 0;
+  const items: IcStreetAuditPartInput[] = [];
+  for (const p of scene.parts) {
+    if (p.addIntoBom === false && p.pins.length === 0) continue;
+    const minX = p.bounds.minXNm / 1e6;
+    const minY = p.bounds.minYNm / 1e6;
+    const maxX = p.bounds.maxXNm / 1e6;
+    const maxY = p.bounds.maxYNm / 1e6;
+    // Only consider parts actually placed inside the board envelope
+    if (
+      p.bounds.maxXNm < scene.board.minXNm ||
+      p.bounds.minXNm > scene.board.maxXNm ||
+      p.bounds.maxYNm < scene.board.minYNm ||
+      p.bounds.minYNm > scene.board.maxYNm
+    ) {
+      continue;
+    }
+    occupiedAreaMm2 += Math.max(0, (maxX - minX) * (maxY - minY));
+    const nonGnd = new Set<string>();
+    for (const pin of p.pins) {
+      const n = (pin.net ?? '').trim();
+      if (n && !isGnd(n)) nonGnd.add(n.toUpperCase());
+    }
+    items.push({
+      ref: p.ref,
+      layer: p.layer === 2 ? 2 : 1,
+      pinCount: p.pins.length,
+      boundsMm: { minX, minY, maxX, maxY },
+      nonGndNetCount: nonGnd.size,
+    });
+  }
+  const boardAreaMm2 =
+    scene.boardAreaMm2 ??
+    ((scene.board.maxXNm - scene.board.minXNm) / 1e6) *
+      ((scene.board.maxYNm - scene.board.minYNm) / 1e6);
+  return auditIcStreetDensity(items, { boardAreaMm2, occupiedAreaMm2 });
+}
+
+/**
  * Builtin `block.power_loop`: straight through-flow power stage (VIN -> Cin -> IC/L -> Cout -> VOUT)
  * combining `Micro` (when available) with hot-loop linear through-flow ordering.
  */
@@ -949,6 +1934,13 @@ export function inferBlockStrategy(
 ): BuiltinBlockStrategy {
   const bodies = resolveModuleBodies(scene, refs);
   if (bodies.length === 0) return 'block.ic_star_micro';
+  // Multi-IC logic/driver/decoder/memory bank (>=3 multi-pin ICs without an explicit single-IC star anchor):
+  // automatically select `block.ic_bus_bank` so inter-row routing streets, 1D barycenter min-crossing
+  // column order, 0°/180° pin-side flip, and off-street decoupling placement are guaranteed from Stage 1!
+  const multiPinIcs = bodies.filter((b) => /^(?:U|IC)\d/i.test(b.ref) && b.pins.length >= 6);
+  if (!anchorRef && multiPinIcs.length >= 3) {
+    return 'block.ic_bus_bank';
+  }
   const hasActiveOrMultiPinAnchor =
     Boolean(anchorRef) ||
     bodies.some((b) => /^(U|IC|MCU|DSP|FPGA|VR|REG|Q|M|T)\d/i.test(b.ref) && b.pins.length >= 3) ||
@@ -1035,31 +2027,120 @@ export function applyNudgesToModuleBlock(
 }
 
 /**
- * Flip all non-locked, non-through-hole, non-edge-connector SMD parts in a block's active variant
- * to `targetLayer` (`1` = Top, `2` = Bottom) while keeping exact Y-mirrored (`M_y`) footprints and layer-aware
- * collision rectangles so Top and Bottom blocks can overlap cleanly in Stage 2 Macro packing!
+ * Flip a module block's active variant to `targetLayer` (`1` = Top, `2` = Bottom).
+ *
+ * When `mirrorBlockRigidly` is true (default for whole-block flip), applies an exact global
+ * dihedral mirror `M_y` across the entire block:
+ *   `(xMm, yMm, rotDeg, layer) -> (xMm, -yMm, (-rotDeg) mod 360, targetLayer)`
+ * Because EasyEDA Pro's native Bottom pose is `R(rot) * M_y` and `M_y * R(rot) = R(-rot) * M_y`,
+ * EVERY relative pad-to-pad distance, asymmetric THT/SMD body offset (e.g. 58×47mm battery holders),
+ * and local track (`layer 1 <-> 2`, `y -> -y`) / via (`y -> -y`) is preserved with 0 new collisions!
+ *
+ * By default (`includeTht: true`), flips BOTH SMD and through-hole parts (like `BT1–BT3`, relays,
+ * headers), skipping only locked (`fixed`) parts and (unless `includeEdgeParts: true`) board-edge
+ * mating connectors.
+ */
+export function flipBlockToLayer(
+  scene: Scene,
+  block: ModuleBlock,
+  targetLayer: 1 | 2,
+  opts: {
+    netMeta?: SynthesizeBlockOptions['netMeta'];
+    includeTht?: boolean;
+    includeEdgeParts?: boolean;
+    mirrorBlockRigidly?: boolean;
+  } = {},
+): ModuleBlock {
+  const active = block.variants.find((v) => v.variantId === block.activeVariantId) ?? block.variants[0];
+  if (!active) return block;
+  const includeTht = opts.includeTht !== false;
+  const includeEdgeParts = opts.includeEdgeParts === true;
+  const mirrorRigidly = opts.mirrorBlockRigidly !== false;
+
+  const byRef = new Map<string, Body>();
+  for (const p of scene.parts) byRef.set(normalizeRefKey(p.ref), p);
+
+  const flipRefs = new Set<string>();
+  for (const pr of active.partsRel) {
+    if (pr.layer === targetLayer) continue;
+    const body = byRef.get(normalizeRefKey(pr.ref));
+    if (!body || body.fixed) continue;
+    if (!includeTht && body.pins.some((p) => p.layer === 12 || p.layer === 3)) continue;
+    if (targetLayer === 2 && !includeEdgeParts && isBoardEdgeOverhangPart(body)) continue;
+    flipRefs.add(normalizeRefKey(pr.ref));
+  }
+  if (flipRefs.size === 0) return block;
+
+  const fullBlockFlip = mirrorRigidly && flipRefs.size === active.partsRel.length;
+  if (!fullBlockFlip) {
+    const nudges: BlockPartNudge[] = [];
+    for (const pr of active.partsRel) {
+      if (flipRefs.has(normalizeRefKey(pr.ref))) {
+        nudges.push({ ref: pr.ref, layer: targetLayer });
+      }
+    }
+    return applyNudgesToModuleBlock(scene, block, nudges, opts.netMeta);
+  }
+
+  // Exact rigid dihedral mirror M_y of the entire block (parts + local tracks + local vias)
+  const flippedPoses = active.partsRel.map((pr) => ({
+    ref: pr.ref,
+    xMm: r4(pr.xMm),
+    yMm: r4(-pr.yMm),
+    rotationDeg: normalizeAngleDeg(-pr.rotationDeg),
+    layer: targetLayer,
+  }));
+  const flippedTracks = active.localTracks?.map((tr) => ({
+    ...tr,
+    layer: tr.layer === 1 ? 2 : tr.layer === 2 ? 1 : tr.layer,
+    pointsMm: tr.pointsMm.map(([px, py]) => [r4(px), r4(-py)] as [number, number]),
+  }));
+  const flippedVias = active.localVias?.map((v) => ({
+    ...v,
+    xMm: r4(v.xMm),
+    yMm: r4(-v.yMm),
+  }));
+
+  const flippedVariantId = `${active.variantId}_side${targetLayer}`;
+  const rawFlippedVariant = buildModuleBlockVariantFromPoses({
+    scene,
+    variantId: flippedVariantId,
+    label: `${active.label} (${targetLayer === 2 ? 'Bottom' : 'Top'})`,
+    poses: flippedPoses,
+    localTracks: flippedTracks,
+    localVias: flippedVias,
+    preserveOrigin: true,
+    netMeta: opts.netMeta,
+  });
+  const flippedVariant = active.localCopperSource
+    ? { ...rawFlippedVariant, localCopperSource: active.localCopperSource }
+    : rawFlippedVariant;
+
+  const keptOthers = block.variants.filter((v) => v.variantId !== flippedVariantId);
+  return {
+    ...block,
+    activeVariantId: flippedVariant.variantId,
+    variants: [flippedVariant, ...keptOthers].slice(0, 4),
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Flip a block's active variant to `targetLayer` (`1` = Top, `2` = Bottom).
+ * Supports BOTH SMD and THT parts (e.g. battery holders `BT1–BT3`) via exact dihedral rigid flip.
  */
 export function flipBlockSmdToLayer(
   scene: Scene,
   block: ModuleBlock,
   targetLayer: 1 | 2,
   netMeta?: SynthesizeBlockOptions['netMeta'],
+  includeTht = true,
 ): ModuleBlock {
-  const active = block.variants.find((v) => v.variantId === block.activeVariantId) ?? block.variants[0];
-  if (!active) return block;
-  const byRef = new Map<string, Body>();
-  for (const p of scene.parts) byRef.set(normalizeRefKey(p.ref), p);
-  const nudges: BlockPartNudge[] = [];
-  for (const pr of active.partsRel) {
-    if (pr.layer === targetLayer) continue;
-    const body = byRef.get(normalizeRefKey(pr.ref));
-    if (!body || body.fixed) continue;
-    if (body.pins.some((p) => p.layer === 12 || p.layer === 3)) continue;
-    if (targetLayer === 2 && isBoardEdgeOverhangPart(body)) continue;
-    nudges.push({ ref: pr.ref, layer: targetLayer });
-  }
-  if (nudges.length === 0) return block;
-  return applyNudgesToModuleBlock(scene, block, nudges, netMeta);
+  return flipBlockToLayer(scene, block, targetLayer, {
+    netMeta,
+    includeTht,
+    mirrorBlockRigidly: true,
+  });
 }
 
 function transformBodyExactForEval(
@@ -1224,6 +2305,8 @@ export async function runBlockPreviewRoute(
   variant: ModuleBlockVariant,
   opts: {
     constraints?: PcbConstraints | null;
+    brief?: PcbBrief | null;
+    physicalOrder?: BlockDeliveryOrderHint | null;
     netWidthsMm?: Record<string, number> | null;
     netClearancesMm?: Record<string, number> | null;
     viaHoleMm?: number;
@@ -1234,7 +2317,7 @@ export async function runBlockPreviewRoute(
     layers?: ReadonlyArray<number>;
     /** Optional override for preview grid pitch in nm (default: 50_800 for small blocks, 101_600 for >=15 conns or >26mm span). */
     gridNm?: number;
-    /** Optional override for Rust worker timeout in ms (default: 20_000..25_000). */
+    /** Optional override for Rust worker timeout in ms (default: workload-based). */
     timeoutMs?: number;
     /** Optional explicit path to `eda-core-cli` binary (useful for diagnostics/testing). */
     binPath?: string;
@@ -1361,23 +2444,26 @@ export async function runBlockPreviewRoute(
     }
   }
 
-  const connections: Route3DConnectionInput[] = [];
+  const effRules = resolveEffectiveDesignRules(scene, opts.constraints);
+  const phaseAConns: Route3DConnectionInput[] = [];
+  const phaseBConns: Route3DConnectionInput[] = [];
   const netWidthsMm: Record<string, number> = {};
   const netViasMm: Record<string, { holeMm: number; diameterMm: number }> = {};
   let minWidthNm = Infinity;
   let minClearNm = Infinity;
   const defaultViaRule = resolveNetRoutingRule('', {
     constraints: opts.constraints,
+    effectiveRules: effRules,
     defaultViaHoleMm: opts.viaHoleMm,
     defaultViaDiameterMm: opts.viaDiameterMm,
   });
   let connIdx = 0;
+  const mapLayer = (l: number) => (l === 12 || l === 3 ? 12 : l === 2 ? 2 : 1);
 
-  const sortedNets = [...padsByNet.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-  for (const [net, list] of sortedNets) {
-    if (list.length < 2) continue;
+  const ensureRuleForNet = (net: string) => {
     const rule = resolveNetRoutingRule(net, {
       constraints: opts.constraints,
+      effectiveRules: effRules,
       overrideWidthsMm: opts.netWidthsMm,
       overrideClearancesMm: opts.netClearancesMm,
       overrideViaHolesMm: opts.netViaHolesMm,
@@ -1389,22 +2475,30 @@ export async function runBlockPreviewRoute(
     netViasMm[net] = { holeMm: rule.viaHoleMm, diameterMm: rule.viaDiameterMm };
     if (rule.widthNm < minWidthNm) minWidthNm = rule.widthNm;
     if (rule.clearanceNm < minClearNm) minClearNm = rule.clearanceNm;
-    const isPower = classifyGnnNet(net).isPower;
+    return rule;
+  };
 
-    // Prim's MST over all pads of this net inside the block (including same-part dual pads e.g. J1 VBUS_IN)
+  const pushMstForPads = (
+    targetArr: Route3DConnectionInput[],
+    net: string,
+    list: Array<{ part: Body; pin: Pin }>,
+    priority: number,
+  ) => {
+    if (list.length < 2) return;
+    const rule = ensureRuleForNet(net);
     const visited = new Set<number>([0]);
     while (visited.size < list.length) {
       let bestU = -1;
       let bestV = -1;
       let bestD = Infinity;
       for (const u of visited) {
-        for (let v = 0; v < list.length; v++) {
-          if (visited.has(v)) continue;
-          const d = Math.hypot(list[u].pin.xNm - list[v].pin.xNm, list[u].pin.yNm - list[v].pin.yNm);
+        for (let vIdx = 0; vIdx < list.length; vIdx++) {
+          if (visited.has(vIdx)) continue;
+          const d = Math.hypot(list[u].pin.xNm - list[vIdx].pin.xNm, list[u].pin.yNm - list[vIdx].pin.yNm);
           if (d < bestD) {
             bestD = d;
             bestU = u;
-            bestV = v;
+            bestV = vIdx;
           }
         }
       }
@@ -1412,8 +2506,7 @@ export async function runBlockPreviewRoute(
       visited.add(bestV);
       const a = list[bestU].pin;
       const b = list[bestV].pin;
-      const mapLayer = (l: number) => (l === 12 || l === 3 ? 12 : l === 2 ? 2 : 1);
-      connections.push({
+      targetArr.push({
         id: `pv_${++connIdx}`,
         net,
         fromLayer: mapLayer(a.layer),
@@ -1422,16 +2515,78 @@ export async function runBlockPreviewRoute(
         toPt: { xNm: b.xNm, yNm: b.yNm },
         fromBounds: a.bounds,
         toBounds: b.bounds,
-        // Let narrow signals claim clean direct top exits first while wider power trunks bridge cleanly under-body
-        priority: isPower ? 10 : 15,
+        priority,
         widthNm: rule.widthNm,
         clearanceNm: rule.clearanceNm,
         viaHoleNm: rule.viaHoleNm,
         viaDiameterNm: rule.viaDiameterNm,
       });
     }
+  };
+
+  // V49 P0-2: Two-phase branch-prioritized Stage-1 preview routing:
+  //   Phase A = `must_local` branches (guaranteed budget, protected, never dropped if Phase B times out)
+  //   Phase B = `prefer_local` compact branches (explicitly skips `joint_plan` long-span outliers & `global` trunks)
+  const localPadByName = new Map<string, { part: Body; pin: Pin }>();
+  for (const [, list] of padsByNet) {
+    for (const item of list) {
+      localPadByName.set(`${normalizeRefKey(item.part.ref)}.${item.pin.number}`, item);
+    }
+  }
+  const classified = classifyBlockBranches(
+    scene,
+    { ...block, activeVariantId: variant.variantId },
+    { brief: opts.brief, constraints: opts.constraints, physicalOrder: opts.physicalOrder },
+  );
+  const coveredEdgeKeys = new Set<string>();
+  const addBranchEdges = (
+    targetArr: Route3DConnectionInput[],
+    branch: { net: string; pins: string[] },
+    priority: number,
+  ) => {
+    const items = branch.pins
+      .map((name) => localPadByName.get(name))
+      .filter((x): x is { part: Body; pin: Pin } => Boolean(x));
+    if (items.length < 2) return;
+    const beforeLen = targetArr.length;
+    pushMstForPads(targetArr, branch.net, items, priority);
+    // Deduplicate identical pad-pair edges when a `prefer_local` cluster overlaps a `must_local` pair
+    for (let i = targetArr.length - 1; i >= beforeLen; i--) {
+      const c = targetArr[i];
+      const pA = `${c.fromPt.xNm},${c.fromPt.yNm}`;
+      const pB = `${c.toPt.xNm},${c.toPt.yNm}`;
+      const ek = `${c.net}\0${pA < pB ? `${pA}|${pB}` : `${pB}|${pA}`}`;
+      if (coveredEdgeKeys.has(ek)) {
+        targetArr.splice(i, 1);
+      } else {
+        coveredEdgeKeys.add(ek);
+      }
+    }
+  };
+
+  for (const br of classified.branches) {
+    if (br.responsibility === 'must_local') {
+      addBranchEdges(phaseAConns, br, 120);
+    }
+  }
+  for (const br of classified.branches) {
+    if (br.responsibility === 'prefer_local') {
+      const isPower = classifyGnnNet(br.net).isPower;
+      addBranchEdges(phaseBConns, br, isPower ? 20 : 40);
+    }
   }
 
+  // Fallback for minimal/legacy synthetic blocks whose only net was classified `joint_plan`
+  if (phaseAConns.length === 0 && phaseBConns.length === 0) {
+    const sortedNets = [...padsByNet.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    for (const [net, list] of sortedNets) {
+      if (list.length < 2) continue;
+      const isPower = classifyGnnNet(net).isPower;
+      pushMstForPads(phaseBConns, net, list, isPower ? 10 : 15);
+    }
+  }
+
+  const connections: Route3DConnectionInput[] = [...phaseAConns, ...phaseBConns];
   if (connections.length === 0) return undefined;
 
   const makeWindow = (apronNm: number) => ({
@@ -1445,14 +2600,19 @@ export async function runBlockPreviewRoute(
   const previewLayers = resolveDefaultRoutingLayers(scene, {
     ...(opts.layers?.length ? { requestedLayers: opts.layers } : {}),
   });
-  const resolvedMinWidthNm = Number.isFinite(minWidthNm) ? minWidthNm : 200_000;
-  const resolvedMinClearNm = Number.isFinite(minClearNm) ? minClearNm : 152_000;
+  const resolvedMinWidthNm = Number.isFinite(minWidthNm) ? minWidthNm : Math.round(effRules.defaultTrackWidthMm * 1e6);
+  const resolvedMinClearNm = Number.isFinite(minClearNm) ? minClearNm : Math.round(effRules.defaultClearanceMm * 1e6);
+  const floorWidthNm = Math.round(effRules.minTrackWidthMm * 1e6);
   const hasWidePreviewConn = connections.some((c) => (c.widthNm ?? resolvedMinWidthNm) > 200_000);
   const previewBaseWidthNm = hasWidePreviewConn
-    ? Math.max(100_000, Math.min(resolvedMinWidthNm, 150_000))
-    : Math.max(100_000, resolvedMinWidthNm);
-  const effectiveViaHoleNm = Math.max(100_000, defaultViaRule.viaHoleNm);
-  const effectiveViaDiamNm = Math.max(effectiveViaHoleNm + 100_000, defaultViaRule.viaDiameterNm);
+    ? Math.max(floorWidthNm, Math.min(resolvedMinWidthNm, Math.max(150_000, floorWidthNm)))
+    : Math.max(floorWidthNm, resolvedMinWidthNm);
+  const effectiveViaHoleNm = Math.max(Math.round(effRules.minViaHoleMm * 1e6), defaultViaRule.viaHoleNm);
+  const effectiveViaDiamNm = Math.max(
+    Math.round(effRules.minViaDiameterMm * 1e6),
+    effectiveViaHoleNm + 100_000,
+    defaultViaRule.viaDiameterNm,
+  );
 
   // Adaptive voxel pitch & timeout: fine 2 mil (50.8 um) for small blocks, 4 mil (101.6 um) for
   // denser multi-IC blocks (>14 connections or >26mm span) to avoid 15s timeouts while preserving clearance accuracy.
@@ -1466,9 +2626,7 @@ export async function runBlockPreviewRoute(
   const baseTimeoutMs =
     typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs >= 1_000
       ? Math.round(opts.timeoutMs)
-      : connections.length > 14
-        ? 25_000
-        : 20_000;
+      : previewBudgetMs(localBodies, connections.length, previewLayers.length);
 
   type PreviewAttempt = {
     res: Awaited<ReturnType<typeof route3DWithRustWorker>>;
@@ -1478,9 +2636,14 @@ export async function runBlockPreviewRoute(
     gridNm: number;
   };
 
-  // Route tight inside a 1.2mm apron first so inherited block copper stays compact inside the block silhouette;
-  // only expand to 2.5mm if any intra-block connection could not finish inside the tight window.
-  const runAtApron = async (apronNm: number, gridNm: number, timeoutMs: number): Promise<PreviewAttempt> => {
+  const runBatchAtApron = async (
+    batchConns: Route3DConnectionInput[],
+    apronNm: number,
+    gridNm: number,
+    timeoutMs: number,
+    priorLines: Array<{ layer: number; net: string; widthNm: number; a: { xNm: number; yNm: number }; b: { xNm: number; yNm: number } }> = [],
+    priorObs: Route3DObstacleInput[] = [],
+  ): Promise<PreviewAttempt> => {
     const window = makeWindow(apronNm);
     const t0 = Date.now();
     try {
@@ -1488,17 +2651,17 @@ export async function runBlockPreviewRoute(
         {
           gridNm,
           trackWidthNm: previewBaseWidthNm,
-          clearanceNm: Math.max(100_000, resolvedMinClearNm),
+          clearanceNm: Math.max(Math.round(effRules.minClearanceMm * 1e6), resolvedMinClearNm),
           viaHoleNm: effectiveViaHoleNm,
           viaDiameterNm: effectiveViaDiamNm,
           allowVias: opts.allowVias !== false,
           layers: previewLayers,
           window,
           usable: window,
-          obstacles,
-          existingLines: [],
+          obstacles: [...obstacles, ...priorObs],
+          existingLines: priorLines,
           pads,
-          connections,
+          connections: batchConns,
           hints: bodyKeepoutHints,
         },
         { timeoutMs, ...(opts.binPath !== undefined ? { binPath: opts.binPath } : {}) },
@@ -1511,40 +2674,257 @@ export async function runBlockPreviewRoute(
     }
   };
 
-  let attempt = await runAtApron(1_200_000, initialGridNm, baseTimeoutMs);
-  // If a fine 2-mil preview timed out, automatically fall back once to 4-mil (4x fewer voxels)
-  // so complex local blocks still get fast visual preview copper without silent failure.
-  if (!attempt.res && attempt.timedOut && initialGridNm < 101_600) {
-    attempt = await runAtApron(1_200_000, 101_600, Math.min(18_000, baseTimeoutMs));
-  }
-  let rustRes = attempt.res;
-  let usedGridNm = attempt.gridNm;
-  if (rustRes && rustRes.unresolved.length > 0 && attempt.elapsedMs < 8_000) {
-    const wider = await runAtApron(2_500_000, usedGridNm, Math.min(15_000, baseTimeoutMs));
-    if (wider.res && wider.res.unresolved.length < rustRes.unresolved.length) {
-      rustRes = wider.res;
+  const runPhaseWithFallback = async (
+    batchConns: Route3DConnectionInput[],
+    budgetMs: number,
+    priorLines: Array<{ layer: number; net: string; widthNm: number; a: { xNm: number; yNm: number }; b: { xNm: number; yNm: number } }> = [],
+    priorObs: Route3DObstacleInput[] = [],
+  ) => {
+    let att = await runBatchAtApron(batchConns, 1_200_000, initialGridNm, Math.max(800, budgetMs), priorLines, priorObs);
+    if (!att.res && att.timedOut && initialGridNm < 101_600) {
+      att = await runBatchAtApron(
+        batchConns,
+        1_200_000,
+        101_600,
+        Math.max(800, Math.min(18_000, budgetMs)),
+        priorLines,
+        priorObs,
+      );
     }
+    let bestRes = att.res;
+    let totalBatchElapsedMs = att.elapsedMs;
+    if (bestRes && bestRes.unresolved.length > 0 && totalBatchElapsedMs < Math.min(8_000, budgetMs * 0.65)) {
+      const wider = await runBatchAtApron(
+        batchConns,
+        2_500_000,
+        att.gridNm,
+        Math.max(800, Math.min(15_000, budgetMs - totalBatchElapsedMs)),
+        priorLines,
+        priorObs,
+      );
+      totalBatchElapsedMs += wider.elapsedMs;
+      if (wider.res && wider.res.unresolved.length < bestRes.unresolved.length) {
+        bestRes = wider.res;
+      }
+    }
+    // Fine-grid (2 mil) incremental rescue pass for the few tight-pitch RN/SOIC connections that failed at 4 mil
+    if (
+      bestRes &&
+      bestRes.unresolved.length > 0 &&
+      att.gridNm > 50_800 &&
+      budgetMs - totalBatchElapsedMs >= 1_200
+    ) {
+      const unresolvedIds = new Set(bestRes.unresolved.map((u) => u.connId));
+      const unresolvedNets = new Set(bestRes.unresolved.map((u) => u.net));
+      const rescueConns = batchConns.filter(
+        (c) => unresolvedIds.has(c.id) || (unresolvedIds.size === 0 && unresolvedNets.has(c.net)),
+      );
+      if (rescueConns.length > 0 && rescueConns.length < batchConns.length) {
+        const rescuePriorLines = [
+          ...priorLines,
+          ...bestRes.tracks.map((t) => ({
+            layer: t.layer,
+            net: t.net,
+            widthNm: t.widthNm,
+            a: t.a,
+            b: t.b,
+          })),
+        ];
+        const rescuePriorObs = [
+          ...priorObs,
+          ...bestRes.vias.map((v) => {
+            const rad = Math.round(v.diameterNm * 0.5);
+            return {
+              layer: 12,
+              net: v.net,
+              bounds: {
+                minXNm: v.xNm - rad,
+                minYNm: v.yNm - rad,
+                maxXNm: v.xNm + rad,
+                maxYNm: v.yNm + rad,
+              },
+            };
+          }),
+        ];
+        const rescue = await runBatchAtApron(
+          rescueConns,
+          2_500_000,
+          50_800,
+          Math.max(1_000, Math.min(10_000, budgetMs - totalBatchElapsedMs)),
+          rescuePriorLines,
+          rescuePriorObs,
+        );
+        totalBatchElapsedMs += rescue.elapsedMs;
+        if (rescue.res && rescue.res.tracks.length > 0) {
+          const rescuedConnIds = new Set(rescue.res.tracks.map((t) => t.connId));
+          const stillUnresolved = rescue.res.unresolved;
+          bestRes = {
+            ...bestRes,
+            durationMs: bestRes.durationMs + rescue.res.durationMs,
+            tracks: [...bestRes.tracks, ...rescue.res.tracks],
+            vias: [...bestRes.vias, ...rescue.res.vias],
+            unresolved: [
+              ...bestRes.unresolved.filter(
+                (u) => !rescuedConnIds.has(u.connId) && !rescueConns.some((c) => c.id === u.connId),
+              ),
+              ...stillUnresolved,
+            ],
+          };
+        }
+      }
+    }
+    return { att: { ...att, elapsedMs: totalBatchElapsedMs }, res: bestRes };
+  };
+
+  const mergedTracks: BlockPreviewRoute['tracks'] = [];
+  const mergedVias: BlockPreviewRoute['vias'] = [];
+  const mergedUnresolved: Array<{ net: string; reason: string }> = [];
+  const routedIds = new Set<string>();
+  let totalWireNm = 0;
+  let totalDurationMs = 0;
+  let usedGridNm = initialGridNm;
+  let anyTimedOut = false;
+  let lastError: string | undefined;
+
+  const collectResult = (res: NonNullable<Awaited<ReturnType<typeof route3DWithRustWorker>>>) => {
+    totalDurationMs += res.durationMs;
+    for (const t of res.tracks) {
+      routedIds.add(t.connId);
+      totalWireNm += Math.hypot(t.b.xNm - t.a.xNm, t.b.yNm - t.a.yNm);
+      mergedTracks.push({
+        net: t.net,
+        layer: t.layer,
+        widthMm: r4(t.widthNm / 1e6),
+        aMm: [r4(t.a.xNm / 1e6), r4(t.a.yNm / 1e6)],
+        bMm: [r4(t.b.xNm / 1e6), r4(t.b.yNm / 1e6)],
+      });
+    }
+    for (const v of res.vias) {
+      mergedVias.push({
+        net: v.net,
+        xMm: r4(v.xNm / 1e6),
+        yMm: r4(v.yNm / 1e6),
+        holeMm: r4(v.holeNm / 1e6),
+        diameterMm: r4(v.diameterNm / 1e6),
+      });
+    }
+    for (const u of res.unresolved) {
+      mergedUnresolved.push({ net: u.net, reason: u.reason });
+    }
+  };
+
+  const useTwoPhase = phaseAConns.length > 0 && phaseBConns.length > 0;
+  if (useTwoPhase) {
+    // Phase A: guaranteed proportional budget (45%..75%) for `must_local` branches
+    const mustShare = phaseAConns.length / Math.max(1, phaseAConns.length + phaseBConns.length);
+    const phaseAFrac = Math.min(0.75, Math.max(0.45, mustShare + 0.12));
+    const phaseABudget = Math.max(1_500, Math.floor(baseTimeoutMs * phaseAFrac));
+    const phaseA = await runPhaseWithFallback(phaseAConns, phaseABudget);
+    usedGridNm = phaseA.att.gridNm;
+    const priorLines: Array<{ layer: number; net: string; widthNm: number; a: { xNm: number; yNm: number }; b: { xNm: number; yNm: number } }> = [];
+    const priorObs: Route3DObstacleInput[] = [];
+    if (phaseA.res) {
+      collectResult(phaseA.res);
+      for (const t of phaseA.res.tracks) {
+        priorLines.push({ layer: t.layer, net: t.net, widthNm: t.widthNm, a: t.a, b: t.b });
+      }
+      for (const v of phaseA.res.vias) {
+        const rad = Math.round(v.diameterNm * 0.5);
+        priorObs.push({
+          layer: 12,
+          net: v.net,
+          bounds: { minXNm: v.xNm - rad, minYNm: v.yNm - rad, maxXNm: v.xNm + rad, maxYNm: v.yNm + rad },
+        });
+      }
+    } else {
+      anyTimedOut ||= phaseA.att.timedOut;
+      lastError = phaseA.att.error;
+      for (const c of phaseAConns) {
+        mergedUnresolved.push({ net: c.net, reason: phaseA.att.timedOut ? 'preview_timeout' : 'preview_error' });
+      }
+    }
+
+    // Phase B: route `prefer_local` incrementally on top of Phase A's verified copper
+    const phaseBBudget = Math.max(1_200, baseTimeoutMs - phaseA.att.elapsedMs);
+    const phaseB = await runPhaseWithFallback(phaseBConns, phaseBBudget, priorLines, priorObs);
+    usedGridNm = phaseB.att.gridNm;
+    if (phaseB.res) {
+      collectResult(phaseB.res);
+    } else {
+      anyTimedOut ||= phaseB.att.timedOut;
+      lastError ??= phaseB.att.error;
+      for (const c of phaseBConns) {
+        mergedUnresolved.push({ net: c.net, reason: phaseB.att.timedOut ? 'preview_timeout' : 'preview_error' });
+      }
+    }
+
+    // If BOTH phases failed with 0 routed tracks, report explicit unavailable/timeout diagnostic
+    if (!phaseA.res && !phaseB.res) {
+      const status: BlockPreviewRoute['status'] = anyTimedOut
+        ? 'timeout'
+        : lastError
+          ? 'error'
+          : 'unavailable';
+      const detail = lastError ?? 'Rust eda-core-cli 二进制不可用';
+      return {
+        engine: 'rust-3d',
+        status,
+        budgetMs: baseTimeoutMs,
+        error: `局部沙盒两阶段预览布线${status === 'timeout' ? '超时' : status === 'unavailable' ? '不可用' : '异常'} (${phaseA.att.elapsedMs + phaseB.att.elapsedMs}ms, ${connections.length} 条连接, grid=${r4(usedGridNm / 1e6)}mm, layers=${JSON.stringify(previewLayers)}): ${detail}`,
+        gridMm: r4(usedGridNm / 1e6),
+        routedConns: 0,
+        totalConns: connections.length,
+        viaCount: 0,
+        totalWirelengthMm: 0,
+        durationMs: phaseA.att.elapsedMs + phaseB.att.elapsedMs,
+        netWidthsMm,
+        netViasMm,
+        tracks: [],
+        vias: [],
+        unresolved: mergedUnresolved,
+      };
+    }
+
+    return {
+      engine: 'rust-3d',
+      status: anyTimedOut ? 'timeout' : 'ok',
+      budgetMs: baseTimeoutMs,
+      ...(anyTimedOut && lastError ? { error: `Phase B 局部次优支路超时，已完整保底保留 Phase A 必布局部铜线：${lastError}` } : {}),
+      gridMm: r4(usedGridNm / 1e6),
+      routedConns: routedIds.size,
+      totalConns: connections.length,
+      viaCount: mergedVias.length,
+      totalWirelengthMm: r4(totalWireNm / 1e6),
+      durationMs: totalDurationMs,
+      netWidthsMm,
+      netViasMm,
+      tracks: mergedTracks,
+      vias: mergedVias,
+      unresolved: mergedUnresolved,
+    };
   }
 
-  // Never silently drop preview_route on timeout/error: always return an explicit diagnostic payload
-  // so agents never mistake a worker timeout for a routing topology limit or judge block!
-  if (!rustRes) {
-    const status: BlockPreviewRoute['status'] = attempt.timedOut
+  // Single-phase fast path (when only Phase A or only Phase B exists)
+  const single = await runPhaseWithFallback(connections, baseTimeoutMs);
+  usedGridNm = single.att.gridNm;
+  if (!single.res) {
+    const status: BlockPreviewRoute['status'] = single.att.timedOut
       ? 'timeout'
-      : attempt.error
+      : single.att.error
         ? 'error'
         : 'unavailable';
-    const detail = attempt.error ?? 'Rust eda-core-cli 二进制不可用';
+    const detail = single.att.error ?? 'Rust eda-core-cli 二进制不可用';
     return {
       engine: 'rust-3d',
       status,
-      error: `局部沙盒预览布线${status === 'timeout' ? '超时' : status === 'unavailable' ? '不可用' : '异常'} (${attempt.elapsedMs}ms, ${connections.length} 条连接, grid=${r4(usedGridNm / 1e6)}mm, layers=${JSON.stringify(previewLayers)}): ${detail}。局部预览仅作快速可行性探针，不会阻塞块收口；跨块与复杂网请在最终落盘后由 route.rust_3d 分批布通。`,
+      budgetMs: baseTimeoutMs,
+      error: `局部沙盒预览布线${status === 'timeout' ? '超时' : status === 'unavailable' ? '不可用' : '异常'} (${single.att.elapsedMs}ms, ${connections.length} 条连接, grid=${r4(usedGridNm / 1e6)}mm, layers=${JSON.stringify(previewLayers)}): ${detail}`,
       gridMm: r4(usedGridNm / 1e6),
       routedConns: 0,
       totalConns: connections.length,
       viaCount: 0,
       totalWirelengthMm: 0,
-      durationMs: attempt.elapsedMs,
+      durationMs: single.att.elapsedMs,
       netWidthsMm,
       netViasMm,
       tracks: [],
@@ -1556,41 +2936,22 @@ export async function runBlockPreviewRoute(
     };
   }
 
-  const routedIds = new Set(rustRes.tracks.map((t) => t.connId));
-  let wireNm = 0;
-  const tracks = rustRes.tracks.map((t) => {
-    wireNm += Math.hypot(t.b.xNm - t.a.xNm, t.b.yNm - t.a.yNm);
-    return {
-      net: t.net,
-      layer: t.layer,
-      widthMm: r4(t.widthNm / 1e6),
-      aMm: [r4(t.a.xNm / 1e6), r4(t.a.yNm / 1e6)] as [number, number],
-      bMm: [r4(t.b.xNm / 1e6), r4(t.b.yNm / 1e6)] as [number, number],
-    };
-  });
-  const vias = rustRes.vias.map((v) => ({
-    net: v.net,
-    xMm: r4(v.xNm / 1e6),
-    yMm: r4(v.yNm / 1e6),
-    holeMm: r4(v.holeNm / 1e6),
-    diameterMm: r4(v.diameterNm / 1e6),
-  }));
-  const unresolved = rustRes.unresolved.map((u) => ({ net: u.net, reason: u.reason }));
-
+  collectResult(single.res);
   return {
     engine: 'rust-3d',
     status: 'ok',
+    budgetMs: baseTimeoutMs,
     gridMm: r4(usedGridNm / 1e6),
     routedConns: routedIds.size,
     totalConns: connections.length,
-    viaCount: vias.length,
-    totalWirelengthMm: r4(wireNm / 1e6),
-    durationMs: rustRes.durationMs,
+    viaCount: mergedVias.length,
+    totalWirelengthMm: r4(totalWireNm / 1e6),
+    durationMs: totalDurationMs,
     netWidthsMm,
     netViasMm,
-    tracks,
-    vias,
-    unresolved,
+    tracks: mergedTracks,
+    vias: mergedVias,
+    unresolved: mergedUnresolved,
   };
 }
 
@@ -1751,12 +3112,415 @@ export function filterMultiIcSingleAnchorAlerts(
   return { alerts: filtered, notes };
 }
 
+export interface BlockOrientationIssue {
+  ref: string;
+  currentRotDeg: number;
+  recommendedRotDeg: number;
+  crossingsBefore: number;
+  crossingsAfter: number;
+  hpwlBeforeMm: number;
+  hpwlAfterMm: number;
+  hint: string;
+}
+
+export interface BlockRowOrderSwap {
+  refA: string;
+  refB: string;
+  axis: 'row' | 'col';
+  crossingsBefore: number;
+  crossingsAfter: number;
+  hpwlSavedMm: number;
+  hint: string;
+}
+
+export interface BlockTopologyAudit {
+  orientationIssues: BlockOrientationIssue[];
+  rowOrderSwaps: BlockRowOrderSwap[];
+  totalLocalCrossings: number;
+  alerts: BlockJudgeAlert[];
+}
+
+function segmentsProperlyIntersect2D(
+  a1: number,
+  a2: number,
+  b1: number,
+  b2: number,
+  c1: number,
+  c2: number,
+  d1: number,
+  d2: number,
+): boolean {
+  if (
+    Math.hypot(a1 - c1, a2 - c2) < 1e-3 ||
+    Math.hypot(a1 - d1, a2 - d2) < 1e-3 ||
+    Math.hypot(b1 - c1, b2 - c2) < 1e-3 ||
+    Math.hypot(b1 - d1, b2 - d2) < 1e-3
+  ) {
+    return false;
+  }
+  const ccw = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    (ry - py) * (qx - px) - (qy - py) * (rx - px);
+  const d1v = ccw(a1, a2, b1, b2, c1, c2);
+  const d2v = ccw(a1, a2, b1, b2, d1, d2);
+  const d3v = ccw(c1, c2, d1, d2, a1, a2);
+  const d4v = ccw(c1, c2, d1, d2, b1, b2);
+  return (
+    ((d1v > 1e-5 && d2v < -1e-5) || (d1v < -1e-5 && d2v > 1e-5)) &&
+    ((d3v > 1e-5 && d4v < -1e-5) || (d3v < -1e-5 && d4v > 1e-5))
+  );
+}
+
 /**
- * Seamless full-block `Micro-Judge` guardrail + 1-round deterministic Auto-Polish:
- * - Evaluates ANY block's active variant (regardless of strategy, script, or nudges).
- * - When `autoPolish !== false` and `Micro-Judge` flags `pad_polarity_flipped` or
- *   `self_gnd_blocking` on rotatable 2-pin passives (`R/C/FB/L`), tries a 180° flip
- *   and adopts it ONLY if judge score strictly improves (or alert count drops) with
+ * Deterministic P0 block topology audit (runs on BOTH auto-synthesized AND LLM `script` variants):
+ * 1. Flipped-orientation / back-to-back detector (`RN15`/`U60` style): checks whether rotating a part
+ *    (180°, or ±90° when footprint aspect matches) eliminates local pad-to-partner crossings / HPWL.
+ * 2. Same-row sibling inversion detector (`RN6-RN8-RN7` style): checks whether swapping two same-prefix
+ *    parts aligned on the same horizontal row or vertical column eliminates inter-row bus crossings!
+ */
+export function auditBlockOrientationAndOrdering(
+  scene: Scene,
+  _block: ModuleBlock,
+  variant: ModuleBlockVariant,
+): BlockTopologyAudit {
+  const empty: BlockTopologyAudit = {
+    orientationIssues: [],
+    rowOrderSwaps: [],
+    totalLocalCrossings: 0,
+    alerts: [],
+  };
+  if (variant.partsRel.length < 2) return empty;
+
+  const bodyByKey = new Map<string, Body>();
+  for (const b of scene.parts) bodyByKey.set(normalizeRefKey(b.ref), b);
+
+  type LocalPad = {
+    refKey: string;
+    ref: string;
+    pin: string;
+    netU: string;
+    x: number;
+    y: number;
+  };
+  const padsForPose = (
+    body: Body,
+    xMm: number,
+    yMm: number,
+    rotDeg: number,
+    layer: 1 | 2,
+  ): LocalPad[] => {
+    const rk = normalizeRefKey(body.ref);
+    const xf = computePartRelativeTransform(body.layer, normalizeAngleDeg(body.rotation), layer, rotDeg);
+    const out: LocalPad[] = [];
+    for (const pin of body.pins) {
+      const netU = (pin.net ?? '').trim().toUpperCase();
+      if (!netU || classifyGnnNet(netU).isGnd || classifyGnnNet(netU).isPower) continue;
+      const [ox, oy] = transformPartOffset((pin.xNm - body.xNm) / 1e6, (pin.yNm - body.yNm) / 1e6, xf);
+      out.push({ refKey: rk, ref: body.ref, pin: pin.number, netU, x: xMm + ox, y: yMm + oy });
+    }
+    return out;
+  };
+
+  const padsByPart = new Map<string, LocalPad[]>();
+  const padsByNet = new Map<string, LocalPad[]>();
+  for (const pr of variant.partsRel) {
+    const rk = normalizeRefKey(pr.ref);
+    const body = bodyByKey.get(rk);
+    if (!body) continue;
+    const lp = padsForPose(body, pr.xMm, pr.yMm, pr.rotationDeg, pr.layer);
+    padsByPart.set(rk, lp);
+    for (const p of lp) {
+      const arr = padsByNet.get(p.netU) ?? [];
+      arr.push(p);
+      padsByNet.set(p.netU, arr);
+    }
+  }
+
+  // Only consider low-fanout signal nets (2..4 pads inside the block) to avoid global clock/enable bus noise
+  const localSignalNets = new Set<string>();
+  for (const [netU, list] of padsByNet.entries()) {
+    const uniqueParts = new Set(list.map((p) => p.refKey));
+    if (uniqueParts.size >= 2 && list.length <= 6) {
+      localSignalNets.add(netU);
+    }
+  }
+  if (localSignalNets.size === 0) return empty;
+
+  type Seg = { netU: string; refA: string; refB: string; x1: number; y1: number; x2: number; y2: number };
+  const buildEdgesForParts = (
+    partKeys: ReadonlySet<string>,
+    overridePads?: Map<string, LocalPad[]>,
+  ): { segs: Seg[]; hpwl: number } => {
+    const segs: Seg[] = [];
+    let hpwl = 0;
+    const seenPair = new Set<string>();
+    for (const rk of partKeys) {
+      const myPads = overridePads?.get(rk) ?? padsByPart.get(rk) ?? [];
+      for (const mp of myPads) {
+        if (!localSignalNets.has(mp.netU)) continue;
+        // Find nearest partner pad on a DIFFERENT part for this net
+        let bestPartner: LocalPad | null = null;
+        let bestD = Infinity;
+        const netList = padsByNet.get(mp.netU) ?? [];
+        for (const cand of netList) {
+          if (cand.refKey === rk) continue;
+          const actual = overridePads?.get(cand.refKey)?.find((p) => p.pin === cand.pin) ?? cand;
+          const d = Math.hypot(actual.x - mp.x, actual.y - mp.y);
+          if (d < bestD) {
+            bestD = d;
+            bestPartner = actual;
+          }
+        }
+        if (!bestPartner) continue;
+        const edgeKey =
+          mp.refKey < bestPartner.refKey
+            ? `${mp.netU}|${mp.refKey}.${mp.pin}|${bestPartner.refKey}.${bestPartner.pin}`
+            : `${mp.netU}|${bestPartner.refKey}.${bestPartner.pin}|${mp.refKey}.${mp.pin}`;
+        if (seenPair.has(edgeKey)) continue;
+        seenPair.add(edgeKey);
+        hpwl += bestD;
+        segs.push({
+          netU: mp.netU,
+          refA: mp.refKey,
+          refB: bestPartner.refKey,
+          x1: mp.x,
+          y1: mp.y,
+          x2: bestPartner.x,
+          y2: bestPartner.y,
+        });
+      }
+    }
+    return { segs, hpwl };
+  };
+
+  const countCrossings = (segs: ReadonlyArray<Seg>): number => {
+    let n = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const a = segs[i];
+      for (let j = i + 1; j < segs.length; j++) {
+        const b = segs[j];
+        if (a.netU === b.netU) continue;
+        if (segmentsProperlyIntersect2D(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2)) {
+          n++;
+        }
+      }
+    }
+    return n;
+  };
+
+  // Global local crossing baseline
+  const allPartKeys = new Set(variant.partsRel.map((p) => normalizeRefKey(p.ref)));
+  const globalAll = buildEdgesForParts(allPartKeys);
+  const totalLocalCrossings = countCrossings(globalAll.segs);
+
+  // 1. Flipped-orientation detector (`RN15`/`U60` back-to-back or twisted 2-pin passives)
+  // Skip human-facing / polarity-orientation-constrained UI/display/connector/battery footprints (`DS*`, `SW*`, `J*`, `BT*`).
+  const HUMAN_FACING_FIXED_ORIENT_RE =
+    /^(DS|DISP|LCD|OLED|SEG|LED|SW|KEY|BTN|J|CN|USB|ANT|MIC|SPK|BZ|BT|BAT)\d/i;
+  const orientationIssues: BlockOrientationIssue[] = [];
+  for (const pr of variant.partsRel) {
+    const rk = normalizeRefKey(pr.ref);
+    const body = bodyByKey.get(rk);
+    if (!body || body.fixed || body.pins.length < 2) continue;
+    if (isBoardEdgeOverhangPart(body)) continue;
+    if (HUMAN_FACING_FIXED_ORIENT_RE.test(body.ref)) continue;
+    const myLocalPads = (padsByPart.get(rk) ?? []).filter((p) => localSignalNets.has(p.netU));
+    if (myLocalPads.length < 2) continue;
+
+    // Include partner parts connected to this part so cross-part ratline crossings are captured
+    const neighborhood = new Set<string>([rk]);
+    const baseEval = buildEdgesForParts(neighborhood);
+    if (baseEval.segs.length < 2) continue;
+    const baseCross = countCrossings(baseEval.segs);
+    const baseHpwl = baseEval.hpwl;
+
+    // Always test 180° (preserves exact footprint aspect & collision envelope!); also test ±90° if near-square
+    const bw = pr.localBoundsMm.maxX - pr.localBoundsMm.minX;
+    const bh = pr.localBoundsMm.maxY - pr.localBoundsMm.minY;
+    const nearSquare = Math.abs(bw - bh) <= Math.max(1.2, Math.min(bw, bh) * 0.35);
+    const candRots = nearSquare
+      ? [
+          normalizeAngleDeg(pr.rotationDeg + 180),
+          normalizeAngleDeg(pr.rotationDeg + 90),
+          normalizeAngleDeg(pr.rotationDeg + 270),
+        ]
+      : [normalizeAngleDeg(pr.rotationDeg + 180)];
+
+    let bestRot = pr.rotationDeg;
+    let bestCross = baseCross;
+    let bestHpwl = baseHpwl;
+    for (const candRot of candRots) {
+      const ov = new Map<string, LocalPad[]>([[rk, padsForPose(body, pr.xMm, pr.yMm, candRot, pr.layer)]]);
+      const ev = buildEdgesForParts(neighborhood, ov);
+      const cr = countCrossings(ev.segs);
+      const scoreCur = bestCross * 8.0 + bestHpwl;
+      const scoreNew = cr * 8.0 + ev.hpwl;
+      if (scoreNew + 1e-4 < scoreCur) {
+        bestRot = candRot;
+        bestCross = cr;
+        bestHpwl = ev.hpwl;
+      }
+    }
+
+    const crossDrop = baseCross - bestCross;
+    const hpwlDrop = baseHpwl - bestHpwl;
+    const hpwlPct = baseHpwl > 0.5 ? hpwlDrop / baseHpwl : 0;
+    if (
+      bestRot !== pr.rotationDeg &&
+      (crossDrop >= 2 ||
+        (crossDrop >= 1 && hpwlDrop >= 1.5) ||
+        (hpwlPct >= 0.18 && hpwlDrop >= 2.5))
+    ) {
+      orientationIssues.push({
+        ref: pr.ref,
+        currentRotDeg: pr.rotationDeg,
+        recommendedRotDeg: bestRot,
+        crossingsBefore: baseCross,
+        crossingsAfter: bestCross,
+        hpwlBeforeMm: r4(baseHpwl),
+        hpwlAfterMm: r4(bestHpwl),
+        hint: `${pr.ref} 引脚朝向背对/交叉严重（当前 ${pr.rotationDeg}°→建议旋转至 ${bestRot}°，局部交叉 ${baseCross}→${bestCross}、飞线缩短 ${hpwlDrop.toFixed(1)}mm）`,
+      });
+    }
+  }
+  orientationIssues.sort(
+    (a, b) =>
+      b.crossingsBefore - b.crossingsAfter - (a.crossingsBefore - a.crossingsAfter) ||
+      b.hpwlBeforeMm - b.hpwlAfterMm - (a.hpwlBeforeMm - a.hpwlAfterMm),
+  );
+
+  // 2. Same-row / same-column sibling inversion detector (`RN6 - RN8 - RN7` style!)
+  // Exclude human-ordered UI panels/displays/buttons/connectors (`DS1..DS6` = HH:MM:SS, `SW*`, `J*`) whose visual order is semantic.
+  const HUMAN_ORDERED_SIBLING_RE = /^(DS|DISP|LCD|OLED|SEG|LED|SW|KEY|BTN|J|CN|USB|BT|BAT)$/i;
+  const refPrefix = (ref: string): string => {
+    const m = /^([A-Za-z]+)/.exec(ref.trim());
+    return m ? m[1].toUpperCase() : '';
+  };
+  const rowOrderSwaps: BlockRowOrderSwap[] = [];
+  const byPrefix = new Map<string, typeof variant.partsRel>();
+  for (const pr of variant.partsRel) {
+    const body = bodyByKey.get(normalizeRefKey(pr.ref));
+    if (!body || body.fixed) continue;
+    const pfx = refPrefix(pr.ref);
+    if (!pfx || HUMAN_ORDERED_SIBLING_RE.test(pfx)) continue;
+    const arr = byPrefix.get(pfx) ?? [];
+    arr.push(pr);
+    byPrefix.set(pfx, arr);
+  }
+
+  const seenSwapPairs = new Set<string>();
+  for (const [, group] of byPrefix.entries()) {
+    if (group.length < 2) continue;
+    for (const axis of ['row', 'col'] as const) {
+      // Cluster siblings aligned within 2.0 mm along the orthogonal axis
+      const sorted = [...group].sort((a, b) => (axis === 'row' ? a.yMm - b.yMm : a.xMm - b.xMm));
+      const clusters: Array<typeof variant.partsRel> = [];
+      for (const item of sorted) {
+        const coord = axis === 'row' ? item.yMm : item.xMm;
+        const last = clusters[clusters.length - 1];
+        if (!last) {
+          clusters.push([item]);
+        } else {
+          const baseCoord = axis === 'row' ? last[0].yMm : last[0].xMm;
+          if (Math.abs(coord - baseCoord) <= 2.0) last.push(item);
+          else clusters.push([item]);
+        }
+      }
+      for (const cluster of clusters) {
+        if (cluster.length < 2) continue;
+        // Sort along row axis
+        const line = [...cluster].sort((a, b) => (axis === 'row' ? a.xMm - b.xMm : a.yMm - b.yMm));
+        // Only check sibling pairs with similar footprint size (safe drop-in swap without colliding)
+        for (let i = 0; i < line.length; i++) {
+          for (let j = i + 1; j < Math.min(line.length, i + 4); j++) {
+            const a = line[i];
+            const b = line[j];
+            if (a.layer !== b.layer) continue;
+            const wa = a.localBoundsMm.maxX - a.localBoundsMm.minX;
+            const ha = a.localBoundsMm.maxY - a.localBoundsMm.minY;
+            const wb = b.localBoundsMm.maxX - b.localBoundsMm.minX;
+            const hb = b.localBoundsMm.maxY - b.localBoundsMm.minY;
+            if (Math.abs(wa - wb) > 1.0 || Math.abs(ha - hb) > 1.0) continue;
+
+            const rkA = normalizeRefKey(a.ref);
+            const rkB = normalizeRefKey(b.ref);
+            const pairKey = rkA < rkB ? `${rkA}|${rkB}` : `${rkB}|${rkA}`;
+            if (seenSwapPairs.has(pairKey)) continue;
+            const bodyA = bodyByKey.get(rkA);
+            const bodyB = bodyByKey.get(rkB);
+            if (!bodyA || !bodyB) continue;
+
+            const pairSet = new Set<string>([rkA, rkB]);
+            const beforeEv = buildEdgesForParts(pairSet);
+            if (beforeEv.segs.length < 2) continue;
+            const beforeCross = countCrossings(beforeEv.segs);
+
+            const ov = new Map<string, LocalPad[]>([
+              [rkA, padsForPose(bodyA, b.xMm, b.yMm, a.rotationDeg, a.layer)],
+              [rkB, padsForPose(bodyB, a.xMm, a.yMm, b.rotationDeg, b.layer)],
+            ]);
+            const afterEv = buildEdgesForParts(pairSet, ov);
+            const afterCross = countCrossings(afterEv.segs);
+            const hpwlSaved = beforeEv.hpwl - afterEv.hpwl;
+            const crossDrop = beforeCross - afterCross;
+
+            if (crossDrop >= 2 || (crossDrop >= 1 && hpwlSaved >= 5.0) || (crossDrop >= 0 && hpwlSaved >= 15.0)) {
+              seenSwapPairs.add(pairKey);
+              rowOrderSwaps.push({
+                refA: a.ref,
+                refB: b.ref,
+                axis,
+                crossingsBefore: beforeCross,
+                crossingsAfter: afterCross,
+                hpwlSavedMm: r4(hpwlSaved),
+                hint: `同${axis === 'row' ? '排' : '列'}器件顺序逆序：将 ${a.ref} 与 ${b.ref} 对调位置可消除 ${crossDrop} 处总线交叉、缩短飞线 ${hpwlSaved.toFixed(1)}mm`,
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  rowOrderSwaps.sort(
+    (a, b) =>
+      b.crossingsBefore - b.crossingsAfter - (a.crossingsBefore - a.crossingsAfter) ||
+      b.hpwlSavedMm - a.hpwlSavedMm,
+  );
+
+  const alerts: BlockJudgeAlert[] = [];
+  for (const iss of orientationIssues.slice(0, 6)) {
+    alerts.push({
+      ref: iss.ref,
+      code: 'pad_polarity_flipped',
+      severity: 'error',
+      message: iss.hint,
+      suggestedAction: `将 ${iss.ref} 旋转至 ${iss.recommendedRotDeg}°（跨线 ${iss.crossingsBefore}→${iss.crossingsAfter}）`,
+    });
+  }
+  for (const sw of rowOrderSwaps.slice(0, 6)) {
+    alerts.push({
+      ref: sw.refA,
+      code: 'row_order_inverted',
+      severity: 'error',
+      message: sw.hint,
+      suggestedAction: `互换 ${sw.refA} 与 ${sw.refB} 的${sw.axis === 'row' ? '同排' : '同列'}位置（跨线 ${sw.crossingsBefore}→${sw.crossingsAfter}）`,
+    });
+  }
+
+  return {
+    orientationIssues: orientationIssues.slice(0, 8),
+    rowOrderSwaps: rowOrderSwaps.slice(0, 8),
+    totalLocalCrossings,
+    alerts,
+  };
+}
+
+/**
+ * Evaluate a `ModuleBlock`'s active variant with `Micro-Judge` (real physical OBB + pin-level critic)
+ * PLUS deterministic P0 orientation & same-row ordering audit (`auditBlockOrientationAndOrdering`):
+ * - By default (`autoPolish !== true`), NEVER mutates Agent or Micro poses: only attaches honest
+ *   `judgeScore`, `judgeAlertCount`, `judgeSummary`, `judgeAlerts`, and `topologyAudit`.
+ * - When `autoPolish === true`, runs 1 safe deterministic rotation polish pass for flagged flip parts
+ *   (2-pin passives & `RN*` resistor arrays) and accepts ONLY if score/crossings improve with
  *   zero additional intra-block collisions.
  */
 export async function scoreAndAutoPolishModuleBlock(
@@ -1768,7 +3532,7 @@ export async function scoreAndAutoPolishModuleBlock(
     netMeta?: SynthesizeBlockOptions['netMeta'];
     constraints?: PcbConstraints | null;
   } = {},
-): Promise<{ block: ModuleBlock; autoPolishedRefs: string[] }> {
+): Promise<{ block: ModuleBlock; autoPolishedRefs: string[]; topologyAudit?: BlockTopologyAudit }> {
   const activeIdx = Math.max(
     0,
     block.variants.findIndex((v) => v.variantId === block.activeVariantId),
@@ -1792,7 +3556,24 @@ export async function scoreAndAutoPolishModuleBlock(
     }
   };
 
+  const mergeTopologyAlerts = (
+    baseAlerts: BlockJudgeAlert[],
+    topo: BlockTopologyAudit,
+  ): BlockJudgeAlert[] => {
+    const out = [...baseAlerts];
+    const seen = new Set(out.map((a) => `${normalizeRefKey(a.ref)}:${a.code}`));
+    for (const al of topo.alerts) {
+      const k = `${normalizeRefKey(al.ref)}:${al.code}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(al);
+      }
+    }
+    return out;
+  };
+
   let curVariant: ModuleBlockVariant = active;
+  let topologyAudit = auditBlockOrientationAndOrdering(scene, block, curVariant);
   let evaluated = await runJudge(curVariant);
   if (evaluated) {
     const rep = evaluated.report;
@@ -1804,31 +3585,50 @@ export async function scoreAndAutoPolishModuleBlock(
       rawAlerts,
       opts.constraints,
     );
+    const mergedAlerts = mergeTopologyAlerts(multiIcFiltered.alerts, topologyAudit);
     const noteTail = multiIcFiltered.notes.length
       ? `, multi-IC ok: ${multiIcFiltered.notes.join(' ')}`
       : '';
     curVariant = {
       ...curVariant,
       judgeScore: rep.pref_score,
-      judgeAlertCount: multiIcFiltered.alerts.length,
-      judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${multiIcFiltered.alerts.length}${noteTail})`,
-      judgeAlerts: multiIcFiltered.alerts,
+      judgeAlertCount: mergedAlerts.length,
+      judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${mergedAlerts.length}${noteTail})`,
+      judgeAlerts: mergedAlerts,
+    };
+  } else if (topologyAudit.alerts.length > 0) {
+    curVariant = {
+      ...curVariant,
+      judgeAlertCount: topologyAudit.alerts.length,
+      judgeSummary: `defects (topology alerts=${topologyAudit.alerts.length}, crossings=${topologyAudit.totalLocalCrossings})`,
+      judgeAlerts: topologyAudit.alerts,
     };
   }
 
   const autoPolishedRefs: string[] = [];
   // Never silently mutate Agent or Micro poses unless caller explicitly opts in (`autoPolish === true`)!
-  if (opts.autoPolish === true && evaluated && (curVariant.judgeAlerts?.length ?? 0) > 0) {
+  if (opts.autoPolish === true && (curVariant.judgeAlerts?.length ?? 0) > 0) {
     const bodyByRef = new Map(scene.parts.map((p) => [normalizeRefKey(p.ref), p]));
     const anchorKey = block.anchorRef ? normalizeRefKey(block.anchorRef) : '';
-    const flippable = new Set<string>();
+    const recommendedRotByKey = new Map<string, number>();
+    for (const iss of topologyAudit.orientationIssues) {
+      const rk = normalizeRefKey(iss.ref);
+      const body = bodyByRef.get(rk);
+      if (!body || body.fixed || rk === anchorKey) continue;
+      if (/^(RN|RP|RA|R|C|FB|L)\d/i.test(body.ref)) {
+        recommendedRotByKey.set(rk, iss.recommendedRotDeg);
+      }
+    }
+    const flippable = new Set<string>(recommendedRotByKey.keys());
     for (const al of curVariant.judgeAlerts ?? []) {
       if (al.code !== 'pad_polarity_flipped' && al.code !== 'self_gnd_blocking') continue;
       const rk = normalizeRefKey(al.ref);
       if (!rk || rk === anchorKey) continue;
       const body = bodyByRef.get(rk);
-      if (!body || body.fixed || body.pins.length !== 2) continue;
-      if (/^(R|C|FB|L)\d/i.test(body.ref)) {
+      if (!body || body.fixed) continue;
+      if (body.pins.length === 2 && /^(R|C|FB|L)\d/i.test(body.ref)) {
+        flippable.add(rk);
+      } else if (/^(RN|RP|RA)\d/i.test(body.ref)) {
         flippable.add(rk);
       }
     }
@@ -1837,11 +3637,14 @@ export async function scoreAndAutoPolishModuleBlock(
       const tryFlipSet = async (flipSet: ReadonlySet<string>): Promise<boolean> => {
         const candidatePoses = curVariant.partsRel.map((pr) => {
           const rk = normalizeRefKey(pr.ref);
+          const nextRot = flipSet.has(rk)
+            ? (recommendedRotByKey.get(rk) ?? normalizeAngleDeg(pr.rotationDeg + 180))
+            : pr.rotationDeg;
           return {
             ref: pr.ref,
             xMm: pr.xMm,
             yMm: pr.yMm,
-            rotationDeg: flipSet.has(rk) ? normalizeAngleDeg(pr.rotationDeg + 180) : pr.rotationDeg,
+            rotationDeg: nextRot,
             layer: pr.layer,
           };
         });
@@ -1857,7 +3660,11 @@ export async function scoreAndAutoPolishModuleBlock(
           netMeta: opts.netMeta,
         });
         if (candVariant.intraBlockCollisions > curVariant.intraBlockCollisions) return false;
+        const candTopo = auditBlockOrientationAndOrdering(scene, block, candVariant);
         const candEval = await runJudge(candVariant);
+        const topoImproved =
+          candTopo.totalLocalCrossings < topologyAudit.totalLocalCrossings ||
+          candTopo.orientationIssues.length < topologyAudit.orientationIssues.length;
         if (candEval && evaluated) {
           const candFiltered = filterMultiIcSingleAnchorAlerts(
             scene,
@@ -1866,11 +3673,14 @@ export async function scoreAndAutoPolishModuleBlock(
             toBlockJudgeAlerts(candEval.report.alerts),
             opts.constraints,
           );
+          const candMerged = mergeTopologyAlerts(candFiltered.alerts, candTopo);
           if (
             candEval.report.pref_score > evaluated.report.pref_score + 0.005 ||
-            candFiltered.alerts.length < (curVariant.judgeAlertCount ?? 0)
+            candMerged.length < (curVariant.judgeAlertCount ?? 0) ||
+            topoImproved
           ) {
             evaluated = candEval;
+            topologyAudit = candTopo;
             const rep = candEval.report;
             const noteTail = candFiltered.notes.length
               ? `, multi-IC ok: ${candFiltered.notes.join(' ')}`
@@ -1878,9 +3688,9 @@ export async function scoreAndAutoPolishModuleBlock(
             curVariant = {
               ...candVariant,
               judgeScore: rep.pref_score,
-              judgeAlertCount: candFiltered.alerts.length,
-              judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${candFiltered.alerts.length}${noteTail}, auto-polished)`,
-              judgeAlerts: candFiltered.alerts,
+              judgeAlertCount: candMerged.length,
+              judgeSummary: `${rep.status} (pref=${rep.pref_score}, alerts=${candMerged.length}${noteTail}, auto-polished)`,
+              judgeAlerts: candMerged,
             };
             for (const pr of curVariant.partsRel) {
               if (flipSet.has(normalizeRefKey(pr.ref)) && !autoPolishedRefs.includes(pr.ref)) {
@@ -1889,6 +3699,20 @@ export async function scoreAndAutoPolishModuleBlock(
             }
             return true;
           }
+        } else if (topoImproved) {
+          topologyAudit = candTopo;
+          curVariant = {
+            ...candVariant,
+            judgeAlertCount: candTopo.alerts.length,
+            judgeSummary: `${candTopo.alerts.length ? 'defects' : 'clean'} (topology alerts=${candTopo.alerts.length}, crossings=${candTopo.totalLocalCrossings}, auto-polished)`,
+            judgeAlerts: candTopo.alerts,
+          };
+          for (const pr of curVariant.partsRel) {
+            if (flipSet.has(normalizeRefKey(pr.ref)) && !autoPolishedRefs.includes(pr.ref)) {
+              autoPolishedRefs.push(pr.ref);
+            }
+          }
+          return true;
         }
         return false;
       };
@@ -1908,5 +3732,294 @@ export async function scoreAndAutoPolishModuleBlock(
   return {
     block: { ...block, variants: nextVariants },
     autoPolishedRefs,
+    topologyAudit,
   };
+}
+
+export type BlockReshapeMode = 'alt_variant' | 'wider_street' | 'taller' | 'wider' | 'spread_passives';
+
+export interface ReshapedBlockResult {
+  blockId: string;
+  mode: BlockReshapeMode;
+  variant: ModuleBlockVariant;
+  beforeAabb: { width: number; height: number };
+  afterAabb: { width: number; height: number };
+}
+
+/**
+ * V48 sandbox block reshaping: returns an alternative collision-free variant for `block`
+ * (either an unused existing variant in `block.variants[]` or a freshly synthesized complementary
+ * aspect-ratio / wider-street variant in memory) without mutating `.eda-agent/pcb-blocks/*.json`.
+ */
+export function synthesizeReshapedBlockVariant(
+  scene: Scene,
+  block: ModuleBlock,
+  opts?: {
+    preferredMode?: 'wider_street' | 'taller' | 'wider';
+    excludeVariantIds?: ReadonlySet<string>;
+    netMeta?: SynthesizeBlockOptions['netMeta'];
+  },
+): ReshapedBlockResult | null {
+  const active = block.variants.find((v) => v.variantId === block.activeVariantId) ?? block.variants[0];
+  if (!active || block.refs.length < 2) return null;
+  const exclude = opts?.excludeVariantIds ?? new Set<string>();
+  const activeW = active.aabb.width;
+  const activeH = active.aabb.height;
+  const activeAspect = activeH > 0.1 ? activeW / activeH : 1;
+
+  // L1: Reuse an alternate collision-free variant already stored on the block if distinct enough
+  const existingAlt = block.variants
+    .filter(
+      (v) =>
+        v.variantId !== active.variantId &&
+        !exclude.has(v.variantId) &&
+        v.intraBlockCollisions === 0 &&
+        v.partsRel.length === active.partsRel.length,
+    )
+    .sort((a, b) => {
+      const da = Math.abs((a.aabb.height > 0.1 ? a.aabb.width / a.aabb.height : 1) - activeAspect);
+      const db = Math.abs((b.aabb.height > 0.1 ? b.aabb.width / b.aabb.height : 1) - activeAspect);
+      return db - da;
+    })[0];
+  if (existingAlt) {
+    return {
+      blockId: block.blockId,
+      mode: 'alt_variant',
+      variant: existingAlt,
+      beforeAabb: { width: r4(activeW), height: r4(activeH) },
+      afterAabb: { width: r4(existingAlt.aabb.width), height: r4(existingAlt.aabb.height) },
+    };
+  }
+
+  // L2: Synthesize a complementary in-memory variant based on block composition & preferredMode
+  const bodies = resolveModuleBodies(scene, block.refs);
+  if (bodies.length !== block.refs.length) return null;
+  const multiPinIcCount = bodies.filter((b) => b.pins.length >= 6).length;
+  const preferred = opts?.preferredMode ?? (activeW >= activeH ? 'taller' : 'wider');
+
+  const tryWrap = (
+    candVar: ModuleBlockVariant | undefined,
+    mode: BlockReshapeMode,
+  ): ReshapedBlockResult | null => {
+    if (!candVar || candVar.intraBlockCollisions > 0) return null;
+    if (candVar.partsRel.length !== block.refs.length) return null;
+    const dw = Math.abs(candVar.aabb.width - activeW);
+    const dh = Math.abs(candVar.aabb.height - activeH);
+    if (dw < 0.4 && dh < 0.4 && mode !== 'wider_street' && mode !== 'spread_passives') return null;
+    const tagHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([block.blockId, mode, candVar.partsRel.map((p) => [p.ref, p.xMm, p.yMm, p.rotationDeg, p.layer])]))
+      .digest('hex')
+      .slice(0, 8);
+    const variantId = `v_ctrl_${mode}_${tagHash}`;
+    if (exclude.has(variantId)) return null;
+    return {
+      blockId: block.blockId,
+      mode,
+      variant: { ...candVar, variantId, label: `${candVar.label} (ctrl:${mode})` },
+      beforeAabb: { width: r4(activeW), height: r4(activeH) },
+      afterAabb: { width: r4(candVar.aabb.width), height: r4(candVar.aabb.height) },
+    };
+  };
+
+  // Multi-IC bus bank reshape (widen row streets or change column count / aspect ratio)
+  if (block.strategy === 'block.ic_bus_bank' || multiPinIcCount >= 3) {
+    const attempts: Array<{ mode: BlockReshapeMode; params: Record<string, unknown> }> =
+      preferred === 'wider_street'
+        ? [
+            { mode: 'wider_street', params: { row_street_mm: 5.5, col_gap_mm: 2.2 } },
+            { mode: 'taller', params: { max_cols: Math.max(1, Math.min(2, Math.floor(multiPinIcCount / 2))), row_street_mm: 4.5 } },
+          ]
+        : preferred === 'taller'
+          ? [
+              { mode: 'taller', params: { max_cols: Math.max(1, Math.min(2, Math.floor(multiPinIcCount / 2))), row_street_mm: 4.5 } },
+              { mode: 'wider_street', params: { row_street_mm: 5.5, col_gap_mm: 2.2 } },
+            ]
+          : [
+              { mode: 'wider', params: { max_cols: Math.max(3, multiPinIcCount), row_street_mm: 4.5 } },
+              { mode: 'wider_street', params: { row_street_mm: 5.5, col_gap_mm: 2.2 } },
+            ];
+    for (const att of attempts) {
+      try {
+        const res = synthesizeIcBusBankBlock(scene, {
+          blockId: block.blockId,
+          refs: block.refs,
+          anchorRef: block.anchorRef,
+          params: att.params,
+          netMeta: opts?.netMeta,
+        });
+        const v = res.variants.find((x) => x.variantId === res.activeVariantId) ?? res.variants[0];
+        const wrapped = tryWrap(v, att.mode);
+        if (wrapped) return wrapped;
+      } catch {
+        /* try next candidate */
+      }
+    }
+  }
+
+  // Passive array / non-IC block aspect flip
+  if (block.strategy === 'block.passive_array' || multiPinIcCount === 0) {
+    const targetCols =
+      preferred === 'taller'
+        ? 1
+        : Math.max(2, Math.min(block.refs.length, Math.ceil(block.refs.length / 2)));
+    try {
+      const res = synthesizePassiveArrayBlock(scene, {
+        blockId: block.blockId,
+        refs: block.refs,
+        params: { cols: targetCols, gap_mm: preferred === 'wider_street' ? 1.8 : 1.2 },
+        netMeta: opts?.netMeta,
+      });
+      const v = res.variants.find((x) => x.variantId === res.activeVariantId) ?? res.variants[0];
+      const wrapped = tryWrap(v, preferred);
+      if (wrapped) return wrapped;
+    } catch {
+      /* fallback below */
+    }
+  }
+
+  // Fallback for ic_star / general blocks: radially expand non-anchor small passives by +1.4 mm to open escape streets
+  const anchorKey = block.anchorRef ? normalizeRefKey(block.anchorRef) : '';
+  const cx = (active.aabb.minX + active.aabb.maxX) * 0.5;
+  const cy = (active.aabb.minY + active.aabb.maxY) * 0.5;
+  const bodyMap = new Map(bodies.map((b) => [normalizeRefKey(b.ref), b]));
+  const expandedPoses = active.partsRel.map((pr) => {
+    const rk = normalizeRefKey(pr.ref);
+    const body = bodyMap.get(rk);
+    const isMovablePassive =
+      rk !== anchorKey &&
+      Boolean(body) &&
+      !body!.fixed &&
+      body!.pins.length <= 2 &&
+      !isBoardEdgeOverhangPart(body!);
+    if (!isMovablePassive) {
+      return { ref: pr.ref, xMm: pr.xMm, yMm: pr.yMm, rotationDeg: pr.rotationDeg, layer: pr.layer };
+    }
+    const dx = pr.xMm - cx;
+    const dy = pr.yMm - cy;
+    const dist = Math.hypot(dx, dy);
+    const ux = dist > 0.1 ? dx / dist : 1;
+    const uy = dist > 0.1 ? dy / dist : 0;
+    return {
+      ref: pr.ref,
+      xMm: r4(pr.xMm + ux * 1.4),
+      yMm: r4(pr.yMm + uy * 1.4),
+      rotationDeg: pr.rotationDeg,
+      layer: pr.layer,
+    };
+  });
+  const spreadVar = buildModuleBlockVariantFromPoses({
+    scene,
+    variantId: 'v_ctrl_spread',
+    label: `${active.label} spread`,
+    poses: expandedPoses,
+    netMeta: opts?.netMeta,
+  });
+  return tryWrap(spreadVar, 'spread_passives');
+}
+
+export interface BlockerDisplacementResult {
+  blockNudges: Record<string, BlockPartNudge[]>;
+  movedRefs: Array<{ blockId: string; ref: string; xMm: number; yMm: number; rotationDeg: number; reason: string }>;
+}
+
+/**
+ * V48 sandbox blocker displacement: computes collision-free local `BlockPartNudge` moves/rotations
+ * for movable 2-pin passive blockers sealing signal/power corridors, strictly respecting `lockedRefs`,
+ * `fixed`, `anchorRefs`, and `protectedExitRefs`.
+ */
+export function buildBlockerDisplacementNudges(
+  worldScene: Scene,
+  blocks: ReadonlyArray<ModuleBlock>,
+  placedBlocks: ReadonlyArray<PlacedModuleBlock>,
+  candidateRefs: ReadonlyArray<string>,
+  opts: {
+    constraints?: PcbConstraints | null;
+    lockedRefs?: ReadonlyArray<string>;
+    anchorRefs?: ReadonlyArray<string>;
+    protectedNets?: ReadonlyArray<string>;
+    protectedPrimitiveIds?: ReadonlyArray<string>;
+    maxMoves?: number;
+  } = {},
+): BlockerDisplacementResult | null {
+  const immutable = new Set<string>([
+    ...(opts.lockedRefs ?? []).map(normalizeRefKey),
+    ...(opts.anchorRefs ?? []).map(normalizeRefKey),
+    ...(opts.constraints?.locked_refs ?? []).map((x) => normalizeRefKey(x.ref)),
+    ...(opts.constraints?.protected_exits ?? []).map((x) => normalizeRefKey(x.ref)),
+  ]);
+  const partByRef = new Map(worldScene.parts.map((p) => [normalizeRefKey(p.ref), p]));
+  const ownerByRef = new Map<string, PlacedModuleBlock>();
+  for (const pb of placedBlocks) {
+    for (const pw of pb.partsWorld) {
+      ownerByRef.set(normalizeRefKey(pw.ref), pb);
+    }
+  }
+  const blockById = new Map(blocks.map((b) => [b.blockId, b]));
+
+  const movableTargets: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidateRefs) {
+    const rk = normalizeRefKey(raw);
+    if (!rk || seen.has(rk) || immutable.has(rk)) continue;
+    seen.add(rk);
+    const body = partByRef.get(rk);
+    if (!body || body.fixed || body.pins.length > 2) continue;
+    if (isBoardEdgeOverhangPart(body)) continue;
+    if (!ownerByRef.has(rk)) continue;
+    movableTargets.push(body.ref);
+    if (movableTargets.length >= (opts.maxMoves ?? 3)) break;
+  }
+  if (movableTargets.length === 0) return null;
+
+  const hints = computeSinglePartEscapeHints(worldScene, {
+    constraints: opts.constraints,
+    lockedRefs: [...immutable],
+    protectedNets: opts.protectedNets,
+    protectedPrimitiveIds: opts.protectedPrimitiveIds,
+    refs: movableTargets,
+    limit: opts.maxMoves ?? 3,
+  });
+
+  const blockNudges: Record<string, BlockPartNudge[]> = {};
+  const movedRefs: BlockerDisplacementResult['movedRefs'] = [];
+
+  for (const hint of hints) {
+    const rk = normalizeRefKey(hint.ref);
+    const pb = ownerByRef.get(rk);
+    const origBlock = pb ? blockById.get(pb.blockId) : undefined;
+    if (!pb || !origBlock) continue;
+    const pocket = hint.pockets[0];
+    if (!pocket) continue;
+    // Invert block rigid transform: local = rotateCcw(world - origin, (360 - blockRot) % 360)
+    const invRot = ((360 - pb.rotationDeg) % 360) as BlockRotationDeg;
+    const [lx, ly] = rotatePointCcwMm(pocket.xMm - pb.originXMm, pocket.yMm - pb.originYMm, invRot);
+    const localRot = normalizeAngleDeg(pocket.angleDeg - pb.rotationDeg);
+    const nudge: BlockPartNudge = {
+      ref: hint.ref,
+      xMm: r4(lx),
+      yMm: r4(ly),
+      rotationDeg: localRot,
+    };
+    const nextList = [...(blockNudges[pb.blockId] ?? []), nudge];
+    // Verify the nudged block stays 0 intra-block collisions in memory before proposing!
+    try {
+      const testBlock = applyNudgesToModuleBlock(worldScene, origBlock, nextList);
+      const testVar = testBlock.variants.find((v) => v.variantId === testBlock.activeVariantId) ?? testBlock.variants[0];
+      if (!testVar || testVar.intraBlockCollisions > 0) continue;
+      blockNudges[pb.blockId] = nextList;
+      movedRefs.push({
+        blockId: pb.blockId,
+        ref: hint.ref,
+        xMm: pocket.xMm,
+        yMm: pocket.yMm,
+        rotationDeg: pocket.angleDeg,
+        reason: pocket.reason,
+      });
+    } catch {
+      continue;
+    }
+  }
+
+  return movedRefs.length > 0 ? { blockNudges, movedRefs } : null;
 }
