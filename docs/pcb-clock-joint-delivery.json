@@ -1,0 +1,760 @@
+{
+  "stage": "stg_mycc7ies_90b3bf",
+  "input": "a56e451c42cd857c",
+  "worker": "27ef8b4330e42b9a",
+  "denominators": {
+    "schematicNonGround": 722,
+    "projectedNonGround": 348,
+    "decNets": 52,
+    "dec": 121,
+    "tmNets": 66,
+    "tm": 100
+  },
+  "scenario": {
+    "layers": [
+      1,
+      2,
+      16
+    ],
+    "width_mm": 0.15,
+    "clearance_mm": 0.15,
+    "pitch_mm": 0.762,
+    "disclaimer": "Offline partial capture. The 221-connection subset excludes the display interface, power and ground. Coordinates and net batches are replay inputs."
+  },
+  "comparison": [
+    {
+      "batch": "delivery_extend",
+      "window": null,
+      "status": "verified",
+      "line_mm": 113.25,
+      "center_mm": -75,
+      "sites": 13,
+      "decoder": {
+        "closed": 121,
+        "required": 121,
+        "open": [],
+        "via_count": 146,
+        "segments": 789,
+        "copper_mm": 3638.3,
+        "clean": true,
+        "stamp": "a856136e46ac7d08"
+      },
+      "shifted_left_1mm": {
+        "retained": 108,
+        "failed": [
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART_N"
+        ],
+        "dropped": 0
+      },
+      "extended": {
+        "closed": 203,
+        "required": 221,
+        "open": [
+          "TM1_DATAEN",
+          "TM1_P01",
+          "TM1_PAR_OK",
+          "TM1_X0",
+          "TM1_X4"
+        ],
+        "via_count": 309,
+        "segments": 2007,
+        "copper_mm": 6595.3,
+        "clean": true,
+        "stamp": "94e798c5e7921e5d"
+      }
+    },
+    {
+      "batch": "automatic_extend",
+      "window": 0,
+      "status": "verified",
+      "line_mm": 113.24085,
+      "center_mm": -95.7676,
+      "sites": 13,
+      "decoder": {
+        "closed": 121,
+        "required": 121,
+        "open": [],
+        "via_count": 161,
+        "segments": 857,
+        "copper_mm": 3820.2,
+        "clean": true,
+        "stamp": "cfe4f3c307af0a08"
+      },
+      "shifted_left_1mm": {
+        "retained": 104,
+        "failed": [
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART_N"
+        ],
+        "dropped": 2
+      },
+      "extended": {
+        "closed": 205,
+        "required": 221,
+        "open": [
+          "TM1_AMPM",
+          "TM1_B0N",
+          "TM1_C16",
+          "TM1_G1",
+          "TM1_G2",
+          "TM1_G4",
+          "TM1_MINOR2",
+          "TM1_X3",
+          "TM1_X4"
+        ],
+        "via_count": 295,
+        "segments": 1604,
+        "copper_mm": 6855.5,
+        "clean": true,
+        "stamp": "dcd352a177eb1faa"
+      },
+      "retained_nets": 109,
+      "retained_status": "verified",
+      "full_status": "blocked",
+      "blocked_display": 19
+    },
+    {
+      "batch": "automatic_extend",
+      "window": 1,
+      "status": "verified",
+      "line_mm": 113.24085,
+      "center_mm": -104.0036,
+      "sites": 13,
+      "decoder": {
+        "closed": 121,
+        "required": 121,
+        "open": [],
+        "via_count": 166,
+        "segments": 862,
+        "copper_mm": 4032.9,
+        "clean": true,
+        "stamp": "a60500eafc1a348c"
+      },
+      "shifted_left_1mm": {
+        "retained": 99,
+        "failed": [
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART_N"
+        ],
+        "dropped": 4
+      },
+      "extended": {
+        "closed": 192,
+        "required": 221,
+        "open": [
+          "TM1_B0N",
+          "TM1_C16",
+          "TM1_DATAEN",
+          "TM1_FSTART_FP",
+          "TM1_G2",
+          "TM1_G3",
+          "TM1_G4",
+          "TM1_PAR_OK",
+          "TM1_X2",
+          "TM1_X4"
+        ],
+        "via_count": 293,
+        "segments": 1540,
+        "copper_mm": 6809.3,
+        "clean": true,
+        "stamp": "a7146989ffc08a2e"
+      },
+      "retained_nets": 108,
+      "retained_status": "verified",
+      "full_status": "blocked",
+      "blocked_display": 19
+    },
+    {
+      "batch": "automatic_extend",
+      "window": 2,
+      "status": "partial",
+      "line_mm": 113.24085,
+      "center_mm": -87.5316,
+      "sites": 13,
+      "decoder": {
+        "closed": 117,
+        "required": 121,
+        "open": [
+          "DEC1_B5"
+        ],
+        "via_count": 152,
+        "segments": 831,
+        "copper_mm": 3621.2,
+        "clean": true,
+        "stamp": "d46c9ee5a820f758"
+      },
+      "shifted_left_1mm": {
+        "retained": 95,
+        "failed": [
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART_N"
+        ],
+        "dropped": 4
+      },
+      "extended": null
+    }
+  ],
+  "center_repeats_before_display_check": [
+    {
+      "closed": 205,
+      "required": 221,
+      "open": [
+        "TM1_AMPM",
+        "TM1_B0N",
+        "TM1_C16",
+        "TM1_G1",
+        "TM1_G2",
+        "TM1_G4",
+        "TM1_MINOR2",
+        "TM1_X3",
+        "TM1_X4"
+      ],
+      "via_count": 295,
+      "segments": 1605,
+      "copper_mm": 6855.2,
+      "clean": true,
+      "stamp": "99b69209a8952e10"
+    },
+    {
+      "closed": 205,
+      "required": 221,
+      "open": [
+        "TM1_AMPM",
+        "TM1_B0N",
+        "TM1_C16",
+        "TM1_G1",
+        "TM1_G2",
+        "TM1_G4",
+        "TM1_MINOR2",
+        "TM1_X3",
+        "TM1_X4"
+      ],
+      "via_count": 295,
+      "segments": 1605,
+      "copper_mm": 6855.5,
+      "clean": true,
+      "stamp": "7a370d8f2dd4812e"
+    }
+  ],
+  "center": {
+    "seams": [
+      {
+        "blocks": [
+          "T3-decoder",
+          "T3b-decoder2"
+        ],
+        "axis": "x",
+        "line_mm": 113.24085,
+        "center_mm": -95.7676,
+        "pitch_mm": 0.762,
+        "sites": [
+          {
+            "net": "DEC1_B10",
+            "xMm": 113.24085,
+            "yMm": -100.3396,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B11",
+            "xMm": 113.24085,
+            "yMm": -99.5776,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B0",
+            "xMm": 113.24085,
+            "yMm": -98.8156,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B1",
+            "xMm": 113.24085,
+            "yMm": -98.0536,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B3",
+            "xMm": 113.24085,
+            "yMm": -97.2916,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B2",
+            "xMm": 113.24085,
+            "yMm": -96.5296,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B9",
+            "xMm": 113.24085,
+            "yMm": -95.7676,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B8",
+            "xMm": 113.24085,
+            "yMm": -95.0056,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B7",
+            "xMm": 113.24085,
+            "yMm": -94.2436,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B6",
+            "xMm": 113.24085,
+            "yMm": -93.4816,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B5",
+            "xMm": 113.24085,
+            "yMm": -92.7196,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_B4",
+            "xMm": 113.24085,
+            "yMm": -91.9576,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          },
+          {
+            "net": "DEC1_FSTART_N",
+            "xMm": 113.24085,
+            "yMm": -91.1956,
+            "holeMm": 0.3,
+            "diameterMm": 0.5
+          }
+        ]
+      }
+    ],
+    "batches": [
+      {
+        "requested": 28,
+        "verified": 27,
+        "retained_connections": 36,
+        "rejected": [
+          {
+            "net": "TM1_MINOR2",
+            "reason": "sealed_pad"
+          }
+        ],
+        "sealed": [
+          {
+            "offender": "TM1_MINOR2",
+            "net": "TM1_X2",
+            "pad": "U42.1"
+          },
+          {
+            "offender": "TM1_MINOR2",
+            "net": "TM1_X3",
+            "pad": "U42.2"
+          }
+        ],
+        "budget_stopped": false
+      },
+      {
+        "requested": 38,
+        "verified": 30,
+        "retained_connections": 48,
+        "rejected": [
+          {
+            "net": "TM1_AMPM",
+            "reason": "timeout"
+          },
+          {
+            "net": "TM1_B0N",
+            "reason": "timeout"
+          },
+          {
+            "net": "TM1_C16",
+            "reason": "timeout"
+          },
+          {
+            "net": "TM1_G1",
+            "reason": "timeout"
+          },
+          {
+            "net": "TM1_G2",
+            "reason": "timeout"
+          },
+          {
+            "net": "TM1_G4",
+            "reason": "timeout"
+          },
+          {
+            "net": "TM1_X3",
+            "reason": "timeout"
+          },
+          {
+            "net": "TM1_X4",
+            "reason": "timeout"
+          }
+        ],
+        "sealed": [],
+        "budget_stopped": true
+      },
+      {
+        "requested": 9,
+        "verified": 0,
+        "retained_connections": 0,
+        "rejected": [
+          {
+            "net": "TM1_AMPM",
+            "reason": "unresolved"
+          },
+          {
+            "net": "TM1_B0N",
+            "reason": "unresolved"
+          },
+          {
+            "net": "TM1_C16",
+            "reason": "unresolved"
+          },
+          {
+            "net": "TM1_G1",
+            "reason": "unresolved"
+          },
+          {
+            "net": "TM1_G2",
+            "reason": "unresolved"
+          },
+          {
+            "net": "TM1_G4",
+            "reason": "unresolved"
+          },
+          {
+            "net": "TM1_MINOR2",
+            "reason": "unresolved"
+          },
+          {
+            "net": "TM1_X3",
+            "reason": "unresolved"
+          },
+          {
+            "net": "TM1_X4",
+            "reason": "unresolved"
+          }
+        ],
+        "sealed": [],
+        "budget_stopped": false
+      }
+    ],
+    "missing_display": [
+      {
+        "net": "TM_HHT0",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_HHT1",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_HHT2",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_HHT3",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_HHU0",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_HHU1",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_HHU2",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_HHU3",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_MMT0",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_MMT1",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_MMT2",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_MMT3",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_MMU0",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_MMU1",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_MMU2",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_MMU3",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_LOAD_N",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_LOAD_MIN",
+        "reason": "schematic_terminal_mismatch"
+      },
+      {
+        "net": "TM_SEC_SYNC",
+        "reason": "schematic_terminal_mismatch"
+      }
+    ],
+    "unresolved": [
+      {
+        "net": "TM1_AMPM",
+        "source": "required",
+        "blocks": [
+          "T3b-decoder2"
+        ],
+        "islands": [
+          [
+            "U27.8"
+          ],
+          [
+            "U28.15"
+          ],
+          [
+            "U28.11"
+          ]
+        ],
+        "missing": [],
+        "ambiguous": []
+      },
+      {
+        "net": "TM1_B0N",
+        "source": "required",
+        "blocks": [
+          "T3b-decoder2"
+        ],
+        "islands": [
+          [
+            "U46.6"
+          ],
+          [
+            "U34.9"
+          ]
+        ],
+        "missing": [],
+        "ambiguous": []
+      },
+      {
+        "net": "TM1_C16",
+        "source": "required",
+        "blocks": [
+          "T3b-decoder2"
+        ],
+        "islands": [
+          [
+            "U30.9"
+          ],
+          [
+            "U42.4"
+          ]
+        ],
+        "missing": [],
+        "ambiguous": []
+      },
+      {
+        "net": "TM1_G1",
+        "source": "required",
+        "blocks": [
+          "T3b-decoder2"
+        ],
+        "islands": [
+          [
+            "U28.1"
+          ],
+          [
+            "U29.3"
+          ]
+        ],
+        "missing": [],
+        "ambiguous": []
+      },
+      {
+        "net": "TM1_G2",
+        "source": "required",
+        "blocks": [
+          "T3b-decoder2"
+        ],
+        "islands": [
+          [
+            "U28.13"
+          ],
+          [
+            "U29.14"
+          ],
+          [
+            "U35.5"
+          ],
+          [
+            "U41.1"
+          ]
+        ],
+        "missing": [],
+        "ambiguous": []
+      },
+      {
+        "net": "TM1_G4",
+        "source": "required",
+        "blocks": [
+          "T3b-decoder2"
+        ],
+        "islands": [
+          [
+            "U28.9"
+          ],
+          [
+            "U35.4"
+          ],
+          [
+            "U41.4"
+          ]
+        ],
+        "missing": [],
+        "ambiguous": []
+      },
+      {
+        "net": "TM1_MINOR2",
+        "source": "required",
+        "blocks": [
+          "T3b-decoder2"
+        ],
+        "islands": [
+          [
+            "U42.3"
+          ],
+          [
+            "U36.5"
+          ]
+        ],
+        "missing": [],
+        "ambiguous": []
+      },
+      {
+        "net": "TM1_X3",
+        "source": "required",
+        "blocks": [
+          "T3b-decoder2"
+        ],
+        "islands": [
+          [
+            "U30.10"
+          ],
+          [
+            "U31.12"
+          ],
+          [
+            "U36.1"
+          ],
+          [
+            "U42.2"
+          ]
+        ],
+        "missing": [],
+        "ambiguous": []
+      },
+      {
+        "net": "TM1_X4",
+        "source": "required",
+        "blocks": [
+          "T3b-decoder2"
+        ],
+        "islands": [
+          [
+            "U42.6"
+          ],
+          [
+            "U36.4"
+          ],
+          [
+            "U41.12"
+          ]
+        ],
+        "missing": [],
+        "ambiguous": []
+      }
+    ],
+    "shorts": 0,
+    "sealed": 0,
+    "protected_hits": 0
+  }
+}

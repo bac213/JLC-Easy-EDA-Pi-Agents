@@ -1,0 +1,1343 @@
+{
+  "scope": {
+    "snapshot": "f34684fba50dd840e2e29fa9",
+    "blocks": 6,
+    "active": 204,
+    "layers": [
+      1,
+      2,
+      16
+    ],
+    "signal_nets": 50,
+    "signal_connections": 115
+  },
+  "directml": {
+    "profile": "service",
+    "budget_ms": 60000,
+    "layers": [
+      1,
+      2,
+      16
+    ],
+    "nets": 50,
+    "ok": true,
+    "summary": {
+      "used": true,
+      "selected": true,
+      "model": {
+        "id": "macro",
+        "provider": "directml",
+        "manifestSha256": "34bb670e8b1f0b7db8de9cd55e4e0c092a03532dd174ddf27636d5a70053e4a8"
+      },
+      "decision": {
+        "mode": "paired_joint",
+        "reason": "board_open",
+        "eligible": true,
+        "candidates": [
+          {
+            "style": "macro_prior",
+            "layout": "8ae64a0fce3bda24a796f28d",
+            "hard_errors": 0,
+            "cost": 5834.713,
+            "dropped": 0,
+            "board_open": 579,
+            "channels": {
+              "signal_nets": 50,
+              "blocked_ports": 0,
+              "missing_channels": 0,
+              "deficit_mm": 0.374,
+              "worst": {
+                "blocks": [
+                  "T3-decoder",
+                  "T1-usb"
+                ],
+                "available_mm": 0.426,
+                "signal": 0,
+                "power": 1,
+                "ground": 0,
+                "sensitive": 0,
+                "need_mm": 0.8,
+                "layers": [
+                  {
+                    "layer": 1,
+                    "span_mm": 0.8
+                  },
+                  {
+                    "layer": 2,
+                    "span_mm": 0
+                  },
+                  {
+                    "layer": 16,
+                    "span_mm": 0
+                  }
+                ],
+                "deficit_mm": 0.374
+              }
+            },
+            "promises_open": 0,
+            "trial": {
+              "budget_ms": 30000,
+              "status": "verified",
+              "retained": 115,
+              "unverified": 0,
+              "critical_open": 0,
+              "solver_ms": 10387,
+              "verified_nets": 50,
+              "timed_out": false,
+              "vias": 243,
+              "segments": 973
+            }
+          },
+          {
+            "style": "compact_flow",
+            "layout": "de0731ef387243f59c525774",
+            "hard_errors": 0,
+            "cost": 8691.113,
+            "dropped": 0,
+            "board_open": 583,
+            "channels": {
+              "signal_nets": 50,
+              "blocked_ports": 0,
+              "missing_channels": 0,
+              "deficit_mm": 0,
+              "worst": {
+                "blocks": [
+                  "T3-decoder",
+                  "T3b-decoder2"
+                ],
+                "available_mm": 43.767,
+                "signal": 30,
+                "power": 0,
+                "ground": 0,
+                "sensitive": 0,
+                "need_mm": 3.15,
+                "layers": [
+                  {
+                    "layer": 1,
+                    "span_mm": 3.15
+                  },
+                  {
+                    "layer": 2,
+                    "span_mm": 3.15
+                  },
+                  {
+                    "layer": 16,
+                    "span_mm": 3.15
+                  }
+                ],
+                "deficit_mm": 0
+              }
+            },
+            "promises_open": 0,
+            "trial": {
+              "budget_ms": 30000,
+              "status": "partial",
+              "retained": 111,
+              "unverified": 0,
+              "critical_open": 0,
+              "solver_ms": 11531,
+              "verified_nets": 46,
+              "timed_out": false,
+              "vias": 230,
+              "segments": 1085
+            }
+          }
+        ]
+      },
+      "status": "ok",
+      "latencyMs": 1686,
+      "inpaintedPinnedBlocks": [],
+      "styleChosen": "macro_prior",
+      "alternatives": [
+        {
+          "style": "macro_prior",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 5822.713,
+          "crossings": 1,
+          "totalCost": 5834.713
+        },
+        {
+          "style": "compact_flow",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 7599.113,
+          "crossings": 91,
+          "totalCost": 8691.113
+        }
+      ]
+    },
+    "score": {
+      "board_open": 579,
+      "scope_open": 0,
+      "scope_total": 115,
+      "tight_gaps": 44,
+      "open_span_mm": 7849.6,
+      "length_mm": 7099.3,
+      "vias": 249,
+      "elapsed_ms": 39585
+    },
+    "contribution": {
+      "proposed": 1,
+      "selected": 1,
+      "kept": 1,
+      "paired": 1
+    },
+    "restored": true,
+    "patch": "5beaab3eb776eb03bda854e4"
+  },
+  "cpu": {
+    "profile": "service",
+    "budget_ms": 60000,
+    "layers": [
+      1,
+      2,
+      16
+    ],
+    "nets": 50,
+    "ok": true,
+    "summary": {
+      "used": true,
+      "selected": true,
+      "model": {
+        "id": "macro",
+        "provider": "cpu",
+        "maskedRetry": true,
+        "manifestSha256": "34bb670e8b1f0b7db8de9cd55e4e0c092a03532dd174ddf27636d5a70053e4a8"
+      },
+      "decision": {
+        "mode": "paired_joint",
+        "reason": "board_open",
+        "eligible": true,
+        "candidates": [
+          {
+            "style": "macro_prior",
+            "layout": "8ae64a0fce3bda24a796f28d",
+            "hard_errors": 0,
+            "cost": 5834.713,
+            "dropped": 0,
+            "board_open": 579,
+            "channels": {
+              "signal_nets": 50,
+              "blocked_ports": 0,
+              "missing_channels": 0,
+              "deficit_mm": 0.374,
+              "worst": {
+                "blocks": [
+                  "T3-decoder",
+                  "T1-usb"
+                ],
+                "available_mm": 0.426,
+                "signal": 0,
+                "power": 1,
+                "ground": 0,
+                "sensitive": 0,
+                "need_mm": 0.8,
+                "layers": [
+                  {
+                    "layer": 1,
+                    "span_mm": 0.8
+                  },
+                  {
+                    "layer": 2,
+                    "span_mm": 0
+                  },
+                  {
+                    "layer": 16,
+                    "span_mm": 0
+                  }
+                ],
+                "deficit_mm": 0.374
+              }
+            },
+            "promises_open": 0,
+            "trial": {
+              "budget_ms": 30000,
+              "status": "verified",
+              "retained": 115,
+              "unverified": 0,
+              "critical_open": 0,
+              "solver_ms": 12903,
+              "verified_nets": 50,
+              "timed_out": false,
+              "vias": 243,
+              "segments": 973
+            }
+          },
+          {
+            "style": "compact_flow",
+            "layout": "de0731ef387243f59c525774",
+            "hard_errors": 0,
+            "cost": 8691.113,
+            "dropped": 0,
+            "board_open": 583,
+            "channels": {
+              "signal_nets": 50,
+              "blocked_ports": 0,
+              "missing_channels": 0,
+              "deficit_mm": 0,
+              "worst": {
+                "blocks": [
+                  "T3-decoder",
+                  "T3b-decoder2"
+                ],
+                "available_mm": 43.767,
+                "signal": 30,
+                "power": 0,
+                "ground": 0,
+                "sensitive": 0,
+                "need_mm": 3.15,
+                "layers": [
+                  {
+                    "layer": 1,
+                    "span_mm": 3.15
+                  },
+                  {
+                    "layer": 2,
+                    "span_mm": 3.15
+                  },
+                  {
+                    "layer": 16,
+                    "span_mm": 3.15
+                  }
+                ],
+                "deficit_mm": 0
+              }
+            },
+            "promises_open": 0,
+            "trial": {
+              "budget_ms": 30000,
+              "status": "partial",
+              "retained": 111,
+              "unverified": 0,
+              "critical_open": 0,
+              "solver_ms": 16748,
+              "verified_nets": 46,
+              "timed_out": false,
+              "vias": 230,
+              "segments": 1085
+            }
+          }
+        ]
+      },
+      "status": "ok",
+      "latencyMs": 1228,
+      "inpaintedPinnedBlocks": [],
+      "styleChosen": "macro_prior",
+      "alternatives": [
+        {
+          "style": "macro_prior",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 5822.713,
+          "crossings": 1,
+          "totalCost": 5834.713
+        },
+        {
+          "style": "compact_flow",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 7599.113,
+          "crossings": 91,
+          "totalCost": 8691.113
+        }
+      ]
+    },
+    "score": {
+      "board_open": 579,
+      "scope_open": 0,
+      "scope_total": 115,
+      "tight_gaps": 44,
+      "open_span_mm": 7849.6,
+      "length_mm": 7099.3,
+      "vias": 249,
+      "elapsed_ms": 56265
+    },
+    "contribution": {
+      "proposed": 1,
+      "selected": 1,
+      "kept": 1,
+      "paired": 1
+    },
+    "restored": true,
+    "patch": "5beaab3eb776eb03bda854e4"
+  },
+  "cpu_recovery": {
+    "profile": "recovery",
+    "budget_ms": 60000,
+    "layers": [
+      1,
+      2,
+      16
+    ],
+    "nets": 50,
+    "ok": true,
+    "summary": {
+      "used": true,
+      "selected": true,
+      "model": {
+        "id": "macro",
+        "provider": "cpu",
+        "maskedRetry": true,
+        "manifestSha256": "34bb670e8b1f0b7db8de9cd55e4e0c092a03532dd174ddf27636d5a70053e4a8"
+      },
+      "decision": {
+        "mode": "paired_joint",
+        "reason": "board_open",
+        "eligible": true,
+        "candidates": [
+          {
+            "style": "macro_prior",
+            "layout": "8ae64a0fce3bda24a796f28d",
+            "hard_errors": 0,
+            "cost": 5834.713,
+            "dropped": 0,
+            "board_open": 579,
+            "channels": {
+              "signal_nets": 50,
+              "blocked_ports": 0,
+              "missing_channels": 0,
+              "deficit_mm": 0.374,
+              "worst": {
+                "blocks": [
+                  "T3-decoder",
+                  "T1-usb"
+                ],
+                "available_mm": 0.426,
+                "signal": 0,
+                "power": 1,
+                "ground": 0,
+                "sensitive": 0,
+                "need_mm": 0.8,
+                "layers": [
+                  {
+                    "layer": 1,
+                    "span_mm": 0.8
+                  },
+                  {
+                    "layer": 2,
+                    "span_mm": 0
+                  },
+                  {
+                    "layer": 16,
+                    "span_mm": 0
+                  }
+                ],
+                "deficit_mm": 0.374
+              }
+            },
+            "promises_open": 0,
+            "trial": {
+              "budget_ms": 30000,
+              "status": "verified",
+              "retained": 115,
+              "unverified": 0,
+              "critical_open": 0,
+              "solver_ms": 12177,
+              "verified_nets": 50,
+              "timed_out": false,
+              "vias": 243,
+              "segments": 973
+            }
+          },
+          {
+            "style": "compact_flow",
+            "layout": "de0731ef387243f59c525774",
+            "hard_errors": 0,
+            "cost": 8691.113,
+            "dropped": 0,
+            "board_open": 583,
+            "channels": {
+              "signal_nets": 50,
+              "blocked_ports": 0,
+              "missing_channels": 0,
+              "deficit_mm": 0,
+              "worst": {
+                "blocks": [
+                  "T3-decoder",
+                  "T3b-decoder2"
+                ],
+                "available_mm": 43.767,
+                "signal": 30,
+                "power": 0,
+                "ground": 0,
+                "sensitive": 0,
+                "need_mm": 3.15,
+                "layers": [
+                  {
+                    "layer": 1,
+                    "span_mm": 3.15
+                  },
+                  {
+                    "layer": 2,
+                    "span_mm": 3.15
+                  },
+                  {
+                    "layer": 16,
+                    "span_mm": 3.15
+                  }
+                ],
+                "deficit_mm": 0
+              }
+            },
+            "promises_open": 0,
+            "trial": {
+              "budget_ms": 30000,
+              "status": "partial",
+              "retained": 111,
+              "unverified": 0,
+              "critical_open": 0,
+              "solver_ms": 11467,
+              "verified_nets": 46,
+              "timed_out": false,
+              "vias": 230,
+              "segments": 1085
+            }
+          }
+        ]
+      },
+      "status": "ok",
+      "latencyMs": 110,
+      "inpaintedPinnedBlocks": [],
+      "styleChosen": "macro_prior",
+      "alternatives": [
+        {
+          "style": "macro_prior",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 5822.713,
+          "crossings": 1,
+          "totalCost": 5834.713
+        },
+        {
+          "style": "compact_flow",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 7599.113,
+          "crossings": 91,
+          "totalCost": 8691.113
+        }
+      ]
+    },
+    "score": {
+      "board_open": 579,
+      "scope_open": 0,
+      "scope_total": 115,
+      "tight_gaps": 44,
+      "open_span_mm": 7849.6,
+      "length_mm": 7099.3,
+      "vias": 249,
+      "elapsed_ms": 42242
+    },
+    "contribution": {
+      "proposed": 2,
+      "selected": 1,
+      "kept": 1,
+      "paired": 1
+    },
+    "restored": true,
+    "patch": "5beaab3eb776eb03bda854e4",
+    "round": 2,
+    "initial": {
+      "used": true,
+      "selected": false,
+      "model": {
+        "id": "macro",
+        "provider": "cpu",
+        "maskedRetry": true,
+        "manifestSha256": "34bb670e8b1f0b7db8de9cd55e4e0c092a03532dd174ddf27636d5a70053e4a8"
+      },
+      "decision": {
+        "mode": "preflight",
+        "reason": "no_eligible_candidate",
+        "eligible": false,
+        "candidates": [
+          {
+            "style": "macro_prior",
+            "layout": "f48a47e38da2b84d4972861a",
+            "hard_errors": 1,
+            "cost": 14792.424,
+            "dropped": 0,
+            "rejection": "geometry"
+          },
+          {
+            "style": "compact_flow",
+            "layout": "1e9f066eeb85949fce9ef11d",
+            "hard_errors": 1,
+            "cost": 5860.741,
+            "dropped": 0,
+            "rejection": "器件 C32 越出板框安全边界（需留板边 0.5 mm）或侵入挖槽",
+            "boundary": true
+          }
+        ]
+      },
+      "status": "ok",
+      "latencyMs": 1230,
+      "inpaintedPinnedBlocks": [],
+      "styleChosen": "compact_flow",
+      "alternatives": [
+        {
+          "style": "macro_prior",
+          "ok": false,
+          "collisions": 1,
+          "boardViolations": 0,
+          "wirelengthMm": 9096.424,
+          "crossings": 58,
+          "totalCost": 14792.424
+        },
+        {
+          "style": "compact_flow",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 5764.741,
+          "crossings": 8,
+          "totalCost": 5860.741
+        }
+      ]
+    },
+    "action": "inset_blocks"
+  },
+  "compact_preflight": {
+    "profile": "compact",
+    "settings": {
+      "edgeClearanceMm": 2,
+      "steps": 55
+    },
+    "layers": [
+      1,
+      2,
+      16
+    ],
+    "nets": 50,
+    "connections": 115,
+    "budget_ms": 60000,
+    "ok": true,
+    "summary": {
+      "used": true,
+      "selected": false,
+      "model": {
+        "id": "macro",
+        "provider": "cpu",
+        "maskedRetry": true,
+        "manifestSha256": "34bb670e8b1f0b7db8de9cd55e4e0c092a03532dd174ddf27636d5a70053e4a8"
+      },
+      "decision": {
+        "mode": "preflight",
+        "reason": "hard_checks",
+        "eligible": true,
+        "candidates": [
+          {
+            "style": "macro_prior",
+            "layout": "23b012b3b6dc55d6de1e7a86",
+            "hard_errors": 1,
+            "cost": 12384.596,
+            "dropped": 0,
+            "rejection": "geometry"
+          },
+          {
+            "style": "compact_flow",
+            "layout": "e31dd7b0b0b177df703621ac",
+            "hard_errors": 0,
+            "cost": 8553.833,
+            "dropped": 0,
+            "board_open": 694,
+            "channels": {
+              "signal_nets": 50,
+              "blocked_ports": 0,
+              "missing_channels": 0,
+              "deficit_mm": 0.8,
+              "worst": {
+                "blocks": [
+                  "T1-usb",
+                  "T4-time-display"
+                ],
+                "available_mm": 0,
+                "signal": 1,
+                "power": 1,
+                "ground": 0,
+                "sensitive": 0,
+                "need_mm": 0.8,
+                "layers": [
+                  {
+                    "layer": 1,
+                    "span_mm": 0.8
+                  },
+                  {
+                    "layer": 2,
+                    "span_mm": 0.6
+                  },
+                  {
+                    "layer": 16,
+                    "span_mm": 0
+                  }
+                ],
+                "deficit_mm": 0.8
+              }
+            }
+          }
+        ]
+      },
+      "status": "ok",
+      "latencyMs": 1334,
+      "inpaintedPinnedBlocks": [],
+      "styleChosen": "compact_flow",
+      "alternatives": [
+        {
+          "style": "macro_prior",
+          "ok": false,
+          "collisions": 1,
+          "boardViolations": 0,
+          "wirelengthMm": 7132.596,
+          "crossings": 21,
+          "totalCost": 12384.596
+        },
+        {
+          "style": "compact_flow",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 7329.833,
+          "crossings": 102,
+          "totalCost": 8553.833
+        }
+      ]
+    }
+  },
+  "rejected_pair": {
+    "profile": "steps",
+    "settings": {
+      "steps": 30
+    },
+    "nets": 50,
+    "connections": 115,
+    "budget_ms": 60000,
+    "ok": false,
+    "summary": {
+      "used": true,
+      "selected": false,
+      "model": {
+        "id": "macro",
+        "provider": "directml",
+        "manifestSha256": "34bb670e8b1f0b7db8de9cd55e4e0c092a03532dd174ddf27636d5a70053e4a8"
+      },
+      "decision": {
+        "mode": "paired_joint",
+        "reason": "no_eligible_candidate",
+        "eligible": false,
+        "candidates": [
+          {
+            "style": "macro_prior",
+            "layout": "c3b5ab6801172f02cbfa8dc6",
+            "hard_errors": 1,
+            "cost": 11974.289,
+            "dropped": 0,
+            "board_open": 694,
+            "channels": {
+              "signal_nets": 50,
+              "blocked_ports": 0,
+              "missing_channels": 0,
+              "deficit_mm": 0,
+              "worst": {
+                "blocks": [
+                  "T3-decoder",
+                  "T3b-decoder2"
+                ],
+                "available_mm": 4.94,
+                "need_mm": 3.15,
+                "deficit_mm": 0,
+                "power": 0,
+                "ground": 0,
+                "sensitive": 0
+              }
+            },
+            "rejection": "no_verified_connection",
+            "promises_open": 0,
+            "trial": {
+              "budget_ms": 30000,
+              "status": "blocked",
+              "retained": 0,
+              "unverified": 0,
+              "critical_open": 0,
+              "solver_ms": 12695,
+              "verified_nets": 0,
+              "timed_out": false,
+              "vias": 0,
+              "segments": 0
+            }
+          },
+          {
+            "style": "compact_flow",
+            "layout": "5cf72f5c7a8ca86e73667edf",
+            "hard_errors": 1,
+            "cost": 8882.182,
+            "dropped": 0,
+            "board_open": 580,
+            "channels": {
+              "signal_nets": 50,
+              "blocked_ports": 0,
+              "missing_channels": 0,
+              "deficit_mm": 1.15,
+              "worst": {
+                "blocks": [
+                  "T1-usb",
+                  "T1-batt"
+                ],
+                "available_mm": 0,
+                "need_mm": 0.7,
+                "deficit_mm": 0.7,
+                "power": 1,
+                "ground": 0,
+                "sensitive": 0
+              }
+            },
+            "rejection": "D2 布局死锁拦截：移动后 [VCC_5V] 焊盘丧失逃逸通道。",
+            "promises_open": 0,
+            "trial": {
+              "budget_ms": 30000,
+              "status": "partial",
+              "retained": 114,
+              "unverified": 0,
+              "critical_open": 0,
+              "solver_ms": 23323,
+              "verified_nets": 49,
+              "timed_out": true,
+              "vias": 250,
+              "segments": 1074
+            }
+          }
+        ]
+      },
+      "status": "ok",
+      "latencyMs": 1679,
+      "inpaintedPinnedBlocks": [],
+      "styleChosen": "compact_flow",
+      "alternatives": [
+        {
+          "style": "macro_prior",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 11242.289,
+          "crossings": 61,
+          "totalCost": 11974.289
+        },
+        {
+          "style": "compact_flow",
+          "ok": true,
+          "collisions": 0,
+          "boardViolations": 0,
+          "wirelengthMm": 7730.182,
+          "crossings": 96,
+          "totalCost": 8882.182
+        }
+      ]
+    }
+  },
+  "stability_cpu": {
+    "snapshot": "f34684fba50dd840e2e29fa9",
+    "parts": 204,
+    "conflicts": [
+      {
+        "ref": "C34",
+        "ic": "U31",
+        "expected": "VCC_5V",
+        "actual": [
+          "GND",
+          "TM1_ALIVE_RC"
+        ],
+        "reason": "capacitor_not_on_rail"
+      }
+    ],
+    "openings": [
+      {
+        "id": "T1-batt",
+        "signal": 0,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 0,
+        "need_mm": 0.7,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 0.7
+          },
+          {
+            "layer": 2,
+            "span_mm": 0.45
+          },
+          {
+            "layer": 16,
+            "span_mm": 0
+          }
+        ]
+      },
+      {
+        "id": "T1-usb",
+        "signal": 1,
+        "power": 3,
+        "ground": 1,
+        "sensitive": 0,
+        "need_mm": 1.15,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 1.1
+          },
+          {
+            "layer": 2,
+            "span_mm": 0.8
+          },
+          {
+            "layer": 16,
+            "span_mm": 1.15
+          }
+        ]
+      },
+      {
+        "id": "T2-rx",
+        "signal": 0,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 1,
+        "need_mm": 0.8,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 0.8
+          },
+          {
+            "layer": 2,
+            "span_mm": 0.75
+          },
+          {
+            "layer": 16,
+            "span_mm": 0.45
+          }
+        ]
+      },
+      {
+        "id": "T3-decoder",
+        "signal": 30,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 1,
+        "need_mm": 3.75,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 3.5
+          },
+          {
+            "layer": 2,
+            "span_mm": 3.75
+          },
+          {
+            "layer": 16,
+            "span_mm": 3.75
+          }
+        ]
+      },
+      {
+        "id": "T3b-decoder2",
+        "signal": 49,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 0,
+        "need_mm": 5.55,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 5.3
+          },
+          {
+            "layer": 2,
+            "span_mm": 5.55
+          },
+          {
+            "layer": 16,
+            "span_mm": 5.25
+          }
+        ]
+      },
+      {
+        "id": "T4-time-display",
+        "signal": 20,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 0,
+        "need_mm": 2.6,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 2.6
+          },
+          {
+            "layer": 2,
+            "span_mm": 2.4
+          },
+          {
+            "layer": 16,
+            "span_mm": 2.55
+          }
+        ]
+      }
+    ],
+    "provider": "cpu",
+    "output_hashes": {
+      "q_pred": "00503e57cba4a1c9d9fbddf1cfef977e52478d0953aa460c706d33c41f0c9dfd",
+      "pose_logits": "d3585f75c3c7b45eb46c668f561e8ac17419f916ff84c844b5b795f924ef3f07",
+      "halo_log_pred": "159de01ba1834001b6233cfb24e277eff6dca6d1c36b7d0a7d3e6fd52de94b6d"
+    },
+    "repeated_exactly": true,
+    "remove_C34_exact": true,
+    "springs": 30,
+    "stated_pairs": 30,
+    "C34": 0,
+    "C35": 1,
+    "max_raw_shift_mm": 0,
+    "runs": [
+      {
+        "steps": 0,
+        "frozen_output_reorder": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "fixed_order_swap_output": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "reorder_and_infer": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "remove_C34_label": {
+          "over_1mm": 0,
+          "max_mm": 0
+        }
+      },
+      {
+        "steps": 1,
+        "frozen_output_reorder": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "fixed_order_swap_output": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "reorder_and_infer": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "remove_C34_label": {
+          "over_1mm": 0,
+          "max_mm": 0
+        }
+      },
+      {
+        "steps": 15,
+        "frozen_output_reorder": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "fixed_order_swap_output": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "reorder_and_infer": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "remove_C34_label": {
+          "over_1mm": 0,
+          "max_mm": 0
+        }
+      }
+    ],
+    "pack_summary": [
+      {
+        "label": "off",
+        "status": "disabled",
+        "selected": false,
+        "ok": true,
+        "layout": "1e9f066eeb85949fce9ef11d",
+        "styleChosen": "compact_flow"
+      },
+      {
+        "label": "auto",
+        "status": "ok",
+        "selected": false,
+        "ok": false,
+        "layout": "1e9f066eeb85949fce9ef11d",
+        "styleChosen": "compact_flow",
+        "reason": "no_eligible_candidate"
+      },
+      {
+        "label": "reverse",
+        "status": "ok",
+        "selected": false,
+        "ok": false,
+        "layout": "1e9f066eeb85949fce9ef11d",
+        "styleChosen": "compact_flow",
+        "reason": "no_eligible_candidate"
+      }
+    ]
+  },
+  "stability_directml": {
+    "snapshot": "f34684fba50dd840e2e29fa9",
+    "parts": 204,
+    "conflicts": [
+      {
+        "ref": "C34",
+        "ic": "U31",
+        "expected": "VCC_5V",
+        "actual": [
+          "GND",
+          "TM1_ALIVE_RC"
+        ],
+        "reason": "capacitor_not_on_rail"
+      }
+    ],
+    "openings": [
+      {
+        "id": "T1-batt",
+        "signal": 0,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 0,
+        "need_mm": 0.7,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 0.7
+          },
+          {
+            "layer": 2,
+            "span_mm": 0.45
+          },
+          {
+            "layer": 16,
+            "span_mm": 0
+          }
+        ]
+      },
+      {
+        "id": "T1-usb",
+        "signal": 1,
+        "power": 3,
+        "ground": 1,
+        "sensitive": 0,
+        "need_mm": 1.15,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 1.1
+          },
+          {
+            "layer": 2,
+            "span_mm": 0.8
+          },
+          {
+            "layer": 16,
+            "span_mm": 1.15
+          }
+        ]
+      },
+      {
+        "id": "T2-rx",
+        "signal": 0,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 1,
+        "need_mm": 0.8,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 0.8
+          },
+          {
+            "layer": 2,
+            "span_mm": 0.75
+          },
+          {
+            "layer": 16,
+            "span_mm": 0.45
+          }
+        ]
+      },
+      {
+        "id": "T3-decoder",
+        "signal": 30,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 1,
+        "need_mm": 3.75,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 3.5
+          },
+          {
+            "layer": 2,
+            "span_mm": 3.75
+          },
+          {
+            "layer": 16,
+            "span_mm": 3.75
+          }
+        ]
+      },
+      {
+        "id": "T3b-decoder2",
+        "signal": 49,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 0,
+        "need_mm": 5.55,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 5.3
+          },
+          {
+            "layer": 2,
+            "span_mm": 5.55
+          },
+          {
+            "layer": 16,
+            "span_mm": 5.25
+          }
+        ]
+      },
+      {
+        "id": "T4-time-display",
+        "signal": 20,
+        "power": 1,
+        "ground": 1,
+        "sensitive": 0,
+        "need_mm": 2.6,
+        "layers": [
+          {
+            "layer": 1,
+            "span_mm": 2.6
+          },
+          {
+            "layer": 2,
+            "span_mm": 2.4
+          },
+          {
+            "layer": 16,
+            "span_mm": 2.55
+          }
+        ]
+      }
+    ],
+    "provider": "directml",
+    "output_hashes": {
+      "q_pred": "915ebb2cb496d2e3902970cc78a2d339832ffdb9dd15e4a34809c06358310c1e",
+      "pose_logits": "180fb307693ca9ddbf38471866c46f40e66d03ab15a1707820133e7981a885b0",
+      "halo_log_pred": "fffa75cef307833aa1306e04fc8932f811971c814f00bbef765edc24c5a15a44"
+    },
+    "repeated_exactly": true,
+    "remove_C34_exact": true,
+    "springs": 30,
+    "stated_pairs": 30,
+    "C34": 0,
+    "C35": 1,
+    "max_raw_shift_mm": 0,
+    "runs": [
+      {
+        "steps": 0,
+        "frozen_output_reorder": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "fixed_order_swap_output": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "reorder_and_infer": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "remove_C34_label": {
+          "over_1mm": 0,
+          "max_mm": 0
+        }
+      },
+      {
+        "steps": 1,
+        "frozen_output_reorder": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "fixed_order_swap_output": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "reorder_and_infer": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "remove_C34_label": {
+          "over_1mm": 0,
+          "max_mm": 0
+        }
+      },
+      {
+        "steps": 15,
+        "frozen_output_reorder": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "fixed_order_swap_output": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "reorder_and_infer": {
+          "over_1mm": 0,
+          "max_mm": 0
+        },
+        "remove_C34_label": {
+          "over_1mm": 0,
+          "max_mm": 0
+        }
+      }
+    ],
+    "pack_summary": [
+      {
+        "label": "off",
+        "status": "disabled",
+        "selected": false,
+        "ok": true,
+        "layout": "1e9f066eeb85949fce9ef11d",
+        "styleChosen": "compact_flow"
+      },
+      {
+        "label": "auto",
+        "status": "ok",
+        "selected": true,
+        "ok": true,
+        "layout": "4e2fab66c786ef8469a57e84",
+        "styleChosen": "macro_prior",
+        "reason": "hard_checks"
+      },
+      {
+        "label": "reverse",
+        "status": "ok",
+        "selected": true,
+        "ok": true,
+        "layout": "4e2fab66c786ef8469a57e84",
+        "styleChosen": "macro_prior",
+        "reason": "hard_checks"
+      }
+    ]
+  }
+}

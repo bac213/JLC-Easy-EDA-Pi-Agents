@@ -1,0 +1,99 @@
+{
+  "stage": "stg_mycc7ies_90b3bf",
+  "input": "a56e451c42cd857c",
+  "worker": "27ef8b4330e42b9a",
+  "x": 113.25,
+  "y": -75,
+  "sitePitch": 0.762,
+  "layers": [
+    1,
+    2,
+    16
+  ],
+  "width": 0.15,
+  "clearance": 0.15,
+  "denominators": {
+    "schematicNonGround": 722,
+    "projectedNonGround": 348,
+    "decNets": 52,
+    "dec": 121,
+    "tmNets": 66,
+    "tm": 100
+  },
+  "scenario": "Fixed decoder placement and hand-selected aperture. Only TM1 order varies. Up to 4 solver calls of 45 seconds per branch. Missing pads masked. Measured offline.",
+  "branches": [
+    {
+      "kind": "extend",
+      "closed": 203,
+      "board_open": 145,
+      "vias": 309,
+      "length_mm": 6595.2,
+      "open": [
+        "TM1_DATAEN",
+        "TM1_P01",
+        "TM1_PAR_OK",
+        "TM1_X0",
+        "TM1_X4"
+      ],
+      "solver_ms": 59786,
+      "timed_out": true,
+      "retained_best": 203,
+      "won": true
+    },
+    {
+      "kind": "repair",
+      "closed": 200,
+      "board_open": 148,
+      "vias": 304,
+      "length_mm": 6666.9,
+      "open": [
+        "TM1_DATAEN",
+        "TM1_P01",
+        "TM1_X1",
+        "TM1_X2",
+        "TM1_X4"
+      ],
+      "solver_ms": 98266,
+      "timed_out": true,
+      "retained_best": 203,
+      "won": false
+    },
+    {
+      "kind": "early",
+      "closed": 195,
+      "board_open": 153,
+      "vias": 263,
+      "length_mm": 6107.4,
+      "open": [
+        "TM1_G2",
+        "TM1_G4",
+        "TM1_HHU3",
+        "TM1_HRC10",
+        "TM1_HRC20",
+        "TM1_HRT10",
+        "TM1_MINC20",
+        "TM1_MU0",
+        "TM1_P01",
+        "TM1_X1",
+        "TM1_X2",
+        "TM1_X3"
+      ],
+      "solver_ms": 112260,
+      "timed_out": true,
+      "retained_best": 203,
+      "won": false
+    }
+  ],
+  "selected": "extend",
+  "restored": 203,
+  "verified_groups": 113,
+  "scope_status": "blocked",
+  "coverage": 221,
+  "budget": {
+    "trial_ms": 180000,
+    "limit": 3,
+    "remaining_trials": 0,
+    "remaining_solver_ms": 0
+  },
+  "temporary_records_removed": true
+}

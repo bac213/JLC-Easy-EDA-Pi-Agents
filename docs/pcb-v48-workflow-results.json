@@ -1,0 +1,2161 @@
+{
+  "schema": 1,
+  "scope": "offline_clock_and_checkpoint_probes",
+  "environment": {
+    "snapshot_directory": "tmp/pcb-v46/21f51df61aa17a69",
+    "eda_core_bin": "packages/eda-core/target/routing-controller/release/eda-core-cli.exe",
+    "eda_pi_home": "release/agent/pi-home",
+    "provider": "cpu",
+    "service_model": {
+      "id": "macro",
+      "provider": "cpu",
+      "maskedRetry": true,
+      "manifestSha256": "34bb670e8b1f0b7db8de9cd55e4e0c092a03532dd174ddf27636d5a70053e4a8"
+    }
+  },
+  "service_first_trial": {
+    "options": {
+      "edgeClearanceMm": 2
+    },
+    "max_trials": 6,
+    "joint_budget_ms": 60000,
+    "net_count": 50,
+    "ok": false,
+    "errors": [
+      "联合逃线仍有未完成、未核验或失效的端点，只保留独立复验通过的子集"
+    ],
+    "round": 1,
+    "step": "baseline",
+    "cause": "timeout",
+    "kept": true,
+    "next": "split_batch",
+    "best_score": {
+      "board_open": 599,
+      "scope_open": 20,
+      "scope_total": 115,
+      "power_open": 5,
+      "return_disconnected": 0,
+      "tight_gaps": 44,
+      "open_span_mm": 8903.3,
+      "length_mm": 5698,
+      "vias": 203,
+      "elapsed_ms": 89664
+    },
+    "macro_candidates": [
+      {
+        "style": "macro_prior",
+        "layout": "8ae64a0fce3bda24a796f28d",
+        "hard_errors": 0,
+        "cost": 5834.713,
+        "dropped": 0,
+        "board_open": 599,
+        "channels": {
+          "signal_nets": 50,
+          "blocked_ports": 0,
+          "missing_channels": 0,
+          "deficit_mm": 0.374,
+          "worst": {
+            "blocks": [
+              "T3-decoder",
+              "T1-usb"
+            ],
+            "available_mm": 0.426,
+            "signal": 0,
+            "power": 1,
+            "ground": 0,
+            "sensitive": 0,
+            "need_mm": 0.8,
+            "layers": [
+              {
+                "layer": 1,
+                "span_mm": 0.8
+              },
+              {
+                "layer": 2,
+                "span_mm": 0
+              },
+              {
+                "layer": 16,
+                "span_mm": 0
+              }
+            ],
+            "deficit_mm": 0.374
+          }
+        },
+        "power_return": {
+          "power": {
+            "status": "blocked",
+            "rails_requested": [
+              "VBAT_BK",
+              "VCC_5V",
+              "VCC_RTC"
+            ],
+            "rails_verified": [],
+            "open_rails": [
+              "VBAT_BK",
+              "VCC_5V",
+              "VCC_RTC"
+            ],
+            "open_connections": 5,
+            "verified_connections": 0,
+            "sealed_power_pads": [],
+            "rejected": [
+              {
+                "net": "VBAT_BK",
+                "reason": "timeout"
+              },
+              {
+                "net": "VCC_5V",
+                "reason": "timeout"
+              },
+              {
+                "net": "VCC_RTC",
+                "reason": "timeout"
+              }
+            ],
+            "added_segments": 0,
+            "added_vias": 0,
+            "elapsed_ms": 10645,
+            "timed_out": true
+          },
+          "gnd_return": {
+            "mode": "plane_4l_plus",
+            "status": "verified",
+            "gnd_net": "GND",
+            "plane_layers": [
+              15
+            ],
+            "modules_checked": 6,
+            "gnd_islands": 1,
+            "disconnected_modules": [],
+            "missing_return_via_pockets": [],
+            "isolated_gnd_pads": [],
+            "plane_slot_cuts": 0,
+            "added_segments": 0,
+            "added_vias": 0,
+            "elapsed_ms": 626,
+            "timed_out": false
+          },
+          "hard_errors": [],
+          "elapsed_ms": 11275
+        },
+        "promises_open": 0,
+        "trial": {
+          "budget_ms": 30000,
+          "status": "partial",
+          "retained": 95,
+          "unverified": 0,
+          "critical_open": 0,
+          "power_open": 5,
+          "return_disconnected": 0,
+          "solver_ms": 27146,
+          "verified_nets": 41,
+          "timed_out": true,
+          "vias": 197,
+          "segments": 816
+        }
+      },
+      {
+        "style": "compact_flow",
+        "layout": "de0731ef387243f59c525774",
+        "hard_errors": 0,
+        "cost": 8691.113,
+        "dropped": 0,
+        "board_open": 629,
+        "channels": {
+          "signal_nets": 50,
+          "blocked_ports": 0,
+          "missing_channels": 0,
+          "deficit_mm": 0,
+          "worst": {
+            "blocks": [
+              "T3-decoder",
+              "T3b-decoder2"
+            ],
+            "available_mm": 43.767,
+            "signal": 30,
+            "power": 0,
+            "ground": 0,
+            "sensitive": 0,
+            "need_mm": 3.15,
+            "layers": [
+              {
+                "layer": 1,
+                "span_mm": 3.15
+              },
+              {
+                "layer": 2,
+                "span_mm": 3.15
+              },
+              {
+                "layer": 16,
+                "span_mm": 3.15
+              }
+            ],
+            "deficit_mm": 0
+          }
+        },
+        "power_return": {
+          "power": {
+            "status": "blocked",
+            "rails_requested": [
+              "VBAT_BK",
+              "VCC_5V",
+              "VCC_RTC"
+            ],
+            "rails_verified": [],
+            "open_rails": [
+              "VBAT_BK",
+              "VCC_5V",
+              "VCC_RTC"
+            ],
+            "open_connections": 5,
+            "verified_connections": 0,
+            "sealed_power_pads": [],
+            "rejected": [
+              {
+                "net": "VBAT_BK",
+                "reason": "timeout"
+              },
+              {
+                "net": "VCC_5V",
+                "reason": "timeout"
+              },
+              {
+                "net": "VCC_RTC",
+                "reason": "timeout"
+              }
+            ],
+            "added_segments": 0,
+            "added_vias": 0,
+            "elapsed_ms": 8806,
+            "timed_out": true
+          },
+          "gnd_return": {
+            "mode": "plane_4l_plus",
+            "status": "verified",
+            "gnd_net": "GND",
+            "plane_layers": [
+              15
+            ],
+            "modules_checked": 6,
+            "gnd_islands": 1,
+            "disconnected_modules": [],
+            "missing_return_via_pockets": [],
+            "isolated_gnd_pads": [],
+            "plane_slot_cuts": 0,
+            "added_segments": 0,
+            "added_vias": 0,
+            "elapsed_ms": 193,
+            "timed_out": false
+          },
+          "hard_errors": [],
+          "elapsed_ms": 9001
+        },
+        "promises_open": 0,
+        "trial": {
+          "budget_ms": 30000,
+          "status": "partial",
+          "retained": 65,
+          "unverified": 0,
+          "critical_open": 0,
+          "power_open": 5,
+          "return_disconnected": 0,
+          "solver_ms": 23901,
+          "verified_nets": 30,
+          "timed_out": true,
+          "vias": 137,
+          "segments": 601
+        }
+      }
+    ]
+  },
+  "runs": {
+    "A": {
+      "snapshot": "83988cbe631f334b437be958",
+      "style": "macro_prior",
+      "layout": "8ae64a0fce3bda24a796f28d",
+      "board_kind": "rounded_rect",
+      "parts": 207,
+      "blocks": 6,
+      "layers": [
+        1,
+        2,
+        16
+      ],
+      "empty_board_open": 723,
+      "signal_nets": 50,
+      "rails": [
+        {
+          "net": "VBAT_BK",
+          "pads": 2,
+          "anchors": [
+            "BT1.2",
+            "D2.2"
+          ]
+        },
+        {
+          "net": "VCC_5V",
+          "pads": 104,
+          "anchors": [
+            "FB1.2",
+            "R23.1",
+            "U10.20",
+            "U22.20"
+          ]
+        },
+        {
+          "net": "VCC_RTC",
+          "pads": 42,
+          "anchors": [
+            "C5.1",
+            "U47.16"
+          ]
+        }
+      ],
+      "budget_ms": {
+        "signal": 19500,
+        "power": 10500,
+        "repair": 7000,
+        "local": 44000
+      },
+      "schedule_simulations": [
+        {
+          "cause": "geometry",
+          "limit": 4,
+          "budget_ms": 44000,
+          "actions": [
+            "baseline",
+            "change_order",
+            "reverse_priority"
+          ],
+          "next": "repack_modules"
+        },
+        {
+          "cause": "power_blocked",
+          "limit": 4,
+          "budget_ms": 44000,
+          "actions": [
+            "baseline",
+            "displace_blocker",
+            "move_window"
+          ],
+          "next": "rework_power_corridor"
+        }
+      ],
+      "rows": [
+        {
+          "name": "signal_then_power",
+          "patch": "67c53b3f890bab4defb8aa73",
+          "board_open": 542,
+          "signal_whole": 50,
+          "rail_whole": [
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VCC_RTC"
+          ],
+          "power_timeout": true,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "VBAT_BK",
+            "VCC_5V"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 160,
+          "signal_ms": 10612,
+          "power_ms": 8438,
+          "segments": 1237,
+          "vias": 275,
+          "ops": 1719,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T1-batt+T1-usb": {
+              "signal": 0,
+              "other": 1
+            },
+            "T1-usb+T2-rx+T3-decoder+T3b-decoder2": {
+              "signal": 0,
+              "other": 99
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "power_then_signal",
+          "patch": "6556276251ef608b16c3e3ca",
+          "board_open": 475,
+          "signal_whole": 36,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "DEC1_A10",
+            "DEC1_A11",
+            "DEC1_A5",
+            "DEC1_A6",
+            "DEC1_A9",
+            "DEC1_B10",
+            "DEC1_FSTART",
+            "DEC1_TICK",
+            "TM_HHT1",
+            "TM_HHU0",
+            "TM_HHU1",
+            "TM_LOAD_MIN",
+            "TM_LOAD_N",
+            "TM_SEC_SYNC"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 227,
+          "signal_ms": 15089,
+          "power_ms": 8141,
+          "segments": 1484,
+          "vias": 259,
+          "ops": 1950,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3-decoder+T3b-decoder2": {
+              "signal": 25,
+              "other": 0
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T3b-decoder2+T4-time-display": {
+              "signal": 8,
+              "other": 0
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "append_failed_nets",
+          "patch": "dbfb461f345e0acc3a606a74",
+          "board_open": 464,
+          "signal_whole": 38,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "DEC1_A10",
+            "DEC1_A11",
+            "DEC1_A5",
+            "DEC1_A6",
+            "DEC1_A9",
+            "DEC1_B10",
+            "TM_HHT1",
+            "TM_HHU0",
+            "TM_HHU1",
+            "TM_LOAD_MIN",
+            "TM_LOAD_N",
+            "TM_SEC_SYNC"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 238,
+          "signal_ms": 15089,
+          "power_ms": 8141,
+          "segments": 1584,
+          "vias": 274,
+          "ops": 2065,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3-decoder+T3b-decoder2": {
+              "signal": 14,
+              "other": 0
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T3b-decoder2+T4-time-display": {
+              "signal": 8,
+              "other": 0
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": [],
+          "extra": {
+            "requested": 14,
+            "verified": 2,
+            "unverified": 6,
+            "elapsed_ms": 5948
+          }
+        },
+        {
+          "name": "restart_signals_with_priority",
+          "patch": "75f696d4e3a644bb83f14749",
+          "board_open": 444,
+          "signal_whole": 48,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "DEC1_A0",
+            "DEC1_A2"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 258,
+          "signal_ms": 13265,
+          "power_ms": 8141,
+          "segments": 1709,
+          "vias": 327,
+          "ops": 2243,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T3-decoder+T3b-decoder2": {
+              "signal": 2,
+              "other": 0
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        }
+      ],
+      "priority": [
+        "DEC1_A10",
+        "DEC1_A11",
+        "DEC1_A5",
+        "DEC1_A6",
+        "DEC1_A9",
+        "DEC1_B10",
+        "DEC1_FSTART",
+        "DEC1_TICK",
+        "TM_HHT1",
+        "TM_HHU0",
+        "TM_HHU1",
+        "TM_LOAD_MIN",
+        "TM_LOAD_N",
+        "TM_SEC_SYNC"
+      ]
+    },
+    "B": {
+      "snapshot": "83988cbe631f334b437be958",
+      "style": "macro_prior",
+      "layout": "8ae64a0fce3bda24a796f28d",
+      "board_kind": "rounded_rect",
+      "parts": 207,
+      "blocks": 6,
+      "layers": [
+        1,
+        2,
+        16
+      ],
+      "empty_board_open": 723,
+      "signal_nets": 50,
+      "rails": [
+        {
+          "net": "VBAT_BK",
+          "pads": 2,
+          "anchors": [
+            "BT1.2",
+            "D2.2"
+          ]
+        },
+        {
+          "net": "VCC_5V",
+          "pads": 104,
+          "anchors": [
+            "FB1.2",
+            "R23.1",
+            "U10.20",
+            "U22.20"
+          ]
+        },
+        {
+          "net": "VCC_RTC",
+          "pads": 42,
+          "anchors": [
+            "C5.1",
+            "U47.16"
+          ]
+        }
+      ],
+      "budget_ms": {
+        "signal": 19500,
+        "power": 10500,
+        "repair": 7000,
+        "local": 44000
+      },
+      "schedule_simulations": [
+        {
+          "cause": "geometry",
+          "limit": 4,
+          "budget_ms": 44000,
+          "actions": [
+            "baseline",
+            "change_order",
+            "reverse_priority"
+          ],
+          "next": "repack_modules"
+        },
+        {
+          "cause": "power_blocked",
+          "limit": 4,
+          "budget_ms": 44000,
+          "actions": [
+            "baseline",
+            "displace_blocker",
+            "move_window"
+          ],
+          "next": "rework_power_corridor"
+        }
+      ],
+      "rows": [
+        {
+          "name": "signal_then_power",
+          "patch": "55639c48246696facc32711d",
+          "board_open": 443,
+          "signal_whole": 50,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": true,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "VCC_5V"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 259,
+          "signal_ms": 11213,
+          "power_ms": 8510,
+          "segments": 1660,
+          "vias": 331,
+          "ops": 2198,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T1-usb+T2-rx+T3-decoder+T3b-decoder2": {
+              "signal": 0,
+              "other": 1
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "power_then_signal",
+          "patch": "d50afca689c4a101584a9c4d",
+          "board_open": 456,
+          "signal_whole": 44,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "DEC1_A10",
+            "DEC1_A11",
+            "DEC1_A5",
+            "DEC1_A6",
+            "DEC1_A9",
+            "DEC1_B10"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 246,
+          "signal_ms": 15321,
+          "power_ms": 7097,
+          "segments": 1644,
+          "vias": 306,
+          "ops": 2157,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3-decoder+T3b-decoder2": {
+              "signal": 14,
+              "other": 0
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "append_failed_nets",
+          "patch": "d50afca689c4a101584a9c4d",
+          "board_open": 456,
+          "signal_whole": 44,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "DEC1_A10",
+            "DEC1_A11",
+            "DEC1_A5",
+            "DEC1_A6",
+            "DEC1_A9",
+            "DEC1_B10"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 246,
+          "signal_ms": 15321,
+          "power_ms": 7097,
+          "segments": 1644,
+          "vias": 306,
+          "ops": 2157,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3-decoder+T3b-decoder2": {
+              "signal": 14,
+              "other": 0
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": [],
+          "extra": {
+            "requested": 6,
+            "verified": 0,
+            "unverified": 0,
+            "elapsed_ms": 3328
+          }
+        },
+        {
+          "name": "restart_signals_with_priority",
+          "patch": "3d95db029d06c7aaaf120fe2",
+          "board_open": 442,
+          "signal_whole": 50,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [],
+          "requested_connections": 260,
+          "retained_connections": 260,
+          "signal_ms": 11387,
+          "power_ms": 7097,
+          "segments": 1761,
+          "vias": 338,
+          "ops": 2306,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "local_cumulative_diagnostic_only",
+          "patch": "17893f3a231c4d7c288e9f73",
+          "board_open": 165,
+          "signal_whole": 50,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [],
+          "requested_connections": 537,
+          "retained_connections": 537,
+          "signal_ms": 11387,
+          "power_ms": 7097,
+          "segments": 3694,
+          "vias": 715,
+          "ops": 4616,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 17,
+              "other": 7
+            },
+            "T3b-decoder2": {
+              "signal": 40,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 40,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": [
+            "PcbPatch 操作总数 4616 超出上限 4000"
+          ],
+          "extra": {
+            "requested": 268,
+            "verified": 206,
+            "unverified": 2,
+            "elapsed_ms": 40265
+          }
+        }
+      ],
+      "priority": [
+        "DEC1_A10",
+        "DEC1_A11",
+        "DEC1_A5",
+        "DEC1_A6",
+        "DEC1_A9",
+        "DEC1_B10"
+      ],
+      "sequential_preview": {
+        "first": "restart_signals_with_priority",
+        "second_ops": 2310,
+        "valid_second_patch": true,
+        "errors": [],
+        "board_open": 165,
+        "promised": 537,
+        "retained": 537,
+        "reopened": [],
+        "shorts": 0,
+        "sealed": 0,
+        "protected_hits": 0,
+        "unverified": [
+          {
+            "net": "COLON1_DP",
+            "reason": "protected_or_special_net"
+          },
+          {
+            "net": "COLON2_DP",
+            "reason": "protected_or_special_net"
+          }
+        ],
+        "elapsed_ms": 40265
+      }
+    },
+    "C": {
+      "snapshot": "83988cbe631f334b437be958",
+      "style": "macro_prior",
+      "layout": "8ae64a0fce3bda24a796f28d",
+      "board_kind": "rounded_rect",
+      "parts": 207,
+      "blocks": 6,
+      "layers": [
+        1,
+        2,
+        16
+      ],
+      "empty_board_open": 723,
+      "signal_nets": 50,
+      "rails": [
+        {
+          "net": "VBAT_BK",
+          "pads": 2,
+          "anchors": [
+            "BT1.2",
+            "D2.2"
+          ]
+        },
+        {
+          "net": "VCC_5V",
+          "pads": 104,
+          "anchors": [
+            "FB1.2",
+            "R23.1",
+            "U10.20",
+            "U22.20"
+          ]
+        },
+        {
+          "net": "VCC_RTC",
+          "pads": 42,
+          "anchors": [
+            "C5.1",
+            "U47.16"
+          ]
+        }
+      ],
+      "budget_ms": {
+        "signal": 19500,
+        "power": 10500,
+        "repair": 7000,
+        "local": 44000
+      },
+      "schedule_simulations": [
+        {
+          "cause": "geometry",
+          "limit": 4,
+          "budget_ms": 44000,
+          "actions": [
+            "baseline",
+            "change_order",
+            "reverse_priority"
+          ],
+          "next": "repack_modules"
+        },
+        {
+          "cause": "power_blocked",
+          "limit": 4,
+          "budget_ms": 44000,
+          "actions": [
+            "baseline",
+            "displace_blocker",
+            "move_window"
+          ],
+          "next": "rework_power_corridor"
+        }
+      ],
+      "rows": [
+        {
+          "name": "signal_then_power",
+          "patch": "55639c48246696facc32711d",
+          "board_open": 443,
+          "signal_whole": 50,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": true,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "VCC_5V"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 259,
+          "signal_ms": 12937,
+          "power_ms": 9139,
+          "segments": 1660,
+          "vias": 331,
+          "ops": 2198,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T1-usb+T2-rx+T3-decoder+T3b-decoder2": {
+              "signal": 0,
+              "other": 1
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "power_then_signal",
+          "patch": "8f245944297522a5c6abf887",
+          "board_open": 456,
+          "signal_whole": 44,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "DEC1_A10",
+            "DEC1_A11",
+            "DEC1_A5",
+            "DEC1_A6",
+            "DEC1_A9",
+            "DEC1_B10"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 246,
+          "signal_ms": 15319,
+          "power_ms": 7682,
+          "segments": 1641,
+          "vias": 306,
+          "ops": 2154,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3-decoder+T3b-decoder2": {
+              "signal": 14,
+              "other": 0
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "append_failed_nets",
+          "patch": "8f245944297522a5c6abf887",
+          "board_open": 456,
+          "signal_whole": 44,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "DEC1_A10",
+            "DEC1_A11",
+            "DEC1_A5",
+            "DEC1_A6",
+            "DEC1_A9",
+            "DEC1_B10"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 246,
+          "signal_ms": 15319,
+          "power_ms": 7682,
+          "segments": 1641,
+          "vias": 306,
+          "ops": 2154,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3-decoder+T3b-decoder2": {
+              "signal": 14,
+              "other": 0
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": [],
+          "extra": {
+            "requested": 6,
+            "verified": 0,
+            "unverified": 0,
+            "elapsed_ms": 3883
+          }
+        },
+        {
+          "name": "restart_signals_with_priority",
+          "patch": "3d95db029d06c7aaaf120fe2",
+          "board_open": 442,
+          "signal_whole": 50,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [],
+          "requested_connections": 260,
+          "retained_connections": 260,
+          "signal_ms": 12817,
+          "power_ms": 7682,
+          "segments": 1761,
+          "vias": 338,
+          "ops": 2306,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "restart_signals_with_prior",
+          "patch": "3d95db029d06c7aaaf120fe2",
+          "board_open": 442,
+          "signal_whole": 50,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [],
+          "requested_connections": 260,
+          "retained_connections": 260,
+          "signal_ms": 12762,
+          "power_ms": 7682,
+          "segments": 1761,
+          "vias": 338,
+          "ops": 2306,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "local_cumulative_diagnostic_only",
+          "patch": "cd7761c71f7c184441c09a12",
+          "board_open": 168,
+          "signal_whole": 50,
+          "rail_whole": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "rail_anchors": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "power_timeout": false,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [],
+          "requested_connections": 534,
+          "retained_connections": 534,
+          "signal_ms": 12817,
+          "power_ms": 7682,
+          "segments": 3592,
+          "vias": 705,
+          "ops": 4504,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 17,
+              "other": 7
+            },
+            "T3b-decoder2": {
+              "signal": 43,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 40,
+              "other": 7
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": [
+            "PcbPatch 操作总数 4504 超出上限 4000"
+          ],
+          "extra": {
+            "requested": 268,
+            "verified": 204,
+            "unverified": 2,
+            "elapsed_ms": 40039
+          }
+        }
+      ],
+      "priority": [
+        "DEC1_A10",
+        "DEC1_A11",
+        "DEC1_A5",
+        "DEC1_A6",
+        "DEC1_A9",
+        "DEC1_B10"
+      ],
+      "prior_priority": [
+        "DEC1_A10",
+        "DEC1_A11",
+        "DEC1_A5",
+        "DEC1_A6",
+        "DEC1_A9",
+        "DEC1_B10"
+      ],
+      "sequential_preview": {
+        "first": "restart_signals_with_priority",
+        "second_ops": 2198,
+        "valid_second_patch": true,
+        "errors": [],
+        "board_open": 168,
+        "promised": 534,
+        "retained": 534,
+        "reopened": [],
+        "shorts": 0,
+        "sealed": 0,
+        "protected_hits": 0,
+        "unverified": [
+          {
+            "net": "COLON1_DP",
+            "reason": "protected_or_special_net"
+          },
+          {
+            "net": "COLON2_DP",
+            "reason": "protected_or_special_net"
+          }
+        ],
+        "elapsed_ms": 40039
+      }
+    },
+    "D": {
+      "snapshot": "83988cbe631f334b437be958",
+      "style": "compact_flow",
+      "layout": "de0731ef387243f59c525774",
+      "board_kind": "rounded_rect",
+      "parts": 207,
+      "blocks": 6,
+      "layers": [
+        1,
+        2,
+        16
+      ],
+      "empty_board_open": 723,
+      "signal_nets": 50,
+      "rails": [
+        {
+          "net": "VBAT_BK",
+          "pads": 2,
+          "anchors": [
+            "BT1.2",
+            "D2.2"
+          ]
+        },
+        {
+          "net": "VCC_5V",
+          "pads": 104,
+          "anchors": [
+            "FB1.2",
+            "R23.1",
+            "U10.20",
+            "U22.20"
+          ]
+        },
+        {
+          "net": "VCC_RTC",
+          "pads": 42,
+          "anchors": [
+            "C5.1",
+            "U47.16"
+          ]
+        }
+      ],
+      "budget_ms": {
+        "signal": 19500,
+        "power": 10500,
+        "repair": 7000,
+        "local": 44000
+      },
+      "schedule_simulations": [
+        {
+          "cause": "geometry",
+          "limit": 4,
+          "budget_ms": 44000,
+          "actions": [
+            "baseline",
+            "change_order",
+            "reverse_priority"
+          ],
+          "next": "repack_modules"
+        },
+        {
+          "cause": "power_blocked",
+          "limit": 4,
+          "budget_ms": 44000,
+          "actions": [
+            "baseline",
+            "displace_blocker",
+            "move_window"
+          ],
+          "next": "rework_power_corridor"
+        }
+      ],
+      "rows": [
+        {
+          "name": "signal_then_power",
+          "patch": "97fed0abfae368a952b9f12d",
+          "board_open": 582,
+          "signal_whole": 47,
+          "rail_whole": [],
+          "rail_anchors": [],
+          "power_timeout": true,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "TM_LOAD_MIN",
+            "TM_MMU0",
+            "TM_MMU1",
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 120,
+          "signal_ms": 12618,
+          "power_ms": 8741,
+          "segments": 1089,
+          "vias": 224,
+          "ops": 1520,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T1-batt+T1-usb": {
+              "signal": 0,
+              "other": 1
+            },
+            "T1-usb+T2-rx+T3-decoder+T3b-decoder2": {
+              "signal": 0,
+              "other": 99
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T1-usb+T4-time-display": {
+              "signal": 0,
+              "other": 37
+            },
+            "T3b-decoder2+T4-time-display": {
+              "signal": 3,
+              "other": 0
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "power_then_signal",
+          "patch": "97fed0abfae368a952b9f12d",
+          "board_open": 582,
+          "signal_whole": 47,
+          "rail_whole": [],
+          "rail_anchors": [],
+          "power_timeout": true,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "TM_LOAD_MIN",
+            "TM_MMU0",
+            "TM_MMU1",
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 120,
+          "signal_ms": 11940,
+          "power_ms": 8464,
+          "segments": 1089,
+          "vias": 224,
+          "ops": 1520,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T1-batt+T1-usb": {
+              "signal": 0,
+              "other": 1
+            },
+            "T1-usb+T2-rx+T3-decoder+T3b-decoder2": {
+              "signal": 0,
+              "other": 99
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T1-usb+T4-time-display": {
+              "signal": 0,
+              "other": 37
+            },
+            "T3b-decoder2+T4-time-display": {
+              "signal": 3,
+              "other": 0
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "append_failed_nets",
+          "patch": "397ddf343eb33aae715f47b9",
+          "board_open": 581,
+          "signal_whole": 48,
+          "rail_whole": [],
+          "rail_anchors": [],
+          "power_timeout": true,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "TM_LOAD_MIN",
+            "TM_MMU1",
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 121,
+          "signal_ms": 11940,
+          "power_ms": 8464,
+          "segments": 1102,
+          "vias": 227,
+          "ops": 1536,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T1-batt+T1-usb": {
+              "signal": 0,
+              "other": 1
+            },
+            "T1-usb+T2-rx+T3-decoder+T3b-decoder2": {
+              "signal": 0,
+              "other": 99
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T1-usb+T4-time-display": {
+              "signal": 0,
+              "other": 37
+            },
+            "T3b-decoder2+T4-time-display": {
+              "signal": 2,
+              "other": 0
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": [],
+          "extra": {
+            "requested": 3,
+            "verified": 1,
+            "unverified": 0,
+            "elapsed_ms": 247
+          }
+        },
+        {
+          "name": "restart_signals_with_priority",
+          "patch": "11cfef3501d26473787e7c65",
+          "board_open": 579,
+          "signal_whole": 50,
+          "rail_whole": [],
+          "rail_anchors": [],
+          "power_timeout": true,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 123,
+          "signal_ms": 11403,
+          "power_ms": 8464,
+          "segments": 1110,
+          "vias": 233,
+          "ops": 1550,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T1-batt+T1-usb": {
+              "signal": 0,
+              "other": 1
+            },
+            "T1-usb+T2-rx+T3-decoder+T3b-decoder2": {
+              "signal": 0,
+              "other": 99
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T1-usb+T4-time-display": {
+              "signal": 0,
+              "other": 37
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        },
+        {
+          "name": "restart_signals_with_prior",
+          "patch": "93b6b8ac28217bd1d9c70f03",
+          "board_open": 583,
+          "signal_whole": 46,
+          "rail_whole": [],
+          "rail_anchors": [],
+          "power_timeout": true,
+          "plane_probe": "verified",
+          "power_errors": [],
+          "failed_nets": [
+            "DEC1_A5",
+            "TM_LOAD_MIN",
+            "TM_MMU0",
+            "TM_MMU1",
+            "VBAT_BK",
+            "VCC_5V",
+            "VCC_RTC"
+          ],
+          "requested_connections": 260,
+          "retained_connections": 119,
+          "signal_ms": 11087,
+          "power_ms": 8464,
+          "segments": 1062,
+          "vias": 229,
+          "ops": 1498,
+          "by_block_open": {
+            "T2-rx+T3-decoder": {
+              "signal": 0,
+              "other": 3
+            },
+            "T2-rx": {
+              "signal": 0,
+              "other": 51
+            },
+            "T4-time-display": {
+              "signal": 179,
+              "other": 7
+            },
+            "T1-batt+T1-usb": {
+              "signal": 0,
+              "other": 1
+            },
+            "T1-usb+T2-rx+T3-decoder+T3b-decoder2": {
+              "signal": 0,
+              "other": 99
+            },
+            "T3b-decoder2": {
+              "signal": 138,
+              "other": 0
+            },
+            "T3-decoder": {
+              "signal": 57,
+              "other": 7
+            },
+            "T1-usb+T4-time-display": {
+              "signal": 0,
+              "other": 37
+            },
+            "T3-decoder+T3b-decoder2": {
+              "signal": 1,
+              "other": 0
+            },
+            "T3b-decoder2+T4-time-display": {
+              "signal": 3,
+              "other": 0
+            }
+          },
+          "shorts": 0,
+          "sealed": 0,
+          "protected_hits": 0,
+          "errors": []
+        }
+      ],
+      "priority": [
+        "TM_LOAD_MIN",
+        "TM_MMU0",
+        "TM_MMU1"
+      ],
+      "prior_priority": [
+        "DEC1_A10",
+        "DEC1_A11",
+        "DEC1_A5",
+        "DEC1_A6",
+        "DEC1_A9",
+        "DEC1_B10"
+      ]
+    }
+  },
+  "checkpoint_probes": [
+    {
+      "kind": "4L",
+      "joint_escape": {
+        "nets": [
+          "SIG1"
+        ],
+        "include_power_return": true,
+        "layers": [
+          1,
+          2
+        ],
+        "budget_ms": 12000,
+        "power_nets": [
+          "VCC_5V"
+        ]
+      },
+      "preview": {
+        "ok": true,
+        "errors": [],
+        "requested": [
+          "VCC_5V"
+        ],
+        "verified": [
+          "VCC_5V"
+        ],
+        "power_errors": [],
+        "custom_segments": 0,
+        "return_mode": "plane_4l_plus",
+        "return_status": "verified",
+        "reported_ground_segments": 0,
+        "patch_ground_segments": 0,
+        "patch_ground_vias": 0
+      },
+      "replay": {
+        "ok": true,
+        "errors": [],
+        "requested": [
+          "VCC_5V"
+        ],
+        "verified": [
+          "VCC_5V"
+        ],
+        "power_errors": [],
+        "custom_segments": 0,
+        "return_mode": "plane_4l_plus",
+        "return_status": "verified",
+        "reported_ground_segments": 0,
+        "patch_ground_segments": 0,
+        "patch_ground_vias": 0
+      }
+    },
+    {
+      "kind": "2L",
+      "joint_escape": {
+        "nets": [
+          "SIG1"
+        ],
+        "include_power_return": true,
+        "layers": [
+          1,
+          2
+        ],
+        "budget_ms": 12000,
+        "power_nets": [
+          "VCC_5V"
+        ]
+      },
+      "preview": {
+        "ok": true,
+        "errors": [],
+        "requested": [
+          "VCC_5V"
+        ],
+        "verified": [
+          "VCC_5V"
+        ],
+        "power_errors": [],
+        "custom_segments": 0,
+        "return_mode": "trunk_2l",
+        "return_status": "verified",
+        "reported_ground_segments": 1,
+        "patch_ground_segments": 0,
+        "patch_ground_vias": 0
+      },
+      "replay": {
+        "ok": true,
+        "errors": [],
+        "requested": [
+          "VCC_5V"
+        ],
+        "verified": [
+          "VCC_5V"
+        ],
+        "power_errors": [],
+        "custom_segments": 0,
+        "return_mode": "trunk_2l",
+        "return_status": "verified",
+        "reported_ground_segments": 1,
+        "patch_ground_segments": 0,
+        "patch_ground_vias": 0
+      }
+    },
+    {
+      "kind": "critical-only",
+      "joint_escape": {
+        "nets": [
+          "SIG1"
+        ],
+        "include_power_return": true,
+        "layers": [
+          1,
+          2
+        ],
+        "budget_ms": 12000,
+        "critical_power_nets": [
+          "CUSTOM"
+        ]
+      },
+      "preview": {
+        "ok": true,
+        "errors": [],
+        "requested": [],
+        "verified": [],
+        "power_errors": [],
+        "custom_segments": 0,
+        "return_mode": "trunk_2l",
+        "return_status": "verified",
+        "reported_ground_segments": 1,
+        "patch_ground_segments": 0,
+        "patch_ground_vias": 0
+      },
+      "replay": {
+        "ok": true,
+        "errors": [],
+        "requested": [],
+        "verified": [],
+        "power_errors": [],
+        "custom_segments": 0,
+        "return_mode": "trunk_2l",
+        "return_status": "verified",
+        "reported_ground_segments": 1,
+        "patch_ground_segments": 0,
+        "patch_ground_vias": 0
+      }
+    },
+    {
+      "kind": "critical-explicit",
+      "joint_escape": {
+        "nets": [
+          "SIG1"
+        ],
+        "include_power_return": true,
+        "layers": [
+          1,
+          2
+        ],
+        "budget_ms": 12000,
+        "power_nets": [
+          "CUSTOM"
+        ],
+        "critical_power_nets": [
+          "CUSTOM"
+        ]
+      },
+      "preview": {
+        "ok": true,
+        "errors": [],
+        "requested": [
+          "CUSTOM"
+        ],
+        "verified": [
+          "CUSTOM"
+        ],
+        "power_errors": [],
+        "custom_segments": 5,
+        "return_mode": "trunk_2l",
+        "return_status": "verified",
+        "reported_ground_segments": 1,
+        "patch_ground_segments": 0,
+        "patch_ground_vias": 0
+      },
+      "replay": {
+        "ok": true,
+        "errors": [],
+        "requested": [
+          "CUSTOM"
+        ],
+        "verified": [
+          "CUSTOM"
+        ],
+        "power_errors": [],
+        "custom_segments": 5,
+        "return_mode": "trunk_2l",
+        "return_status": "verified",
+        "reported_ground_segments": 1,
+        "patch_ground_segments": 0,
+        "patch_ground_vias": 0
+      }
+    }
+  ]
+}

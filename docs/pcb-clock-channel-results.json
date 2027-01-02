@@ -1,0 +1,1458 @@
+{
+  "forecast": {
+    "version": "clock-capacity-v1",
+    "parts": 207,
+    "netNames": 357,
+    "rules": {
+      "width": 0.15,
+      "clearance": 0.15,
+      "edge": 0.15,
+      "grid": 0.127,
+      "utilization": 0.75
+    },
+    "excludedFromSignalCount": [
+      {
+        "blocks": [
+          "T1-power",
+          "T4-time-display"
+        ],
+        "nets": [
+          "VCC_RTC"
+        ]
+      },
+      {
+        "blocks": [
+          "T1-power",
+          "T2-rx",
+          "T3-decoder",
+          "T3b-decoder2"
+        ],
+        "nets": [
+          "VCC_5V"
+        ]
+      },
+      {
+        "blocks": [
+          "T1-power",
+          "T2-rx",
+          "T3-decoder",
+          "T3b-decoder2",
+          "T4-time-display"
+        ],
+        "nets": [
+          "GND"
+        ]
+      }
+    ],
+    "signals": [
+      {
+        "blocks": [
+          "T3-decoder",
+          "T3b-decoder2"
+        ],
+        "nets": [
+          "DEC1_A0",
+          "DEC1_A1",
+          "DEC1_A10",
+          "DEC1_A11",
+          "DEC1_A12",
+          "DEC1_A13",
+          "DEC1_A2",
+          "DEC1_A3",
+          "DEC1_A4",
+          "DEC1_A5",
+          "DEC1_A6",
+          "DEC1_A7",
+          "DEC1_A8",
+          "DEC1_A9",
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B12",
+          "DEC1_B13",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART",
+          "DEC1_TICK"
+        ],
+        "signalCount": 30,
+        "spanMm": {
+          "1": {
+            "ideal": 9.15,
+            "onGrid": 11.626,
+            "budget": 15.436
+          },
+          "2": {
+            "ideal": 4.65,
+            "onGrid": 5.911,
+            "budget": 7.816
+          },
+          "3": {
+            "ideal": 3.15,
+            "onGrid": 4.006,
+            "budget": 5.53
+          }
+        }
+      },
+      {
+        "blocks": [
+          "T3b-decoder2",
+          "T4-time-display"
+        ],
+        "nets": [
+          "TM_HHT0",
+          "TM_HHT1",
+          "TM_HHT2",
+          "TM_HHT3",
+          "TM_HHU0",
+          "TM_HHU1",
+          "TM_HHU2",
+          "TM_HHU3",
+          "TM_LOAD_MIN",
+          "TM_LOAD_N",
+          "TM_MMT0",
+          "TM_MMT1",
+          "TM_MMT2",
+          "TM_MMT3",
+          "TM_MMU0",
+          "TM_MMU1",
+          "TM_MMU2",
+          "TM_MMU3",
+          "TM_SEC_SYNC"
+        ],
+        "signalCount": 19,
+        "spanMm": {
+          "1": {
+            "ideal": 5.85,
+            "onGrid": 7.435,
+            "budget": 10.102
+          },
+          "2": {
+            "ideal": 3.15,
+            "onGrid": 4.006,
+            "budget": 5.53
+          },
+          "3": {
+            "ideal": 2.25,
+            "onGrid": 2.863,
+            "budget": 4.006
+          }
+        }
+      },
+      {
+        "blocks": [
+          "T1-power",
+          "T4-time-display"
+        ],
+        "nets": [
+          "PWR_FAIL"
+        ],
+        "signalCount": 1,
+        "spanMm": {
+          "1": {
+            "ideal": 0.45,
+            "onGrid": 0.577,
+            "budget": 0.958
+          },
+          "2": {
+            "ideal": 0.45,
+            "onGrid": 0.577,
+            "budget": 0.958
+          },
+          "3": {
+            "ideal": 0.45,
+            "onGrid": 0.577,
+            "budget": 0.958
+          }
+        }
+      },
+      {
+        "blocks": [
+          "T2-rx",
+          "T3-decoder"
+        ],
+        "nets": [
+          "RF1_SIG"
+        ],
+        "signalCount": 1,
+        "spanMm": {
+          "1": {
+            "ideal": 0.45,
+            "onGrid": 0.577,
+            "budget": 0.958
+          },
+          "2": {
+            "ideal": 0.45,
+            "onGrid": 0.577,
+            "budget": 0.958
+          },
+          "3": {
+            "ideal": 0.45,
+            "onGrid": 0.577,
+            "budget": 0.958
+          }
+        }
+      }
+    ],
+    "groupSearch": [
+      {
+        "refs": [
+          "U10",
+          "C28",
+          "U11",
+          "C29"
+        ],
+        "signals": 17
+      },
+      {
+        "refs": [
+          "U10",
+          "C28"
+        ],
+        "signals": 23
+      },
+      {
+        "refs": [
+          "U10",
+          "C28",
+          "U12",
+          "C30"
+        ],
+        "signals": 24
+      },
+      {
+        "refs": [
+          "U10",
+          "C28",
+          "U15",
+          "C31"
+        ],
+        "signals": 24
+      },
+      {
+        "refs": [
+          "U11",
+          "C29"
+        ],
+        "signals": 25
+      },
+      {
+        "refs": [
+          "U8",
+          "C26",
+          "U10",
+          "C28"
+        ],
+        "signals": 25
+      },
+      {
+        "refs": [
+          "U8",
+          "C26",
+          "U11",
+          "C29"
+        ],
+        "signals": 27
+      },
+      {
+        "refs": [
+          "U11",
+          "C29",
+          "U12",
+          "C30"
+        ],
+        "signals": 28
+      },
+      {
+        "refs": [
+          "U11",
+          "C29",
+          "U15",
+          "C31"
+        ],
+        "signals": 28
+      },
+      {
+        "refs": [
+          "U7",
+          "C25",
+          "U10",
+          "C28"
+        ],
+        "signals": 30
+      },
+      {
+        "refs": [
+          "U8",
+          "C26"
+        ],
+        "signals": 32
+      },
+      {
+        "refs": [
+          "U7",
+          "C25",
+          "U11",
+          "C29"
+        ],
+        "signals": 32
+      },
+      {
+        "refs": [
+          "U12",
+          "C30"
+        ],
+        "signals": 33
+      },
+      {
+        "refs": [
+          "U15",
+          "C31"
+        ],
+        "signals": 33
+      },
+      {
+        "refs": [
+          "U12",
+          "C30",
+          "U15",
+          "C31"
+        ],
+        "signals": 34
+      },
+      {
+        "refs": [
+          "U8",
+          "C26",
+          "U12",
+          "C30"
+        ],
+        "signals": 35
+      },
+      {
+        "refs": [
+          "U8",
+          "C26",
+          "U15",
+          "C31"
+        ],
+        "signals": 35
+      },
+      {
+        "refs": [
+          "U7",
+          "C25"
+        ],
+        "signals": 37
+      },
+      {
+        "refs": [
+          "U7",
+          "C25",
+          "U8",
+          "C26"
+        ],
+        "signals": 39
+      },
+      {
+        "refs": [
+          "U7",
+          "C25",
+          "U12",
+          "C30"
+        ],
+        "signals": 40
+      },
+      {
+        "refs": [
+          "U7",
+          "C25",
+          "U15",
+          "C31"
+        ],
+        "signals": 40
+      }
+    ],
+    "candidates": {
+      "original": {
+        "refs": [],
+        "nets": [
+          "DEC1_A0",
+          "DEC1_A1",
+          "DEC1_A10",
+          "DEC1_A11",
+          "DEC1_A12",
+          "DEC1_A13",
+          "DEC1_A2",
+          "DEC1_A3",
+          "DEC1_A4",
+          "DEC1_A5",
+          "DEC1_A6",
+          "DEC1_A7",
+          "DEC1_A8",
+          "DEC1_A9",
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B12",
+          "DEC1_B13",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART",
+          "DEC1_TICK"
+        ],
+        "signals": 30,
+        "sample": [
+          "DEC1_A0",
+          "DEC1_A1",
+          "DEC1_A10",
+          "DEC1_A11",
+          "DEC1_A12",
+          "DEC1_A13",
+          "DEC1_A2",
+          "DEC1_A3",
+          "DEC1_A4",
+          "DEC1_A5",
+          "DEC1_A6",
+          "DEC1_A7",
+          "DEC1_A8",
+          "DEC1_A9",
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9"
+        ],
+        "sampleCount": 26,
+        "spanMm": {
+          "1": {
+            "ideal": 9.15,
+            "onGrid": 11.626,
+            "budget": 15.436
+          },
+          "2": {
+            "ideal": 4.65,
+            "onGrid": 5.911,
+            "budget": 7.816
+          },
+          "3": {
+            "ideal": 3.15,
+            "onGrid": 4.006,
+            "budget": 5.53
+          }
+        }
+      },
+      "best": {
+        "refs": [
+          "U10",
+          "C28",
+          "U11",
+          "C29"
+        ],
+        "nets": [
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B12",
+          "DEC1_B13",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART",
+          "DEC1_FSTART_N",
+          "DEC1_TICK"
+        ],
+        "signals": 17,
+        "sample": [
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART_N"
+        ],
+        "sampleCount": 13,
+        "spanMm": {
+          "1": {
+            "ideal": 5.25,
+            "onGrid": 6.673,
+            "budget": 8.959
+          },
+          "2": {
+            "ideal": 2.85,
+            "onGrid": 3.625,
+            "budget": 4.768
+          },
+          "3": {
+            "ideal": 1.95,
+            "onGrid": 2.482,
+            "budget": 3.244
+          }
+        }
+      },
+      "U10": {
+        "refs": [
+          "U10",
+          "C28"
+        ],
+        "nets": [
+          "DEC1_A10",
+          "DEC1_A11",
+          "DEC1_A12",
+          "DEC1_A13",
+          "DEC1_A8",
+          "DEC1_A9",
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B12",
+          "DEC1_B13",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART",
+          "DEC1_FSTART_N",
+          "DEC1_TICK"
+        ],
+        "signals": 23,
+        "sample": [
+          "DEC1_A10",
+          "DEC1_A11",
+          "DEC1_A12",
+          "DEC1_A13",
+          "DEC1_A8",
+          "DEC1_A9",
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART_N"
+        ],
+        "sampleCount": 19,
+        "spanMm": {
+          "1": {
+            "ideal": 7.05,
+            "onGrid": 8.959,
+            "budget": 12.007
+          },
+          "2": {
+            "ideal": 3.75,
+            "onGrid": 4.768,
+            "budget": 6.292
+          },
+          "3": {
+            "ideal": 2.55,
+            "onGrid": 3.244,
+            "budget": 4.387
+          }
+        }
+      },
+      "U11": {
+        "refs": [
+          "U11",
+          "C29"
+        ],
+        "nets": [
+          "DEC1_A0",
+          "DEC1_A1",
+          "DEC1_A2",
+          "DEC1_A3",
+          "DEC1_A4",
+          "DEC1_A5",
+          "DEC1_A6",
+          "DEC1_A7",
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B12",
+          "DEC1_B13",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART",
+          "DEC1_FSTART_N",
+          "DEC1_TICK"
+        ],
+        "signals": 25,
+        "sample": [
+          "DEC1_A0",
+          "DEC1_A1",
+          "DEC1_A2",
+          "DEC1_A3",
+          "DEC1_A4",
+          "DEC1_A5",
+          "DEC1_A6",
+          "DEC1_A7",
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART_N"
+        ],
+        "sampleCount": 21,
+        "spanMm": {
+          "1": {
+            "ideal": 7.65,
+            "onGrid": 9.721,
+            "budget": 13.15
+          },
+          "2": {
+            "ideal": 4.05,
+            "onGrid": 5.149,
+            "budget": 7.054
+          },
+          "3": {
+            "ideal": 2.85,
+            "onGrid": 3.625,
+            "budget": 4.768
+          }
+        }
+      }
+    },
+    "ladder": [
+      {
+        "span": 3,
+        "perLayer": {
+          "ideal": 9,
+          "onGrid": 7,
+          "budget": 5
+        },
+        "trialShortfalls": {
+          "original": 11,
+          "best": 0,
+          "U10": 4,
+          "U11": 6
+        }
+      },
+      {
+        "span": 6,
+        "perLayer": {
+          "ideal": 19,
+          "onGrid": 15,
+          "budget": 11
+        },
+        "trialShortfalls": {
+          "original": 0,
+          "best": 0,
+          "U10": 0,
+          "U11": 0
+        }
+      },
+      {
+        "span": 12,
+        "perLayer": {
+          "ideal": 39,
+          "onGrid": 30,
+          "budget": 22
+        },
+        "trialShortfalls": {
+          "original": 0,
+          "best": 0,
+          "U10": 0,
+          "U11": 0
+        }
+      },
+      {
+        "span": 18,
+        "perLayer": {
+          "ideal": 59,
+          "onGrid": 46,
+          "budget": 34
+        },
+        "trialShortfalls": {
+          "original": 0,
+          "best": 0,
+          "U10": 0,
+          "U11": 0
+        }
+      }
+    ],
+    "localBuildDrafts": [
+      {
+        "status": "needs_escape_probe",
+        "logicalOwner": "T3-decoder",
+        "physicalRegion": "T3b-decoder2",
+        "flexibleRefs": [],
+        "assignedRefs": {
+          "T3-decoder": [
+            "U5",
+            "U6",
+            "U7",
+            "U8",
+            "U9",
+            "U10",
+            "U11",
+            "U12",
+            "U13",
+            "U14",
+            "U15",
+            "U16",
+            "U17",
+            "U18",
+            "U19",
+            "U20",
+            "U21",
+            "X1",
+            "R26",
+            "R27",
+            "R28",
+            "R29",
+            "C19",
+            "C20",
+            "C21",
+            "C22",
+            "C23",
+            "C24",
+            "C25",
+            "C26",
+            "C27",
+            "C28",
+            "C29",
+            "C30",
+            "C31",
+            "C32"
+          ],
+          "T3b-decoder2": [
+            "U22",
+            "U23",
+            "U24",
+            "U25",
+            "U26",
+            "U27",
+            "U28",
+            "U29",
+            "U30",
+            "U31",
+            "U32",
+            "U33",
+            "U34",
+            "U35",
+            "U36",
+            "U37",
+            "U38",
+            "U39",
+            "U40",
+            "U41",
+            "U42",
+            "U43",
+            "U44",
+            "U45",
+            "U46",
+            "RN1",
+            "RN2",
+            "RN3",
+            "RN4",
+            "RN5",
+            "R30",
+            "R31",
+            "R32",
+            "R33",
+            "R34",
+            "JP1",
+            "JP2",
+            "JP3",
+            "JP4",
+            "JP5",
+            "C33",
+            "C34",
+            "C35",
+            "C36",
+            "C37",
+            "C38",
+            "C39",
+            "C40",
+            "C41",
+            "C42",
+            "C43",
+            "D6",
+            "SW1",
+            "LED3"
+          ],
+          "T4-time-display": [
+            "U47",
+            "U48",
+            "U49",
+            "U50",
+            "U51",
+            "U52",
+            "U53",
+            "U54",
+            "U55",
+            "U56",
+            "U57",
+            "U58",
+            "U59",
+            "U60",
+            "U61",
+            "U62",
+            "U63",
+            "U64",
+            "U65",
+            "U66",
+            "X2",
+            "DS1",
+            "DS2",
+            "DS3",
+            "DS4",
+            "DS5",
+            "DS6",
+            "SW2",
+            "SW3",
+            "SW4",
+            "RN6",
+            "RN7",
+            "RN8",
+            "RN9",
+            "RN10",
+            "RN11",
+            "RN12",
+            "RN13",
+            "RN14",
+            "RN15",
+            "RN16",
+            "C44",
+            "C45",
+            "C46",
+            "C47",
+            "C48",
+            "C49",
+            "C50",
+            "C51",
+            "R35",
+            "R36",
+            "R37",
+            "R38",
+            "R39",
+            "R40"
+          ]
+        },
+        "windows": [
+          {
+            "id": "decoder",
+            "a": "T3-decoder",
+            "b": "T3b-decoder2",
+            "exit": "E",
+            "entry": "W",
+            "nets": [
+              "DEC1_A0",
+              "DEC1_A1",
+              "DEC1_A10",
+              "DEC1_A11",
+              "DEC1_A12",
+              "DEC1_A13",
+              "DEC1_A2",
+              "DEC1_A3",
+              "DEC1_A4",
+              "DEC1_A5",
+              "DEC1_A6",
+              "DEC1_A7",
+              "DEC1_A8",
+              "DEC1_A9",
+              "DEC1_B0",
+              "DEC1_B1",
+              "DEC1_B10",
+              "DEC1_B11",
+              "DEC1_B12",
+              "DEC1_B13",
+              "DEC1_B2",
+              "DEC1_B3",
+              "DEC1_B4",
+              "DEC1_B5",
+              "DEC1_B6",
+              "DEC1_B7",
+              "DEC1_B8",
+              "DEC1_B9",
+              "DEC1_FSTART",
+              "DEC1_TICK"
+            ],
+            "count": 30,
+            "equalLayersMm": {
+              "1": {
+                "ideal": 9.15,
+                "onGrid": 11.626,
+                "budget": 15.436
+              },
+              "2": {
+                "ideal": 4.65,
+                "onGrid": 5.911,
+                "budget": 7.816
+              },
+              "3": {
+                "ideal": 3.15,
+                "onGrid": 4.006,
+                "budget": 5.53
+              }
+            },
+            "interval": null,
+            "escaped": null,
+            "simultaneous": null
+          },
+          {
+            "id": "display",
+            "a": "T3b-decoder2",
+            "b": "T4-time-display",
+            "exit": "N",
+            "entry": "S",
+            "nets": [
+              "TM_HHT0",
+              "TM_HHT1",
+              "TM_HHT2",
+              "TM_HHT3",
+              "TM_HHU0",
+              "TM_HHU1",
+              "TM_HHU2",
+              "TM_HHU3",
+              "TM_LOAD_MIN",
+              "TM_LOAD_N",
+              "TM_MMT0",
+              "TM_MMT1",
+              "TM_MMT2",
+              "TM_MMT3",
+              "TM_MMU0",
+              "TM_MMU1",
+              "TM_MMU2",
+              "TM_MMU3",
+              "TM_SEC_SYNC"
+            ],
+            "count": 19,
+            "equalLayersMm": {
+              "1": {
+                "ideal": 5.85,
+                "onGrid": 7.435,
+                "budget": 10.102
+              },
+              "2": {
+                "ideal": 3.15,
+                "onGrid": 4.006,
+                "budget": 5.53
+              },
+              "3": {
+                "ideal": 2.25,
+                "onGrid": 2.863,
+                "budget": 4.006
+              }
+            },
+            "interval": null,
+            "escaped": null,
+            "simultaneous": null
+          }
+        ],
+        "excluded": "Power and return, RF1_SIG, PWR_FAIL, unrelated transit, via pockets and local fan-out not budgeted"
+      },
+      {
+        "status": "needs_escape_probe",
+        "logicalOwner": "T3-decoder",
+        "physicalRegion": "T3b-decoder2",
+        "flexibleRefs": [
+          "U10",
+          "C28",
+          "U11",
+          "C29"
+        ],
+        "assignedRefs": {
+          "T3-decoder": [
+            "U5",
+            "U6",
+            "U7",
+            "U8",
+            "U9",
+            "U12",
+            "U13",
+            "U14",
+            "U15",
+            "U16",
+            "U17",
+            "U18",
+            "U19",
+            "U20",
+            "U21",
+            "X1",
+            "R26",
+            "R27",
+            "R28",
+            "R29",
+            "C19",
+            "C20",
+            "C21",
+            "C22",
+            "C23",
+            "C24",
+            "C25",
+            "C26",
+            "C27",
+            "C30",
+            "C31",
+            "C32"
+          ],
+          "T3b-decoder2": [
+            "U22",
+            "U23",
+            "U24",
+            "U25",
+            "U26",
+            "U27",
+            "U28",
+            "U29",
+            "U30",
+            "U31",
+            "U32",
+            "U33",
+            "U34",
+            "U35",
+            "U36",
+            "U37",
+            "U38",
+            "U39",
+            "U40",
+            "U41",
+            "U42",
+            "U43",
+            "U44",
+            "U45",
+            "U46",
+            "RN1",
+            "RN2",
+            "RN3",
+            "RN4",
+            "RN5",
+            "R30",
+            "R31",
+            "R32",
+            "R33",
+            "R34",
+            "JP1",
+            "JP2",
+            "JP3",
+            "JP4",
+            "JP5",
+            "C33",
+            "C34",
+            "C35",
+            "C36",
+            "C37",
+            "C38",
+            "C39",
+            "C40",
+            "C41",
+            "C42",
+            "C43",
+            "D6",
+            "SW1",
+            "LED3",
+            "U10",
+            "C28",
+            "U11",
+            "C29"
+          ],
+          "T4-time-display": [
+            "U47",
+            "U48",
+            "U49",
+            "U50",
+            "U51",
+            "U52",
+            "U53",
+            "U54",
+            "U55",
+            "U56",
+            "U57",
+            "U58",
+            "U59",
+            "U60",
+            "U61",
+            "U62",
+            "U63",
+            "U64",
+            "U65",
+            "U66",
+            "X2",
+            "DS1",
+            "DS2",
+            "DS3",
+            "DS4",
+            "DS5",
+            "DS6",
+            "SW2",
+            "SW3",
+            "SW4",
+            "RN6",
+            "RN7",
+            "RN8",
+            "RN9",
+            "RN10",
+            "RN11",
+            "RN12",
+            "RN13",
+            "RN14",
+            "RN15",
+            "RN16",
+            "C44",
+            "C45",
+            "C46",
+            "C47",
+            "C48",
+            "C49",
+            "C50",
+            "C51",
+            "R35",
+            "R36",
+            "R37",
+            "R38",
+            "R39",
+            "R40"
+          ]
+        },
+        "windows": [
+          {
+            "id": "decoder",
+            "a": "T3-decoder",
+            "b": "T3b-decoder2",
+            "exit": "E",
+            "entry": "W",
+            "nets": [
+              "DEC1_B0",
+              "DEC1_B1",
+              "DEC1_B10",
+              "DEC1_B11",
+              "DEC1_B12",
+              "DEC1_B13",
+              "DEC1_B2",
+              "DEC1_B3",
+              "DEC1_B4",
+              "DEC1_B5",
+              "DEC1_B6",
+              "DEC1_B7",
+              "DEC1_B8",
+              "DEC1_B9",
+              "DEC1_FSTART",
+              "DEC1_FSTART_N",
+              "DEC1_TICK"
+            ],
+            "count": 17,
+            "equalLayersMm": {
+              "1": {
+                "ideal": 5.25,
+                "onGrid": 6.673,
+                "budget": 8.959
+              },
+              "2": {
+                "ideal": 2.85,
+                "onGrid": 3.625,
+                "budget": 4.768
+              },
+              "3": {
+                "ideal": 1.95,
+                "onGrid": 2.482,
+                "budget": 3.244
+              }
+            },
+            "interval": null,
+            "escaped": null,
+            "simultaneous": null
+          },
+          {
+            "id": "display",
+            "a": "T3b-decoder2",
+            "b": "T4-time-display",
+            "exit": "N",
+            "entry": "S",
+            "nets": [
+              "TM_HHT0",
+              "TM_HHT1",
+              "TM_HHT2",
+              "TM_HHT3",
+              "TM_HHU0",
+              "TM_HHU1",
+              "TM_HHU2",
+              "TM_HHU3",
+              "TM_LOAD_MIN",
+              "TM_LOAD_N",
+              "TM_MMT0",
+              "TM_MMT1",
+              "TM_MMT2",
+              "TM_MMT3",
+              "TM_MMU0",
+              "TM_MMU1",
+              "TM_MMU2",
+              "TM_MMU3",
+              "TM_SEC_SYNC"
+            ],
+            "count": 19,
+            "equalLayersMm": {
+              "1": {
+                "ideal": 5.85,
+                "onGrid": 7.435,
+                "budget": 10.102
+              },
+              "2": {
+                "ideal": 3.15,
+                "onGrid": 4.006,
+                "budget": 5.53
+              },
+              "3": {
+                "ideal": 2.25,
+                "onGrid": 2.863,
+                "budget": 4.006
+              }
+            },
+            "interval": null,
+            "escaped": null,
+            "simultaneous": null
+          }
+        ],
+        "excluded": "Power and return, RF1_SIG, PWR_FAIL, unrelated transit, via pockets and local fan-out not budgeted"
+      }
+    ],
+    "exploratoryOnly": {
+      "refs": [
+        "U10",
+        "C28",
+        "U11",
+        "C29",
+        "U12",
+        "C30",
+        "U13",
+        "U14",
+        "U15",
+        "C31",
+        "U16",
+        "U17",
+        "U18"
+      ],
+      "nets": [
+        "DEC1_FSTART",
+        "DEC1_FSTART_N",
+        "DEC1_GCLK1",
+        "DEC1_GCLK10",
+        "DEC1_GCLK3",
+        "DEC1_GCLK4",
+        "DEC1_GCLK5",
+        "DEC1_GCLK6",
+        "DEC1_GCLK7",
+        "DEC1_SYM0",
+        "DEC1_SYM1",
+        "DEC1_TICK"
+      ],
+      "signals": 12,
+      "sample": [
+        "DEC1_FSTART_N",
+        "DEC1_GCLK1",
+        "DEC1_GCLK10",
+        "DEC1_GCLK3",
+        "DEC1_GCLK4",
+        "DEC1_GCLK5",
+        "DEC1_GCLK6",
+        "DEC1_GCLK7",
+        "DEC1_SYM0",
+        "DEC1_SYM1"
+      ],
+      "sampleCount": 10,
+      "spanMm": {
+        "1": {
+          "ideal": 3.75,
+          "onGrid": 4.768,
+          "budget": 6.292
+        },
+        "2": {
+          "ideal": 1.95,
+          "onGrid": 2.482,
+          "budget": 3.244
+        },
+        "3": {
+          "ideal": 1.35,
+          "onGrid": 1.72,
+          "budget": 2.482
+        }
+      }
+    }
+  },
+  "fixture": {
+    "stage": "stg_mycc7ies_90b3bf",
+    "input": "a56e451c42cd857c",
+    "worker": "27ef8b4330e42b9a",
+    "cutX": 113.25,
+    "layerOrder": [
+      1,
+      2,
+      16
+    ],
+    "boardMm": [
+      230,
+      160
+    ],
+    "signalNets": 52,
+    "connections": 121,
+    "facings": [
+      {
+        "from": "T3-decoder",
+        "to": "T3b-decoder2",
+        "fromSide": "E",
+        "toSide": "W",
+        "matched": 30,
+        "missing": [],
+        "fromHints": {
+          "N": 9,
+          "S": 12,
+          "W": 9,
+          "E": 0
+        },
+        "toHints": {
+          "N": 22,
+          "S": 3,
+          "W": 5,
+          "E": 0
+        },
+        "facing": 0,
+        "opposite": 7,
+        "chordCrossings": 253
+      },
+      {
+        "from": "T3b-decoder2",
+        "to": "T4-time-display",
+        "fromSide": "N",
+        "toSide": "S",
+        "matched": 19,
+        "missing": [],
+        "fromHints": {
+          "N": 0,
+          "S": 19,
+          "W": 0,
+          "E": 0
+        },
+        "toHints": {
+          "N": 0,
+          "S": 15,
+          "W": 4,
+          "E": 0
+        },
+        "facing": 0,
+        "opposite": 0,
+        "chordCrossings": 87
+      }
+    ]
+  },
+  "open": [
+    {"centers":[-80],"time":30000,"id":"wave","width":0,"crossings":[["DEC1_FSTART_N",1,-60.96],["DEC1_B0",1,-78.994],["DEC1_B1",16,-93.726],["DEC1_B2",16,-84.582],["DEC1_B3",1,-93.726],["DEC1_B4",16,-80.264],["DEC1_B5",16,-77.47],["DEC1_B6",16,-79.756],["DEC1_B7",1,-75.946],["DEC1_B8",1,-74.93],["DEC1_B9",16,-71.882],["DEC1_B10",16,-70.104],["DEC1_B11",16,-94.742]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3671.3,"vias":145,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6825},{"nets":26,"remaining":0,"rustMs":13328}],"rustMs":20153,"elapsedMs":20420,"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[5,0,8],"missing":[],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"p100","width":0,"crossings":[["DEC1_A0",1,-67.818],["DEC1_A1",16,-78.232],["DEC1_A2",1,-76.2],["DEC1_A3",16,-77.724],["DEC1_A4",16,-72.644],["DEC1_A5",16,-69.088],["DEC1_A6",16,-74.168],["DEC1_A7",1,-73.406],["DEC1_A8",16,-70.866],["DEC1_A9",16,-69.596],["DEC1_A10",16,-66.802],["DEC1_A11",16,-65.786],["DEC1_A12",16,-84.582],["DEC1_A13",16,-85.09],["DEC1_B0",1,-78.74],["DEC1_B1",16,-79.756],["DEC1_B2",16,-68.58],["DEC1_B3",1,-85.91],["DEC1_B4",16,-73.66],["DEC1_B5",16,-77.216],["DEC1_B6",16,-73.152],["DEC1_B7",1,-70.104],["DEC1_B8",16,-64.262],["DEC1_B9",16,-79.248],["DEC1_B10",16,-64.77],["DEC1_B11",1,-75.184]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3992.7,"vias":158,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6780},{"nets":26,"remaining":0,"rustMs":2640}],"rustMs":9420,"elapsedMs":9621,"expected":26,"actualNets":26,"crossingCount":26,"layerEvents":[7,0,19],"missing":[],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"baseline","width":0,"crossings":[["DEC1_A0",1,-85.286],["DEC1_A1",1,-78.486],["DEC1_A2",1,-77.978],["DEC1_A3",1,-77.47],["DEC1_A4",2,-73.948],["DEC1_A5",1,-74.422],["DEC1_A6",1,-68.326],["DEC1_A7",1,-73.406],["DEC1_A8",1,-74.93],["DEC1_A9",16,-72.136],["DEC1_A10",16,-71.12],["DEC1_A11",16,-74.422],["DEC1_A12",16,-79.502],["DEC1_A13",16,-104.14],["DEC1_B0",1,-79.248],["DEC1_B1",16,-84.582],["DEC1_B2",16,-80.518],["DEC1_B3",1,-85.91],["DEC1_B4",2,-84.328],["DEC1_B5",16,-78.486],["DEC1_B6",1,-73.914],["DEC1_B7",1,-75.946],["DEC1_B8",1,-76.962],["DEC1_B9",16,-70.612],["DEC1_B10",16,-78.994],["DEC1_B11",1,-93.726]],"status":"inconclusive","total":121,"remaining":1,"open":["DEC1_B2"],"solverRemaining":1,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":228,"copperMm":5651.5,"vias":158,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7075},{"nets":26,"remaining":1,"rustMs":18837}],"rustMs":25912,"elapsedMs":26071,"expected":26,"actualNets":26,"crossingCount":26,"layerEvents":[14,2,10],"missing":[],"extra":[]}
+  ],
+  "width": [
+    {"centers":[-80],"time":30000,"id":"wave","width":3,"crossings":[["DEC1_FSTART_N",1,-78.994],["DEC1_B0",16,-80.264],["DEC1_B1",16,-81.026],["DEC1_B2",1,-79.502],["DEC1_B3",16,-79.502],["DEC1_B4",16,-78.74],["DEC1_B5",2,-78.74],["DEC1_B6",2,-79.248],["DEC1_B7",2,-80.264],["DEC1_B11",2,-80.772]],"status":"inconclusive","total":121,"remaining":4,"open":["DEC1_A2","DEC1_B10","DEC1_B8","DEC1_B9"],"solverRemaining":4,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":231,"copperMm":3301,"vias":132,"budgetStopped":true,"diffOk":false,"shorts":0,"protectedHits":0,"sealed":[["DEC1_B2","DEC1_A2","U10.6"]],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6860},{"nets":26,"remaining":4,"rustMs":19118}],"rustMs":25978,"elapsedMs":26310,"expected":13,"actualNets":10,"crossingCount":10,"layerEvents":[2,4,4],"missing":["DEC1_B10","DEC1_B8","DEC1_B9"],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"p100","width":3,"crossings":[["DEC1_A0",1,-79.502],["DEC1_A5",2,-78.74],["DEC1_A6",16,-80.01],["DEC1_A7",1,-78.994],["DEC1_B0",2,-80.772],["DEC1_B4",16,-81.026],["DEC1_B5",1,-80.772],["DEC1_B6",16,-79.502],["DEC1_B7",16,-78.994]],"status":"inconclusive","total":121,"remaining":19,"open":["DEC1_A1","DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A2","DEC1_A3","DEC1_A4","DEC1_A8","DEC1_A9","DEC1_B0","DEC1_B1","DEC1_B10","DEC1_B11","DEC1_B2","DEC1_B3","DEC1_B8","DEC1_B9"],"solverRemaining":19,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":246,"copperMm":2934.3,"vias":114,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6676},{"nets":26,"remaining":19,"rustMs":19190}],"rustMs":25866,"elapsedMs":26081,"expected":26,"actualNets":9,"crossingCount":9,"layerEvents":[3,2,4],"missing":["DEC1_A1","DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A2","DEC1_A3","DEC1_A4","DEC1_A8","DEC1_A9","DEC1_B1","DEC1_B10","DEC1_B11","DEC1_B2","DEC1_B3","DEC1_B8","DEC1_B9"],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-78.994],["DEC1_B0",2,-80.264],["DEC1_B1",2,-79.756],["DEC1_B2",2,-79.248],["DEC1_B3",16,-82.55],["DEC1_B4",16,-80.264],["DEC1_B5",16,-82.042],["DEC1_B6",2,-77.47],["DEC1_B7",1,-77.978],["DEC1_B8",16,-79.756],["DEC1_B9",16,-79.248],["DEC1_B10",1,-78.486],["DEC1_B11",16,-78.486]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3726.2,"vias":140,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6831},{"nets":26,"remaining":0,"rustMs":18903}],"rustMs":25734,"elapsedMs":25885,"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[3,4,6],"missing":[],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"p100","width":6,"crossings":[["DEC1_A0",1,-79.502],["DEC1_A1",2,-81.28],["DEC1_A2",2,-77.47],["DEC1_A3",1,-81.28],["DEC1_A4",16,-81.28],["DEC1_A5",16,-79.248],["DEC1_A6",16,-78.74],["DEC1_A7",1,-77.724],["DEC1_B0",1,-78.74],["DEC1_B1",16,-81.788],["DEC1_B2",2,-82.55],["DEC1_B3",1,-82.296],["DEC1_B4",16,-80.518],["DEC1_B5",1,-78.232],["DEC1_B6",16,-78.232],["DEC1_B7",16,-77.724]],"status":"inconclusive","total":121,"remaining":10,"open":["DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A8","DEC1_A9","DEC1_B10","DEC1_B11","DEC1_B8","DEC1_B9"],"solverRemaining":10,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":237,"copperMm":3416.7,"vias":137,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6674},{"nets":26,"remaining":10,"rustMs":19872}],"rustMs":26546,"elapsedMs":26687,"expected":26,"actualNets":16,"crossingCount":16,"layerEvents":[6,3,7],"missing":["DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A8","DEC1_A9","DEC1_B10","DEC1_B11","DEC1_B8","DEC1_B9"],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"wave","width":12,"crossings":[["DEC1_FSTART_N",1,-85.09],["DEC1_B0",1,-78.994],["DEC1_B1",16,-84.074],["DEC1_B2",1,-77.978],["DEC1_B3",16,-80.264],["DEC1_B4",1,-76.708],["DEC1_B5",16,-76.2],["DEC1_B6",16,-79.756],["DEC1_B7",16,-78.74],["DEC1_B8",1,-74.676],["DEC1_B9",16,-81.534],["DEC1_B10",1,-75.184],["DEC1_B11",16,-82.042]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3711.3,"vias":147,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6872},{"nets":26,"remaining":0,"rustMs":18449}],"rustMs":25321,"elapsedMs":25457,"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[6,0,7],"missing":[],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"p100","width":12,"crossings":[["DEC1_A0",1,-79.79],["DEC1_A1",1,-78.994],["DEC1_A3",1,-78.486],["DEC1_A4",1,-84.27],["DEC1_A5",16,-74.676],["DEC1_A6",2,-74.422],["DEC1_A7",1,-77.978],["DEC1_A9",16,-75.692],["DEC1_A10",16,-75.184],["DEC1_A11",1,-75.438],["DEC1_A12",16,-78.486],["DEC1_A13",16,-77.47],["DEC1_B0",16,-80.01],["DEC1_B1",2,-85.09],["DEC1_B3",16,-79.502],["DEC1_B4",16,-84.582],["DEC1_B5",16,-85.598],["DEC1_B6",1,-85.09],["DEC1_B7",2,-84.582],["DEC1_B8",1,-76.708],["DEC1_B9",1,-76.2],["DEC1_B10",1,-74.676],["DEC1_B11",1,-77.216]],"status":"inconclusive","total":121,"remaining":4,"open":["DEC1_A2","DEC1_A8","DEC1_B2"],"solverRemaining":4,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":231,"copperMm":4001.1,"vias":146,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6645},{"nets":26,"remaining":4,"rustMs":19211}],"rustMs":25856,"elapsedMs":25982,"expected":26,"actualNets":23,"crossingCount":23,"layerEvents":[11,3,9],"missing":["DEC1_A2","DEC1_A8","DEC1_B2"],"extra":[]}
+  ],
+  "offset": [
+    {"centers":[-87.5,-72.5],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-73.406],["DEC1_B0",16,-86.36],["DEC1_B1",2,-86.614],["DEC1_B2",16,-73.406],["DEC1_B3",16,-88.646],["DEC1_B4",2,-73.66],["DEC1_B5",16,-72.898],["DEC1_B6",16,-72.39],["DEC1_B7",2,-73.152],["DEC1_B8",2,-88.392],["DEC1_B9",2,-71.374],["DEC1_B10",2,-72.39],["DEC1_B11",2,-87.63]],"status":"inconclusive","total":121,"remaining":4,"open":["DEC1_A6","DEC1_B0","DEC1_B2"],"solverRemaining":4,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":231,"copperMm":3632.3,"vias":137,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7062},{"nets":26,"remaining":4,"rustMs":18771}],"rustMs":25833,"elapsedMs":26165,"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[1,7,5],"missing":[],"extra":[]},
+    {"centers":[-87.5,-72.5],"time":30000,"id":"p100","width":6,"crossings":[["DEC1_A0",2,-73.406],["DEC1_A1",1,-71.628],["DEC1_A2",2,-88.646],["DEC1_A4",16,-88.392],["DEC1_A5",16,-72.898],["DEC1_A6",16,-72.39],["DEC1_A7",1,-73.406],["DEC1_B0",2,-72.898],["DEC1_B1",2,-86.614],["DEC1_B2",2,-87.884],["DEC1_B4",16,-86.614],["DEC1_B5",16,-87.376],["DEC1_B6",16,-73.406],["DEC1_B7",16,-71.628]],"status":"inconclusive","total":121,"remaining":12,"open":["DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A3","DEC1_A8","DEC1_A9","DEC1_B10","DEC1_B11","DEC1_B3","DEC1_B8","DEC1_B9"],"solverRemaining":12,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":239,"copperMm":3340,"vias":133,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7056},{"nets":26,"remaining":12,"rustMs":18796}],"rustMs":25852,"elapsedMs":26067,"expected":26,"actualNets":14,"crossingCount":14,"layerEvents":[2,5,7],"missing":["DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A3","DEC1_A8","DEC1_A9","DEC1_B10","DEC1_B11","DEC1_B3","DEC1_B8","DEC1_B9"],"extra":[]},
+    {"centers":[-72],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-74.422],["DEC1_B0",1,-73.406],["DEC1_B1",16,-74.422],["DEC1_B2",1,-73.914],["DEC1_B3",16,-73.914],["DEC1_B4",2,-74.168],["DEC1_B5",16,-69.85],["DEC1_B6",2,-73.66],["DEC1_B7",16,-70.358],["DEC1_B8",16,-71.882],["DEC1_B9",2,-73.094],["DEC1_B10",16,-72.39],["DEC1_B11",16,-72.898]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3750.8,"vias":141,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":8669},{"nets":26,"remaining":0,"rustMs":3495}],"rustMs":12164,"elapsedMs":12351,"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[3,3,7],"missing":[],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"p100","width":12,"crossings":[["DEC1_A0",1,-78.994],["DEC1_A1",1,-76.2],["DEC1_A2",16,-78.994],["DEC1_A3",16,-76.708],["DEC1_A4",16,-72.644],["DEC1_A5",16,-69.596],["DEC1_A6",16,-74.168],["DEC1_A7",1,-73.406],["DEC1_A8",16,-70.612],["DEC1_A9",16,-71.628],["DEC1_A10",16,-76.2],["DEC1_A11",2,-70.612],["DEC1_A12",1,-77.47],["DEC1_A13",1,-80.518],["DEC1_B0",1,-77.978],["DEC1_B0",16,-77.978],["DEC1_B1",1,-69.908],["DEC1_B2",16,-80.01],["DEC1_B3",16,-79.502],["DEC1_B4",16,-73.66],["DEC1_B5",16,-77.216],["DEC1_B6",16,-73.152],["DEC1_B7",16,-70.104],["DEC1_B7",16,-80.518],["DEC1_B8",2,-80.264],["DEC1_B9",16,-74.676],["DEC1_B10",1,-75.184],["DEC1_B11",1,-75.692]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":4127.7,"vias":161,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7951},{"nets":26,"remaining":0,"rustMs":3218}],"rustMs":11169,"elapsedMs":11300,"expected":26,"actualNets":26,"crossingCount":28,"layerEvents":[9,2,17],"missing":[],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"p100","width":18,"crossings":[["DEC1_A0",1,-79.79],["DEC1_A1",16,-80.264],["DEC1_A2",16,-83.058],["DEC1_A3",16,-85.344],["DEC1_A4",16,-72.644],["DEC1_A5",16,-73.152],["DEC1_A6",1,-73.914],["DEC1_A7",16,-77.216],["DEC1_A8",16,-75.438],["DEC1_A9",1,-73.406],["DEC1_A10",16,-72.136],["DEC1_A11",16,-71.628],["DEC1_A12",1,-71.628],["DEC1_A13",16,-86.614],["DEC1_B0",1,-82.55],["DEC1_B0",2,-82.55],["DEC1_B1",16,-83.566],["DEC1_B2",1,-78.994],["DEC1_B3",1,-85.91],["DEC1_B4",16,-74.168],["DEC1_B5",16,-73.66],["DEC1_B6",16,-79.756],["DEC1_B7",16,-76.2],["DEC1_B8",16,-86.106],["DEC1_B9",16,-77.724],["DEC1_B10",1,-76.708],["DEC1_B11",2,-86.36]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":4117.9,"vias":164,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6603},{"nets":26,"remaining":0,"rustMs":9018}],"rustMs":15621,"elapsedMs":15758,"expected":26,"actualNets":26,"crossingCount":27,"layerEvents":[8,2,17],"missing":[],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-78.994],["DEC1_B0",2,-80.264],["DEC1_B1",2,-79.756],["DEC1_B2",2,-79.248],["DEC1_B3",16,-82.55],["DEC1_B4",16,-80.264],["DEC1_B5",16,-82.042],["DEC1_B6",2,-77.47],["DEC1_B7",1,-77.978],["DEC1_B8",16,-79.756],["DEC1_B9",16,-79.248],["DEC1_B10",1,-78.486],["DEC1_B11",16,-78.486]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3726.2,"vias":140,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7227},{"nets":26,"remaining":0,"rustMs":18408}],"rustMs":25635,"elapsedMs":25808,"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[3,4,6],"missing":[],"extra":[]}
+  ],
+  "split": [
+    {"centers":[-80],"time":30000,"id":"only10","width":0,"crossings":[["DEC1_FSTART_N",16,-77.724],["DEC1_A8",16,-71.12],["DEC1_A9",16,-70.104],["DEC1_A10",16,-68.326],["DEC1_A11",16,-69.596],["DEC1_A12",16,-73.66],["DEC1_A13",16,-74.168],["DEC1_B0",2,-80.264],["DEC1_B1",16,-86.106],["DEC1_B2",16,-83.058],["DEC1_B3",1,-93.726],["DEC1_B4",2,-84.074],["DEC1_B5",1,-86.996],["DEC1_B6",16,-76.454],["DEC1_B7",16,-75.692],["DEC1_B8",16,-70.612],["DEC1_B9",16,-72.136],["DEC1_B10",16,-69.088],["DEC1_B11",1,-73.152]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3912.1,"vias":144,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7044},{"nets":26,"remaining":0,"rustMs":7721}],"rustMs":14765,"elapsedMs":15033,"expected":19,"actualNets":19,"crossingCount":19,"layerEvents":[3,2,14],"missing":[],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"only11","width":0,"crossings":[["DEC1_FSTART_N",1,-61.976],["DEC1_A0",1,-78.994],["DEC1_A1",16,-71.628],["DEC1_A2",16,-78.486],["DEC1_A3",16,-76.708],["DEC1_A4",16,-72.136],["DEC1_A5",16,-72.644],["DEC1_A6",16,-74.676],["DEC1_A7",16,-73.152],["DEC1_B0",1,-77.978],["DEC1_B1",16,-68.58],["DEC1_B2",16,-69.088],["DEC1_B3",16,-76.2],["DEC1_B4",16,-75.184],["DEC1_B5",16,-77.216],["DEC1_B6",16,-73.66],["DEC1_B7",16,-74.168],["DEC1_B8",16,-85.598],["DEC1_B9",16,-80.264],["DEC1_B10",1,-93.726],["DEC1_B11",16,-86.36]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3708.9,"vias":147,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6975},{"nets":26,"remaining":0,"rustMs":2546}],"rustMs":9521,"elapsedMs":9667,"expected":21,"actualNets":21,"crossingCount":21,"layerEvents":[4,0,17],"missing":[],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"only10","width":9,"crossings":[["DEC1_FSTART_N",16,-77.724],["DEC1_A8",16,-71.374],["DEC1_A9",16,-70.866],["DEC1_A10",2,-70.866],["DEC1_A11",2,-71.374],["DEC1_A12",2,-71.882],["DEC1_B0",1,-78.994],["DEC1_B1",16,-78.74],["DEC1_B2",2,-78.486],["DEC1_B3",2,-79.248],["DEC1_B4",1,-77.978],["DEC1_B5",16,-73.152],["DEC1_B6",16,-75.184],["DEC1_B7",1,-78.486],["DEC1_B8",16,-73.66],["DEC1_B9",16,-74.676],["DEC1_B10",16,-76.708],["DEC1_B11",2,-72.898]],"status":"inconclusive","total":121,"remaining":3,"open":["DEC1_A0","DEC1_A13","DEC1_B0"],"solverRemaining":3,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":230,"copperMm":3865.6,"vias":145,"budgetStopped":true,"diffOk":false,"shorts":0,"protectedHits":0,"sealed":[["DEC1_B1","DEC1_B0","U10.3"]],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6885},{"nets":26,"remaining":3,"rustMs":19001}],"rustMs":25886,"elapsedMs":26088,"expected":19,"actualNets":18,"crossingCount":18,"layerEvents":[3,6,9],"missing":["DEC1_A13"],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"only11","width":10,"crossings":[["DEC1_FSTART_N",1,-73.406],["DEC1_A0",1,-79.502],["DEC1_A1",16,-77.47],["DEC1_A2",16,-75.184],["DEC1_A3",1,-78.486],["DEC1_A4",16,-71.882],["DEC1_A5",2,-70.612],["DEC1_A6",16,-70.866],["DEC1_A7",1,-70.866],["DEC1_B0",1,-78.994],["DEC1_B1",2,-78.486],["DEC1_B2",16,-78.486],["DEC1_B3",1,-77.978],["DEC1_B4",16,-79.502],["DEC1_B5",2,-78.994],["DEC1_B6",16,-73.66],["DEC1_B8",16,-71.374],["DEC1_B9",16,-74.676],["DEC1_B10",16,-76.708],["DEC1_B11",2,-79.756]],"status":"inconclusive","total":121,"remaining":4,"open":["DEC1_B5","DEC1_B7"],"solverRemaining":4,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":231,"copperMm":3762.1,"vias":140,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6961},{"nets":26,"remaining":4,"rustMs":18907}],"rustMs":25868,"elapsedMs":26066,"expected":21,"actualNets":20,"crossingCount":20,"layerEvents":[6,4,10],"missing":["DEC1_B7"],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"only10","width":6,"crossings":[["DEC1_FSTART_N",16,-77.47],["DEC1_A8",16,-72.644],["DEC1_A9",16,-73.152],["DEC1_A10",2,-72.39],["DEC1_A11",2,-77.47],["DEC1_B0",1,-77.47],["DEC1_B1",1,-76.962],["DEC1_B2",16,-74.93],["DEC1_B3",16,-75.692],["DEC1_B4",1,-76.454],["DEC1_B5",1,-72.39],["DEC1_B8",1,-73.406],["DEC1_B9",1,-73.914],["DEC1_B10",16,-76.708],["DEC1_B11",2,-73.66]],"status":"inconclusive","total":121,"remaining":6,"open":["DEC1_A0","DEC1_A12","DEC1_A13","DEC1_B0","DEC1_B6","DEC1_B7"],"solverRemaining":6,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":233,"copperMm":3603.1,"vias":144,"budgetStopped":true,"diffOk":false,"shorts":0,"protectedHits":0,"sealed":[["DEC1_B1","DEC1_B0","U10.3"]],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":8382},{"nets":26,"remaining":6,"rustMs":19259}],"rustMs":27641,"elapsedMs":27824,"expected":19,"actualNets":15,"crossingCount":15,"layerEvents":[6,3,6],"missing":["DEC1_A12","DEC1_A13","DEC1_B6","DEC1_B7"],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"only11","width":6,"crossings":[["DEC1_FSTART_N",1,-73.406],["DEC1_A0",16,-77.47],["DEC1_A1",2,-72.644],["DEC1_A2",2,-77.47],["DEC1_A4",1,-73.914],["DEC1_A5",16,-76.454],["DEC1_A6",2,-73.66],["DEC1_A7",16,-72.644],["DEC1_B0",16,-75.438],["DEC1_B1",2,-76.962],["DEC1_B2",1,-77.724],["DEC1_B3",1,-72.644],["DEC1_B4",16,-75.946],["DEC1_B5",1,-74.422],["DEC1_B6",16,-73.152],["DEC1_B7",2,-74.168]],"status":"inconclusive","total":121,"remaining":5,"open":["DEC1_A3","DEC1_B10","DEC1_B11","DEC1_B8","DEC1_B9"],"solverRemaining":5,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":232,"copperMm":3259,"vias":140,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6904},{"nets":26,"remaining":5,"rustMs":19220}],"rustMs":26124,"elapsedMs":26283,"expected":21,"actualNets":16,"crossingCount":16,"layerEvents":[5,5,6],"missing":["DEC1_A3","DEC1_B10","DEC1_B11","DEC1_B8","DEC1_B9"],"extra":[]}
+  ],
+  "check": [
+    {"centers":[-75],"time":30000,"id":"p100","width":12,"crossings":[["DEC1_A0",1,-78.994],["DEC1_A1",1,-76.2],["DEC1_A2",16,-78.994],["DEC1_A3",16,-76.708],["DEC1_A4",16,-72.644],["DEC1_A5",16,-69.596],["DEC1_A6",16,-74.168],["DEC1_A7",1,-73.406],["DEC1_A8",16,-70.612],["DEC1_A9",16,-71.628],["DEC1_A10",16,-76.2],["DEC1_A11",2,-70.612],["DEC1_A12",1,-77.47],["DEC1_A13",1,-80.518],["DEC1_B0",1,-77.978],["DEC1_B0",16,-77.978],["DEC1_B1",1,-69.908],["DEC1_B2",16,-80.01],["DEC1_B3",16,-79.502],["DEC1_B4",16,-73.66],["DEC1_B5",16,-77.216],["DEC1_B6",16,-73.152],["DEC1_B7",16,-70.104],["DEC1_B7",16,-80.518],["DEC1_B8",2,-80.264],["DEC1_B9",16,-74.676],["DEC1_B10",1,-75.184],["DEC1_B11",1,-75.692]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":4127.7,"vias":161,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6740},{"nets":26,"remaining":0,"rustMs":3061}],"rustMs":9801,"elapsedMs":10078,"missing":[],"expected":26,"actualNets":26,"crossingCount":28,"layerEvents":[9,2,17],"extra":[]},
+    {"centers":[-80],"time":30000,"id":"p100","width":12,"crossings":[["DEC1_A0",1,-79.79],["DEC1_A1",1,-78.994],["DEC1_A3",1,-78.486],["DEC1_A4",1,-84.27],["DEC1_A5",16,-74.676],["DEC1_A6",2,-74.422],["DEC1_A7",1,-77.978],["DEC1_A9",16,-75.692],["DEC1_A10",16,-75.184],["DEC1_A11",1,-75.438],["DEC1_A12",16,-78.486],["DEC1_A13",16,-77.47],["DEC1_B0",16,-80.01],["DEC1_B1",2,-85.09],["DEC1_B3",16,-79.502],["DEC1_B4",16,-84.582],["DEC1_B5",16,-85.598],["DEC1_B6",1,-85.09],["DEC1_B7",2,-84.582],["DEC1_B8",1,-76.708],["DEC1_B9",1,-76.2],["DEC1_B10",1,-74.676],["DEC1_B11",1,-77.216]],"status":"inconclusive","total":121,"remaining":4,"open":["DEC1_A2","DEC1_A8","DEC1_B2"],"solverRemaining":4,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":231,"copperMm":4000.7,"vias":146,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6838},{"nets":26,"remaining":4,"rustMs":18986}],"rustMs":25824,"elapsedMs":26062,"missing":["DEC1_A2","DEC1_A8","DEC1_B2"],"expected":26,"actualNets":23,"crossingCount":23,"layerEvents":[11,3,9],"extra":[]},
+    {"centers":[-87.5,-72.5],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-73.406],["DEC1_B0",16,-86.36],["DEC1_B1",2,-86.614],["DEC1_B2",16,-73.406],["DEC1_B3",16,-88.646],["DEC1_B4",2,-73.66],["DEC1_B5",16,-72.898],["DEC1_B6",16,-72.39],["DEC1_B7",2,-73.152],["DEC1_B8",2,-88.392],["DEC1_B9",2,-71.374],["DEC1_B10",2,-72.39],["DEC1_B11",2,-87.63]],"status":"inconclusive","total":121,"remaining":4,"open":["DEC1_A6","DEC1_B0","DEC1_B2"],"solverRemaining":4,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":231,"copperMm":3632,"vias":137,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6969},{"nets":26,"remaining":4,"rustMs":19072}],"rustMs":26041,"elapsedMs":26235,"missing":[],"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[1,7,5],"extra":[]},
+    {"centers":[-72],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-74.422],["DEC1_B0",1,-73.406],["DEC1_B1",16,-74.422],["DEC1_B2",1,-73.914],["DEC1_B3",16,-73.914],["DEC1_B4",2,-74.168],["DEC1_B5",16,-69.85],["DEC1_B6",2,-73.66],["DEC1_B7",16,-70.358],["DEC1_B8",16,-71.882],["DEC1_B9",2,-73.094],["DEC1_B10",16,-72.39],["DEC1_B11",16,-72.898]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3750.8,"vias":141,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6873},{"nets":26,"remaining":0,"rustMs":2780}],"rustMs":9653,"elapsedMs":9807,"missing":[],"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[3,3,7],"extra":[]}
+  ],
+  "widen": [
+    {"centers":[-75],"time":30000,"id":"only10","width":12,"crossings":[["DEC1_FSTART_N",16,-77.724],["DEC1_A8",16,-70.358],["DEC1_A9",16,-69.596],["DEC1_A10",2,-69.342],["DEC1_A11",2,-69.85],["DEC1_A12",16,-74.676],["DEC1_A13",16,-74.168],["DEC1_B0",2,-80.264],["DEC1_B1",16,-75.184],["DEC1_B2",16,-80.01],["DEC1_B3",16,-78.232],["DEC1_B4",1,-77.978],["DEC1_B5",16,-80.772],["DEC1_B6",16,-73.152],["DEC1_B7",16,-75.946],["DEC1_B8",1,-73.914],["DEC1_B9",16,-72.136],["DEC1_B10",16,-71.628],["DEC1_B11",16,-79.248]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3973.1,"vias":146,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6937},{"nets":26,"remaining":0,"rustMs":8077}],"rustMs":15014,"elapsedMs":15276,"missing":[],"expected":19,"actualNets":19,"crossingCount":19,"layerEvents":[2,3,14],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"only11","width":12,"crossings":[["DEC1_FSTART_N",1,-73.406],["DEC1_A0",1,-78.994],["DEC1_A1",1,-76.2],["DEC1_A2",16,-78.74],["DEC1_A3",16,-76.708],["DEC1_A4",16,-73.66],["DEC1_A5",16,-72.136],["DEC1_A6",16,-71.12],["DEC1_A7",16,-70.104],["DEC1_B0",1,-77.978],["DEC1_B1",16,-79.756],["DEC1_B2",16,-80.264],["DEC1_B3",1,-75.184],["DEC1_B4",16,-77.216],["DEC1_B5",16,-74.168],["DEC1_B6",16,-70.612],["DEC1_B7",16,-69.596],["DEC1_B8",2,-80.772],["DEC1_B9",2,-80.01],["DEC1_B10",1,-73.914],["DEC1_B11",16,-73.152]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3791.2,"vias":147,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6735},{"nets":26,"remaining":0,"rustMs":2647}],"rustMs":9382,"elapsedMs":9533,"missing":[],"expected":21,"actualNets":21,"crossingCount":21,"layerEvents":[6,2,13],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"only10","width":18,"crossings":[["DEC1_FSTART_N",16,-77.724],["DEC1_A8",16,-71.12],["DEC1_A9",16,-70.104],["DEC1_A10",16,-68.326],["DEC1_A11",16,-69.596],["DEC1_A12",16,-78.232],["DEC1_A13",16,-74.168],["DEC1_B0",2,-80.264],["DEC1_B1",16,-83.312],["DEC1_B2",16,-80.01],["DEC1_B3",2,-83.566],["DEC1_B4",1,-78.232],["DEC1_B5",16,-74.676],["DEC1_B6",16,-75.692],["DEC1_B7",16,-67.31],["DEC1_B8",16,-70.612],["DEC1_B9",16,-72.136],["DEC1_B10",16,-69.088],["DEC1_B11",1,-73.152]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3941.6,"vias":146,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6965},{"nets":26,"remaining":0,"rustMs":8368}],"rustMs":15333,"elapsedMs":15475,"missing":[],"expected":19,"actualNets":19,"crossingCount":19,"layerEvents":[2,2,15],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"only11","width":18,"crossings":[["DEC1_FSTART_N",1,-66.548],["DEC1_A0",1,-78.994],["DEC1_A1",16,-71.12],["DEC1_A2",16,-78.486],["DEC1_A3",16,-76.2],["DEC1_A4",16,-72.136],["DEC1_A5",16,-70.104],["DEC1_A6",16,-74.676],["DEC1_A7",16,-73.152],["DEC1_B0",1,-77.978],["DEC1_B1",16,-69.088],["DEC1_B2",16,-68.58],["DEC1_B3",16,-69.596],["DEC1_B4",16,-75.184],["DEC1_B5",16,-77.216],["DEC1_B6",16,-73.66],["DEC1_B7",16,-74.168],["DEC1_B8",16,-80.264],["DEC1_B9",16,-71.628],["DEC1_B10",16,-70.612],["DEC1_B11",16,-83.058]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3709.4,"vias":150,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7430},{"nets":26,"remaining":0,"rustMs":2861}],"rustMs":10291,"elapsedMs":10444,"missing":[],"expected":21,"actualNets":21,"crossingCount":21,"layerEvents":[3,0,18],"extra":[]}
+  ],
+  "common": [
+    {"centers":[-75],"time":30000,"id":"p100","width":6,"crossings":[["DEC1_A0",1,-77.47],["DEC1_A1",2,-73.914],["DEC1_A2",16,-77.724],["DEC1_A4",16,-74.676],["DEC1_A5",16,-76.962],["DEC1_A6",16,-74.168],["DEC1_A7",1,-73.406],["DEC1_B0",1,-75.692],["DEC1_B1",1,-75.184],["DEC1_B2",2,-77.724],["DEC1_B3",1,-72.644],["DEC1_B4",16,-73.66],["DEC1_B5",16,-76.2],["DEC1_B6",16,-73.152],["DEC1_B7",16,-72.644]],"status":"inconclusive","total":121,"remaining":11,"open":["DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A3","DEC1_A8","DEC1_A9","DEC1_B10","DEC1_B11","DEC1_B8","DEC1_B9"],"solverRemaining":11,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":238,"copperMm":3285.9,"vias":127,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7069},{"nets":26,"remaining":11,"rustMs":18698}],"rustMs":25767,"elapsedMs":26130,"missing":["DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A3","DEC1_A8","DEC1_A9","DEC1_B10","DEC1_B11","DEC1_B8","DEC1_B9"],"expected":26,"actualNets":15,"crossingCount":15,"layerEvents":[5,2,8],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-77.47],["DEC1_B0",16,-77.47],["DEC1_B1",16,-76.962],["DEC1_B2",1,-74.676],["DEC1_B3",1,-76.454],["DEC1_B4",16,-74.168],["DEC1_B5",16,-76.454],["DEC1_B6",1,-73.66],["DEC1_B7",16,-73.152],["DEC1_B8",16,-73.66],["DEC1_B9",2,-77.724],["DEC1_B10",16,-72.644],["DEC1_B11",16,-75.184]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3710.4,"vias":136,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6979},{"nets":26,"remaining":0,"rustMs":2634}],"rustMs":9613,"elapsedMs":9819,"missing":[],"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[4,1,8],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"wave","width":12,"crossings":[["DEC1_FSTART_N",1,-78.994],["DEC1_B0",16,-80.518],["DEC1_B1",1,-77.978],["DEC1_B2",1,-77.47],["DEC1_B3",1,-78.486],["DEC1_B4",16,-79.248],["DEC1_B5",16,-74.676],["DEC1_B6",16,-74.168],["DEC1_B7",1,-76.708],["DEC1_B8",2,-80.01],["DEC1_B9",2,-79.502],["DEC1_B10",16,-73.66],["DEC1_B11",2,-80.772]],"status":"inconclusive","total":121,"remaining":1,"open":["DEC1_A2"],"solverRemaining":1,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":228,"copperMm":3706.8,"vias":137,"budgetStopped":true,"diffOk":false,"shorts":0,"protectedHits":0,"sealed":[["DEC1_B2","DEC1_A2","U10.6"]],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7121},{"nets":26,"remaining":1,"rustMs":18774}],"rustMs":25895,"elapsedMs":26054,"missing":[],"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[5,3,5],"extra":[]}
+  ],
+  "commonRepeat": [
+    {"centers":[-75],"time":30000,"id":"p100","width":6,"crossings":[["DEC1_A0",1,-77.47],["DEC1_A1",2,-73.914],["DEC1_A2",16,-77.724],["DEC1_A4",16,-74.676],["DEC1_A5",16,-76.962],["DEC1_A6",16,-74.168],["DEC1_A7",1,-73.406],["DEC1_B0",1,-75.692],["DEC1_B1",1,-75.184],["DEC1_B2",2,-77.724],["DEC1_B3",1,-72.644],["DEC1_B4",16,-73.66],["DEC1_B5",16,-76.2],["DEC1_B6",16,-73.152],["DEC1_B7",16,-72.644]],"status":"inconclusive","total":121,"remaining":11,"open":["DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A3","DEC1_A8","DEC1_A9","DEC1_B10","DEC1_B11","DEC1_B8","DEC1_B9"],"solverRemaining":11,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":238,"copperMm":3285.9,"vias":127,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6554},{"nets":26,"remaining":11,"rustMs":19467}],"rustMs":26021,"elapsedMs":26337,"missing":["DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_A3","DEC1_A8","DEC1_A9","DEC1_B10","DEC1_B11","DEC1_B8","DEC1_B9"],"expected":26,"actualNets":15,"crossingCount":15,"layerEvents":[5,2,8],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-77.47],["DEC1_B0",16,-77.47],["DEC1_B1",16,-76.962],["DEC1_B2",1,-74.676],["DEC1_B3",1,-76.454],["DEC1_B4",16,-74.168],["DEC1_B5",16,-76.454],["DEC1_B6",1,-73.66],["DEC1_B7",16,-73.152],["DEC1_B8",16,-73.66],["DEC1_B9",2,-77.724],["DEC1_B10",16,-72.644],["DEC1_B11",16,-75.184]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3710.4,"vias":136,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7038},{"nets":26,"remaining":0,"rustMs":2581}],"rustMs":9619,"elapsedMs":9812,"missing":[],"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[4,1,8],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"wave","width":12,"crossings":[["DEC1_FSTART_N",1,-78.994],["DEC1_B0",16,-80.518],["DEC1_B1",1,-77.978],["DEC1_B2",1,-77.47],["DEC1_B3",1,-78.486],["DEC1_B4",16,-79.248],["DEC1_B5",16,-74.676],["DEC1_B6",16,-74.168],["DEC1_B7",1,-76.708],["DEC1_B8",2,-80.01],["DEC1_B9",2,-79.502],["DEC1_B10",16,-73.66],["DEC1_B11",2,-80.772]],"status":"inconclusive","total":121,"remaining":1,"open":["DEC1_A2"],"solverRemaining":1,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":228,"copperMm":3706.7,"vias":137,"budgetStopped":true,"diffOk":false,"shorts":0,"protectedHits":0,"sealed":[["DEC1_B2","DEC1_A2","U10.6"]],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6858},{"nets":26,"remaining":1,"rustMs":19084}],"rustMs":25942,"elapsedMs":26109,"missing":[],"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[5,3,5],"extra":[]}
+  ],
+  "nested": [
+    {"centers":[-75],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-77.47],["DEC1_B0",16,-77.47],["DEC1_B1",16,-76.962],["DEC1_B2",1,-74.676],["DEC1_B3",1,-76.454],["DEC1_B4",16,-74.168],["DEC1_B5",16,-76.454],["DEC1_B6",1,-73.66],["DEC1_B7",16,-73.152],["DEC1_B8",16,-73.66],["DEC1_B9",2,-77.724],["DEC1_B10",16,-72.644],["DEC1_B11",16,-75.184]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3710.4,"vias":136,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":8001},{"nets":26,"remaining":0,"rustMs":2481}],"rustMs":10482,"elapsedMs":10767,"missing":[],"copper":"23205e5335ccbfc6","expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[4,1,8],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"wave","width":12,"mode":"reuse_6mm","copper":"23205e5335ccbfc6","crossings":[["DEC1_FSTART_N",1,-77.47],["DEC1_B0",16,-77.47],["DEC1_B1",16,-76.962],["DEC1_B2",1,-74.676],["DEC1_B3",1,-76.454],["DEC1_B4",16,-74.168],["DEC1_B5",16,-76.454],["DEC1_B6",1,-73.66],["DEC1_B7",16,-73.152],["DEC1_B8",16,-73.66],["DEC1_B9",2,-77.724],["DEC1_B10",16,-72.644],["DEC1_B11",16,-75.184]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3710.4,"vias":136,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"rustMs":0,"elapsedMs":73,"missing":[],"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[4,1,8],"extra":[]},
+    {"centers":[-75],"time":30000,"id":"wave","width":0,"mode":"reuse_6mm","copper":"23205e5335ccbfc6","crossings":[["DEC1_FSTART_N",1,-77.47],["DEC1_B0",16,-77.47],["DEC1_B1",16,-76.962],["DEC1_B2",1,-74.676],["DEC1_B3",1,-76.454],["DEC1_B4",16,-74.168],["DEC1_B5",16,-76.454],["DEC1_B6",1,-73.66],["DEC1_B7",16,-73.152],["DEC1_B8",16,-73.66],["DEC1_B9",2,-77.724],["DEC1_B10",16,-72.644],["DEC1_B11",16,-75.184]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3710.4,"vias":136,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"rustMs":0,"elapsedMs":70,"missing":[],"expected":13,"actualNets":13,"crossingCount":13,"layerEvents":[4,1,8],"extra":[]}
+  ],
+  "median": [
+    {"centers":[-73.3676],"time":30000,"id":"p100","width":12,"crossings":[["DEC1_A0",1,-78.74],["DEC1_A1",16,-68.326],["DEC1_A2",1,-76.708],["DEC1_A3",16,-76.708],["DEC1_A4",16,-72.644],["DEC1_A5",16,-69.088],["DEC1_A6",16,-74.168],["DEC1_A7",1,-73.406],["DEC1_A8",16,-70.612],["DEC1_A9",16,-71.12],["DEC1_A10",2,-68.072],["DEC1_A11",16,-76.2],["DEC1_A12",1,-77.216],["DEC1_B0",1,-77.724],["DEC1_B1",16,-78.232],["DEC1_B2",16,-70.104],["DEC1_B3",16,-69.596],["DEC1_B4",16,-73.66],["DEC1_B5",16,-77.216],["DEC1_B6",16,-73.152],["DEC1_B7",1,-68.326],["DEC1_B8",16,-78.994],["DEC1_B9",16,-74.676],["DEC1_B10",1,-75.184],["DEC1_B11",2,-78.994]],"status":"inconclusive","total":121,"remaining":1,"open":["DEC1_A13"],"solverRemaining":1,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":228,"copperMm":3963.5,"vias":160,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7140},{"nets":26,"remaining":1,"rustMs":18700}],"rustMs":25840,"elapsedMs":26118,"missing":["DEC1_A13"],"expected":26,"actualNets":25,"crossingCount":25,"layerEvents":[7,2,16],"extra":[]},
+    {"centers":[-75.68],"time":30000,"id":"only10","width":12,"crossings":[["DEC1_FSTART_N",16,-77.724],["DEC1_A8",2,-70.104],["DEC1_A9",16,-71.628],["DEC1_A10",2,-70.612],["DEC1_A11",16,-70.358],["DEC1_A12",16,-76.708],["DEC1_A13",16,-74.168],["DEC1_B0",2,-79.756],["DEC1_B1",16,-75.184],["DEC1_B2",1,-81.026],["DEC1_B3",16,-80.264],["DEC1_B4",2,-80.264],["DEC1_B5",16,-81.28],["DEC1_B6",16,-73.152],["DEC1_B7",16,-75.692],["DEC1_B8",16,-74.676],["DEC1_B9",16,-72.136],["DEC1_B10",1,-73.66],["DEC1_B11",2,-71.12]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":4008.5,"vias":155,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7032},{"nets":26,"remaining":0,"rustMs":8234}],"rustMs":15266,"elapsedMs":15487,"missing":[],"expected":19,"actualNets":19,"crossingCount":19,"layerEvents":[2,5,12],"extra":[]},
+    {"centers":[-75.68],"time":30000,"id":"only11","width":12,"crossings":[["DEC1_FSTART_N",1,-73.406],["DEC1_A0",1,-79.502],["DEC1_A1",2,-81.026],["DEC1_A2",16,-79.502],["DEC1_A3",1,-78.486],["DEC1_A4",16,-73.152],["DEC1_A5",16,-74.93],["DEC1_A6",16,-74.168],["DEC1_A7",1,-72.39],["DEC1_B0",2,-70.104],["DEC1_B1",1,-78.994],["DEC1_B2",16,-77.978],["DEC1_B3",16,-71.848],["DEC1_B4",16,-78.994],["DEC1_B5",16,-73.66],["DEC1_B6",1,-71.374],["DEC1_B7",2,-80.264],["DEC1_B8",16,-70.358],["DEC1_B9",16,-77.47],["DEC1_B10",16,-76.454],["DEC1_B11",16,-80.518]],"status":"sample_pass","total":121,"remaining":0,"open":[],"solverRemaining":0,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":227,"copperMm":3890.1,"vias":145,"budgetStopped":false,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":6772},{"nets":26,"remaining":0,"rustMs":14394}],"rustMs":21166,"elapsedMs":21301,"missing":[],"expected":21,"actualNets":21,"crossingCount":21,"layerEvents":[6,3,12],"extra":[]},
+    {"centers":[-84.44415],"time":30000,"id":"wave","width":6,"crossings":[["DEC1_FSTART_N",1,-85.852],["DEC1_B0",16,-83.566],["DEC1_B2",2,-86.614],["DEC1_B5",16,-87.122],["DEC1_B6",16,-84.074],["DEC1_B7",16,-82.55],["DEC1_B9",1,-85.032],["DEC1_B10",16,-82.042],["DEC1_B11",16,-85.09]],"status":"inconclusive","total":121,"remaining":4,"open":["DEC1_B1","DEC1_B3","DEC1_B4","DEC1_B8"],"solverRemaining":4,"disagreements":[],"reopened":[],"gridMm":0.127,"beforeAll":348,"afterAll":231,"copperMm":3405.9,"vias":143,"budgetStopped":true,"diffOk":true,"shorts":0,"protectedHits":0,"sealed":[],"warnings":0,"validationErrors":[],"stages":[{"nets":26,"remaining":0,"rustMs":7183},{"nets":26,"remaining":4,"rustMs":18698}],"rustMs":25881,"elapsedMs":26092,"missing":["DEC1_B1","DEC1_B3","DEC1_B4","DEC1_B8"],"expected":13,"actualNets":9,"crossingCount":9,"layerEvents":[2,1,6],"extra":[]}
+  ]
+}

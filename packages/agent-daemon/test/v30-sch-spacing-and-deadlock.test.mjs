@@ -6,6 +6,8 @@ import { registerSchScript } from '../../agent-assets/extensions/eda-tools/schSc
 import { planOrthogonalSlotsFromDraft } from '../dist/tools/sch-neural/slotPlanner.js';
 import { clearSchSandboxCache, sandboxSchBlock } from '../dist/tools/schBlockSandbox.js';
 import { clearDraftBlueprintCache, storeCachedDraftBlueprint } from '../dist/tools/sch-write/blueprintCache.js';
+import { submitModuleArtifact } from '../dist/tools/workflowService.js';
+import { executeSubmitArtifact } from '../../agent-assets/extensions/eda-tools/handlers/workflow.ts';
 
 const tmpDirs = [];
 function makeTmp(prefix) {
@@ -275,5 +277,209 @@ describe('v30 SCH construction spacing, live frame collision guard & T1 deadlock
     expect(p2.reconciled_from_canvas).toBe(true);
     expect(p2.block.remaining).toEqual([]);
     expect(p2.block.phase).toBe('connect');
+  });
+
+  test('4. script escalates D3 blueprint pinout inversion via submit_artifact(status=blocked) and seamlessly resyncs via block_action=status after orchestrator fixes circuit.yaml', async () => {
+    const dir = makeTmp('eda-sch-blueprint-resync-');
+    const modDir = path.join(dir, '.eda-agent', 'modules', 'T1-power');
+    fs.mkdirSync(modDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.eda-agent', 'plan.yaml'),
+      [
+        'project: "电波钟"',
+        'version: 1',
+        'tasks:',
+        '  - id: T1-power',
+        '    title: "USB-C 5V 供电"',
+        '    in_scope: ["USB-C 输入与 TVS 保护"]',
+        '    out_of_scope: []',
+        '    depends_on: []',
+        '    gate_mode: after_selection_locked',
+        '    status: scripting',
+        '    target_page: P1_Power_USB',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const circuitPath = path.join(modDir, 'circuit.yaml');
+    const brokenBlueprint = {
+      task_id: 'T1-power',
+      components: [
+        { ref: 'D3', lcsc: 'C2857263', value: 'SMF5.0A' },
+        { ref: 'C1', lcsc: 'C440198', value: '10uF' },
+        { ref: 'R7', lcsc: 'C25905', value: '1k' },
+      ],
+      nets: {
+        // Inverted D3 polarity: D3.2 wrongly on VBUS_5V, D3.1 wrongly on GND
+        VBUS_5V: ['D3.2', 'C1.1', 'R7.1'],
+        GND: ['D3.1', 'C1.2', 'R7.2'],
+      },
+    };
+    fs.writeFileSync(circuitPath, JSON.stringify(brokenBlueprint), 'utf8');
+
+    const post = async (url, body) => {
+      if (url === '/api/eda/sch/place' && body.preview_only) {
+        return {
+          ok: true,
+          preview_only: true,
+          page: 'P1_Power_USB',
+          draft_plan: {
+            micro_blocks: [
+              { refs: ['D3', 'C1'], logical_block_id: 1 },
+              { refs: ['R7'], logical_block_id: 2 },
+            ],
+            wiring_guide: { power_flags: [{ net: 'VBUS_5V' }, { net: 'GND' }], net_ports: [] },
+          },
+        };
+      }
+      if (url === '/api/eda/sch/place') {
+        return { ok: true, placed: body.components };
+      }
+      if (url === '/api/eda/sch/connect') {
+        return { ok: true, created: { wires: 2, flags: 2 } };
+      }
+      if (url === '/api/eda/inspect/netlist') {
+        return {
+          ok: true,
+          netlist_source: 'schematic',
+          physical: {
+            uuid: 'page-uuid-t1',
+            name: 'P1_Power_USB',
+            refs: ['D3', 'C1'],
+            groups: { 'D3.1': 0, 'C1.1': 0, 'D3.2': 1, 'C1.2': 1 },
+          },
+          components: [
+            {
+              designator: 'D3',
+              page: 'P1_Power_USB',
+              pins: [
+                { pin: '1', net: 'VBUS_5V' },
+                { pin: '2', net: 'GND' },
+              ],
+            },
+            {
+              designator: 'C1',
+              page: 'P1_Power_USB',
+              pins: [
+                { pin: '1', net: 'VBUS_5V' },
+                { pin: '2', net: 'GND' },
+              ],
+            },
+          ],
+        };
+      }
+      return { ok: true };
+    };
+
+    const script = registerSchScript(
+      { on: () => {}, appendEntry: () => {} },
+      post,
+      'P1_Power_USB',
+      'page-uuid-t1',
+      'T1-power',
+      { managedByCotGuard: true },
+    );
+    const ctx = { cwd: dir, page: 'P1_Power_USB', signal: undefined };
+
+    // 1. Preview & place Block 1 [D3, C1]
+    expect((await script.place({ preview_only: true }, ctx)).ok).toBe(true);
+    expect((await script.place({ block_action: 'place', block_id: 1 }, ctx)).ok).toBe(true);
+
+    // 2. Trying to wire real pinout (D3.1->VBUS_5V, D3.2->GND) is blocked by stale inverted blueprint
+    const badConnect = await script.connect(
+      {
+        flags: [
+          { net: 'VBUS_5V', pin: 'D3.1' },
+          { net: 'GND', pin: 'D3.2' },
+        ],
+      },
+      ctx,
+    );
+    expect(badConnect.ok).toBe(false);
+    expect(badConnect.error).toContain('status="blocked"');
+    expect(badConnect.error).toContain('blueprint_net_conflict');
+
+    // 3. Script escalates via executeSubmitArtifact(status="blocked") -> bypasses beforeSubmit, records blocker, wakes parent!
+    const notifiedPayloads = [];
+    const fakeRt = {
+      env: { agentRole: 'script', currentSessionId: 'sess-script-t1' },
+      script,
+      async postJson(endpoint, body) {
+        expect(endpoint).toBe('/api/workflow/artifact');
+        return submitModuleArtifact(dir, body);
+      },
+      async postPinionJson(endpoint, body) {
+        expect(endpoint).toBe('/api/eda/subsession');
+        notifiedPayloads.push(body);
+        // Pinion wraps response inside `{ ok: true, data: ... }` envelope
+        return { ok: true, data: { ok: true, notified: true, parent_session_id: 'sess-orch-1' } };
+      },
+    };
+    const escRes = await executeSubmitArtifact(
+      fakeRt,
+      {
+        task_id: 'T1-power',
+        status: 'blocked',
+        blocker_kind: 'blueprint_net_conflict',
+        summary: 'D3(SMF5.0A) 实测 1=C, 2=A，但 circuit.yaml nets 写反',
+        suggested_fix: 'VBUS_5V 改为 D3.1，GND 改为 D3.2',
+      },
+      undefined,
+      { cwd: dir },
+    );
+    expect(escRes.isError).toBeFalsy();
+    const escBody = JSON.parse(escRes.content[0].text);
+    expect(escBody.blocked).toBe(true);
+    expect(escBody.status).toBe('blocked');
+    expect(escBody.parent_callback_scheduled).toBe(true);
+    expect(escBody.next_step).toContain('自动回调唤醒主会话');
+    expect(notifiedPayloads).toHaveLength(1);
+    expect(notifiedPayloads[0].gate_action).toBe('script_blocked');
+    expect(notifiedPayloads[0].new_status).toBe('blocked');
+    expect(notifiedPayloads[0].verdict).toBe('blueprint_net_conflict');
+    // Plan task stays scripting (NEVER falsely marked completed!)
+    const planText = fs.readFileSync(path.join(dir, '.eda-agent', 'plan.yaml'), 'utf8');
+    expect(planText).toContain('status: scripting');
+    expect(planText).not.toContain('status: completed');
+
+    // 4. Orchestrator fixes circuit.yaml (D3.1->VBUS_5V, D3.2->GND)
+    const fixedBlueprint = {
+      ...brokenBlueprint,
+      nets: {
+        VBUS_5V: ['D3.1', 'C1.1', 'R7.1'],
+        GND: ['D3.2', 'C1.2', 'R7.2'],
+      },
+    };
+    fs.writeFileSync(circuitPath, JSON.stringify(fixedBlueprint), 'utf8');
+
+    // Blind connect before status resync still fails safely and points to block_action="status"
+    const preSyncConnect = await script.connect({ flags: [{ net: 'VBUS_5V', pin: 'D3.1' }] }, ctx);
+    expect(preSyncConnect.ok).toBe(false);
+    expect(preSyncConnect.error).toContain('block_action="status"');
+
+    // 5. Explicit block_action="status" resyncs blueprint hash & wiring cleanly (NO DEADLOCK!)
+    const synced = await script.place({ block_action: 'status' }, ctx);
+    expect(synced.ok).toBe(true);
+    expect(synced.blueprint_resynced).toBe(true);
+    expect(synced.changed_nets).toEqual(['GND', 'VBUS_5V']);
+    expect(synced.block.phase).toBe('connect');
+    const vbusWiring = synced.block.wiring.filter((w) => w.net === 'VBUS_5V').flatMap((w) => w.pins);
+    const gndWiring = synced.block.wiring.filter((w) => w.net === 'GND').flatMap((w) => w.pins);
+    expect(vbusWiring).toContain('D3.1');
+    expect(gndWiring).toContain('D3.2');
+
+    // 6. Connecting with fixed pinout now succeeds and advances cleanly to Block 2!
+    const okConnect = await script.connect(
+      {
+        flags: [
+          { net: 'VBUS_5V', pins: ['D3.1', 'C1.1'] },
+          { net: 'GND', pins: ['D3.2', 'C1.2'] },
+        ],
+      },
+      ctx,
+    );
+    expect(okConnect.ok).toBe(true);
+    expect(okConnect.block.block_id).toBe(2);
+    expect(okConnect.block.refs).toEqual(['R7']);
   });
 });

@@ -1,0 +1,238 @@
+{
+  "suite": "escape",
+  "batch": "verify",
+  "stage": "stg_mycc7ies_90b3bf",
+  "input": "a56e451c42cd857c",
+  "worker": "27ef8b4330e42b9a",
+  "fixture": "f143e22f4266f4e8",
+  "revision": "e04bb27a740a102d",
+  "baseline": {
+    "totalTrackSegments": 789,
+    "totalVias": 146,
+    "droppedNets": [],
+    "stamp": "a856136e46ac7d08",
+    "clean": true,
+    "total": 121,
+    "closed": 121,
+    "remaining": 0,
+    "open": [],
+    "reopened": [],
+    "afterAll": 227,
+    "shorts": 0,
+    "sealed": [],
+    "protectedHits": 0,
+    "warnings": 0,
+    "masks": [],
+    "errors": [],
+    "copperMm": 3638.3,
+    "vias": 146,
+    "pack_connectivity": {
+      "status": "verified",
+      "scope": "non_ground",
+      "virtual": false,
+      "before": 348,
+      "after": 227,
+      "required_groups": 52,
+      "required_connections": 121,
+      "retained_connections": 121,
+      "live_groups": 0,
+      "preserved_live_groups": 0,
+      "failed_nets": [],
+      "issues": [],
+      "dropped": [],
+      "shorts": 0,
+      "sealed": 0,
+      "warnings": 0,
+      "protected_hits": 0,
+      "conflicts": [],
+      "followup": "已核验指定端点，剩余网络按整板任务处理"
+    }
+  },
+  "leftShift": {
+    "dx": -1,
+    "totalTrackSegments": 789,
+    "totalVias": 146,
+    "droppedNets": [],
+    "stamp": "0ac5308caa97b7d0",
+    "clean": true,
+    "total": 121,
+    "closed": 108,
+    "remaining": 13,
+    "open": ["DEC1_B0","DEC1_B1","DEC1_B10","DEC1_B11","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+    "reopened": [],
+    "afterAll": 240,
+    "shorts": 0,
+    "sealed": [],
+    "protectedHits": 0,
+    "warnings": 0,
+    "masks": [],
+    "errors": [],
+    "copperMm": 3638.3,
+    "vias": 146,
+    "pack_connectivity": {
+      "status": "blocked",
+      "scope": "non_ground",
+      "virtual": false,
+      "before": 348,
+      "after": 240,
+      "required_groups": 52,
+      "required_connections": 121,
+      "retained_connections": 108,
+      "live_groups": 0,
+      "preserved_live_groups": 0,
+      "failed_nets": ["DEC1_B0","DEC1_B1","DEC1_B10","DEC1_B11","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+      "issues": [
+        {
+          "net": "DEC1_B0",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U12.5"],
+            ["U10.3","U22.3","U46.5"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B1",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U12.9"],
+            ["U10.4","U22.5","U34.10"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B10",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U17.5"],
+            ["U11.7","U23.14","U25.4","U27.12","U30.2","U32.5","U36.13","U44.9","U44.10"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B11",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U17.9"],
+            ["U11.8","U23.1","U25.5","U27.13","U32.3","U35.12","U36.12"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B2",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U13.5"],
+            ["U10.7","U22.7","U24.4","U28.5"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B3",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U13.9"],
+            ["U10.8","U22.9","U24.5","U28.3"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B4",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U14.5"],
+            ["U10.13","U22.12","U24.9","U28.14"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B5",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U14.9"],
+            ["U10.14","U22.14","U24.10","U28.12"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B6",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U15.5"],
+            ["U10.17","U22.16","U24.12","U30.5"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B7",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U15.9"],
+            ["U10.18","U22.18","U24.13","U30.3"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B8",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U16.5"],
+            ["U11.3","U23.9","U25.1","U30.14"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_B9",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U16.9"],
+            ["U11.4","U23.11","U25.2","U30.12"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        },
+        {
+          "net": "DEC1_FSTART_N",
+          "source": "required",
+          "blocks": ["T3-decoder","T3b-decoder2"],
+          "islands": [
+            ["U21.12"],
+            ["U10.11","U11.11"]
+          ],
+          "missing": [],
+          "ambiguous": []
+        }
+      ],
+      "dropped": [],
+      "shorts": 0,
+      "sealed": 0,
+      "warnings": 0,
+      "protected_hits": 0,
+      "conflicts": [],
+      "followup": "检查继承丢网和双方相对位置，重接接口后再拼板"
+    }
+  }
+}

@@ -1,0 +1,388 @@
+{
+  "plan_id": "cd835ac8507817f399a05979",
+  "tried": 24,
+  "improving": 9,
+  "net_count": 357,
+  "before": {
+    "local": {
+      "T1-batt": 2,
+      "T1-usb": 27,
+      "T2-rx": 51,
+      "T3-decoder": 139,
+      "T3b-decoder2": 217,
+      "T4-time-display": 230
+    },
+    "remote": 56,
+    "signal": 51,
+    "total": 722
+  },
+  "candidates": [
+    {
+      "id": "563df3abcac93c5e30ed0649",
+      "from": "T3-decoder",
+      "to": "T3b-decoder2",
+      "transfer": [
+        "U10",
+        "C28",
+        "U11",
+        "C29"
+      ],
+      "signals_before": 30,
+      "signals_after": 17,
+      "after": {
+        "local": {
+          "T1-batt": 2,
+          "T1-usb": 27,
+          "T2-rx": 51,
+          "T3-decoder": 119,
+          "T3b-decoder2": 250,
+          "T4-time-display": 230
+        },
+        "remote": 43,
+        "signal": 38,
+        "total": 722
+      },
+      "impacted": [
+        "T2-rx",
+        "T3-decoder",
+        "T3b-decoder2",
+        "T4-time-display"
+      ]
+    },
+    {
+      "id": "eba9f9e609b62f9e67b258cc",
+      "from": "T3-decoder",
+      "to": "T3b-decoder2",
+      "transfer": [
+        "U10",
+        "C28"
+      ],
+      "signals_before": 30,
+      "signals_after": 23,
+      "after": {
+        "local": {
+          "T1-batt": 2,
+          "T1-usb": 27,
+          "T2-rx": 51,
+          "T3-decoder": 128,
+          "T3b-decoder2": 235,
+          "T4-time-display": 230
+        },
+        "remote": 49,
+        "signal": 44,
+        "total": 722
+      },
+      "impacted": [
+        "T2-rx",
+        "T3-decoder",
+        "T3b-decoder2",
+        "T4-time-display"
+      ]
+    },
+    {
+      "id": "a1c51056e8fbcc47b5883fbc",
+      "from": "T3-decoder",
+      "to": "T3b-decoder2",
+      "transfer": [
+        "U10",
+        "C28",
+        "U12",
+        "C30"
+      ],
+      "signals_before": 30,
+      "signals_after": 24,
+      "after": {
+        "local": {
+          "T1-batt": 2,
+          "T1-usb": 27,
+          "T2-rx": 51,
+          "T3-decoder": 118,
+          "T3b-decoder2": 244,
+          "T4-time-display": 230
+        },
+        "remote": 50,
+        "signal": 45,
+        "total": 722
+      },
+      "impacted": [
+        "T2-rx",
+        "T3-decoder",
+        "T3b-decoder2",
+        "T4-time-display"
+      ]
+    },
+    {
+      "id": "bf56831271914a469a6e5060",
+      "from": "T3-decoder",
+      "to": "T3b-decoder2",
+      "transfer": [
+        "U10",
+        "C28",
+        "U15",
+        "C31"
+      ],
+      "signals_before": 30,
+      "signals_after": 24,
+      "after": {
+        "local": {
+          "T1-batt": 2,
+          "T1-usb": 27,
+          "T2-rx": 51,
+          "T3-decoder": 118,
+          "T3b-decoder2": 244,
+          "T4-time-display": 230
+        },
+        "remote": 50,
+        "signal": 45,
+        "total": 722
+      },
+      "impacted": [
+        "T2-rx",
+        "T3-decoder",
+        "T3b-decoder2",
+        "T4-time-display"
+      ]
+    },
+    {
+      "id": "e95de92639558818e8c003e0",
+      "from": "T3-decoder",
+      "to": "T3b-decoder2",
+      "transfer": [
+        "U11",
+        "C29"
+      ],
+      "signals_before": 30,
+      "signals_after": 25,
+      "after": {
+        "local": {
+          "T1-batt": 2,
+          "T1-usb": 27,
+          "T2-rx": 51,
+          "T3-decoder": 130,
+          "T3b-decoder2": 231,
+          "T4-time-display": 230
+        },
+        "remote": 51,
+        "signal": 46,
+        "total": 722
+      },
+      "impacted": [
+        "T2-rx",
+        "T3-decoder",
+        "T3b-decoder2",
+        "T4-time-display"
+      ]
+    },
+    {
+      "id": "3f441862c8c143626312b931",
+      "from": "T3-decoder",
+      "to": "T3b-decoder2",
+      "transfer": [
+        "U10",
+        "C28",
+        "U8",
+        "C26"
+      ],
+      "signals_before": 30,
+      "signals_after": 25,
+      "after": {
+        "local": {
+          "T1-batt": 2,
+          "T1-usb": 27,
+          "T2-rx": 51,
+          "T3-decoder": 123,
+          "T3b-decoder2": 238,
+          "T4-time-display": 230
+        },
+        "remote": 51,
+        "signal": 46,
+        "total": 722
+      },
+      "impacted": [
+        "T2-rx",
+        "T3-decoder",
+        "T3b-decoder2",
+        "T4-time-display"
+      ]
+    }
+  ],
+  "blocks": [
+    {
+      "id": "T1-batt",
+      "refs_before": 3,
+      "refs_after": 3,
+      "signal_ports_after": 0
+    },
+    {
+      "id": "T1-usb",
+      "refs_before": 22,
+      "refs_after": 22,
+      "signal_ports_after": 1
+    },
+    {
+      "id": "T2-rx",
+      "refs_before": 37,
+      "refs_after": 37,
+      "signal_ports_after": 1
+    },
+    {
+      "id": "T3-decoder",
+      "refs_before": 36,
+      "refs_after": 32,
+      "signal_ports_after": 18
+    },
+    {
+      "id": "T3b-decoder2",
+      "refs_before": 54,
+      "refs_after": 58,
+      "signal_ports_after": 36
+    },
+    {
+      "id": "T4-time-display",
+      "refs_before": 55,
+      "refs_after": 55,
+      "signal_ports_after": 20
+    }
+  ],
+  "affected_signals": 51,
+  "required_connections": 113,
+  "pin_sample": {
+    "refs": 207,
+    "sampled_refs": 71,
+    "pads": 691,
+    "mismatched_nets": 253,
+    "matched_affected": 27,
+    "missing_affected": [
+      "DEC1_B12",
+      "DEC1_B13",
+      "DEC1_FSTART",
+      "DEC1_TICK",
+      "RF1_SIG",
+      "TM_HHT0",
+      "TM_HHT1",
+      "TM_HHT2",
+      "TM_HHT3",
+      "TM_HHU0",
+      "TM_HHU1",
+      "TM_HHU2",
+      "TM_HHU3",
+      "TM_LOAD_MIN",
+      "TM_LOAD_N",
+      "TM_MMT0",
+      "TM_MMT1",
+      "TM_MMT2",
+      "TM_MMT3",
+      "TM_MMU0",
+      "TM_MMU1",
+      "TM_MMU2",
+      "TM_MMU3",
+      "TM_SEC_SYNC"
+    ],
+    "eligible": false
+  },
+  "archive_replay": {
+    "stage": "stg_mycc7ies_90b3bf",
+    "input": "a56e451c42cd857c",
+    "worker": "27ef8b4330e42b9a",
+    "batch": "partition",
+    "fixture": "f143e22f4266f4e8",
+    "denominators": {
+      "schematicNonGround": 722,
+      "projectedNonGround": 348,
+      "decNets": 52,
+      "dec": 121,
+      "tmNets": 66,
+      "tm": 100
+    },
+    "inherited": {
+      "totalTrackSegments": 789,
+      "totalVias": 146,
+      "droppedNets": [],
+      "stamp": "a856136e46ac7d08",
+      "clean": true,
+      "total": 121,
+      "closed": 121,
+      "remaining": 0,
+      "open": [],
+      "reopened": [],
+      "afterAll": 227,
+      "shorts": 0,
+      "sealed": [],
+      "protectedHits": 0,
+      "warnings": 0,
+      "masks": [],
+      "errors": [],
+      "copperMm": 3638.3,
+      "vias": 146
+    },
+    "partition": {
+      "matched": {
+        "status": "verified",
+        "groups": 27,
+        "required": 70,
+        "retained": 70,
+        "failed_nets": [],
+        "shorts": 0,
+        "sealed": 0
+      },
+      "all": {
+        "status": "blocked",
+        "groups": 51,
+        "required": 113,
+        "retained": 70,
+        "failed_nets": [
+          "DEC1_B12",
+          "DEC1_B13",
+          "DEC1_FSTART",
+          "DEC1_TICK",
+          "RF1_SIG",
+          "TM_HHT0",
+          "TM_HHT1",
+          "TM_HHT2",
+          "TM_HHT3",
+          "TM_HHU0",
+          "TM_HHU1",
+          "TM_HHU2",
+          "TM_HHU3",
+          "TM_LOAD_MIN",
+          "TM_LOAD_N",
+          "TM_MMT0",
+          "TM_MMT1",
+          "TM_MMT2",
+          "TM_MMT3",
+          "TM_MMU0",
+          "TM_MMU1",
+          "TM_MMU2",
+          "TM_MMU3",
+          "TM_SEC_SYNC"
+        ],
+        "shorts": 0,
+        "sealed": 0
+      },
+      "left_shift_mm": -1,
+      "shifted": {
+        "status": "blocked",
+        "groups": 27,
+        "required": 70,
+        "retained": 57,
+        "failed_nets": [
+          "DEC1_B0",
+          "DEC1_B1",
+          "DEC1_B10",
+          "DEC1_B11",
+          "DEC1_B2",
+          "DEC1_B3",
+          "DEC1_B4",
+          "DEC1_B5",
+          "DEC1_B6",
+          "DEC1_B7",
+          "DEC1_B8",
+          "DEC1_B9",
+          "DEC1_FSTART_N"
+        ],
+        "shorts": 0,
+        "sealed": 0
+      }
+    }
+  }
+}

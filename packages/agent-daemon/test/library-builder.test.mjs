@@ -109,6 +109,10 @@ function createMockBridge(options = {}) {
           })),
         };
       }
+      if (methodPath === 'lib_Symbol.getDocumentSource') {
+        if (options.symDocSourceOverride) return options.symDocSourceOverride(args[0], args[1]);
+        return '{"type":"DOCHEAD"}|\n{"type":"PART"}|';
+      }
       if (methodPath === 'lib_Symbol.delete') return true;
       if (methodPath === 'lib_Device.create') {
         const uuid = `dev-new-${seq++}`;
@@ -594,4 +598,132 @@ test('agentIdentity registers S2.5 library role with strict RBAC separation', ()
   assert.ok(profile.allowedCapabilities.includes('eda.lib.search'));
   assert.ok(profile.forbiddenCapabilities.includes('eda.sch.place'));
   assert.ok(profile.forbiddenCapabilities.includes('pcb.layout.edit'));
+});
+
+test('buildCustomDevice blocks blank-shell symbol on post-save getGeometry=null and rolls back with concrete project UUID', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'eda-lib-blank-sym-'));
+  try {
+    // 1. Both getGeometry=null and .esym has 0 PIN records -> MUST fail, rollback symbol+footprint, and NEVER call lib_Device.create
+    const bridgeBlank = createMockBridge({
+      padCount: 2,
+      symGeomOverride: () => null,
+      symDocSourceOverride: () => '{"type":"DOCHEAD"}|\n{"type":"META"}|\n{"type":"PART","id":"p1"}|{"title":"FERRITE_ROD_ANT_SYM.1"}',
+    });
+    const resBlank = await buildCustomDevice(bridgeBlank, tmpDir, {
+      device_name: 'FERRITE_ROD_BLANK_TEST',
+      designator_prefix: 'L',
+      evidence: { category: 'other', source_note: 'Fair-Rite 4077312911', human_confirmed: true },
+      symbol: {
+        name: 'FERRITE_ROD_ANT_SYM',
+        pins: [
+          { number: '1', name: 'A', side: 'left', electrical_type: 'Passive' },
+          { number: '2', name: 'B', side: 'right', electrical_type: 'Passive' },
+        ],
+      },
+      footprint: {
+        mode: 'custom',
+        custom: {
+          pads: [
+            { number: '1', type: 'pth', shape: 'rect', x_mm: -20.6, y_mm: 0, width_mm: 1.6, height_mm: 1.6, hole_diameter_mm: 0.8 },
+            { number: '2', type: 'pth', shape: 'round', x_mm: 20.6, y_mm: 0, width_mm: 1.6, height_mm: 1.6, hole_diameter_mm: 0.8 },
+          ],
+        },
+      },
+    });
+    assert.equal(resBlank.ok, false);
+    assert.ok(resBlank.validation_errors?.some((e) => e.code === 'symbol_empty_after_save'));
+    assert.equal(bridgeBlank.calls.some((c) => c.methodPath === 'lib_Device.create'), false);
+    assert.ok(
+      bridgeBlank.calls.some(
+        (c) => c.methodPath === 'lib_Symbol.delete' && c.args[1] === 'proj-concrete-uuid-001',
+      ),
+    );
+    assert.ok(
+      bridgeBlank.calls.some(
+        (c) => c.methodPath === 'lib_Footprint.delete' && c.args[1] === 'proj-concrete-uuid-001',
+      ),
+    );
+
+    // Verify symbol & footprint evalScripts enforce settle + primitiveId + getAllPrimitiveId read-back
+    const symEval = bridgeBlank.evalCalls.find((e) => e.code.includes('lib_Symbol.openInEditor'));
+    assert.ok(symEval, 'expected symbol evalScript call');
+    assert.ok(symEval.code.includes('settleScheduleMs'));
+    assert.ok(symEval.code.includes('getState_PrimitiveId'));
+    assert.ok(symEval.code.includes('sch_PrimitivePin.getAllPrimitiveId'));
+    const fpEval = bridgeBlank.evalCalls.find((e) => e.code.includes('lib_Footprint.openInEditor'));
+    assert.ok(fpEval, 'expected footprint evalScript call');
+    assert.ok(fpEval.code.includes('settleScheduleMs'));
+    assert.ok(fpEval.code.includes('pcb_PrimitivePad.getAllPrimitiveId'));
+
+    // 2. If getGeometry is null on first round but succeeds after retry -> passes cleanly
+    let geomTries = 0;
+    const bridgeDelayed = createMockBridge({
+      padCount: 2,
+      symGeomOverride: (symUuid) => {
+        geomTries++;
+        if (geomTries <= 2) return null; // first fetch (projectLibUuid + 'project') returns null; retry succeeds
+        return {
+          uuid: symUuid,
+          pins: [
+            { pinNumber: '1', pinName: 'A' },
+            { pinNumber: '2', pinName: 'B' },
+          ],
+        };
+      },
+    });
+    const resDelayed = await buildCustomDevice(bridgeDelayed, tmpDir, {
+      device_name: 'FERRITE_ROD_RETRY_OK',
+      designator_prefix: 'L',
+      evidence: { category: 'other', source_note: 'Fair-Rite 4077312911', human_confirmed: true },
+      symbol: {
+        pins: [
+          { number: '1', name: 'A', side: 'left', electrical_type: 'Passive' },
+          { number: '2', name: 'B', side: 'right', electrical_type: 'Passive' },
+        ],
+      },
+      footprint: {
+        mode: 'custom',
+        custom: {
+          pads: [
+            { number: '1', type: 'pth', shape: 'rect', x_mm: -20.6, y_mm: 0, width_mm: 1.6, height_mm: 1.6, hole_diameter_mm: 0.8 },
+            { number: '2', type: 'pth', shape: 'round', x_mm: 20.6, y_mm: 0, width_mm: 1.6, height_mm: 1.6, hole_diameter_mm: 0.8 },
+          ],
+        },
+      },
+    });
+    assert.equal(resDelayed.ok, true);
+    assert.ok(geomTries >= 3);
+
+    // 3. If getGeometry returns null but .esym document source actually contains all expected PIN entries -> succeeds with warning
+    const bridgeDocFallback = createMockBridge({
+      padCount: 2,
+      symGeomOverride: () => null,
+      symDocSourceOverride: () =>
+        '{"type":"DOCHEAD"}|\n{"type":"PIN","id":"p1"}|\n{"type":"PIN","id":"p2"}|',
+    });
+    const resFallback = await buildCustomDevice(bridgeDocFallback, tmpDir, {
+      device_name: 'FERRITE_ROD_DOC_FALLBACK',
+      designator_prefix: 'L',
+      evidence: { category: 'other', source_note: 'Fair-Rite 4077312911', human_confirmed: true },
+      symbol: {
+        pins: [
+          { number: '1', name: 'A', side: 'left', electrical_type: 'Passive' },
+          { number: '2', name: 'B', side: 'right', electrical_type: 'Passive' },
+        ],
+      },
+      footprint: {
+        mode: 'custom',
+        custom: {
+          pads: [
+            { number: '1', type: 'pth', shape: 'rect', x_mm: -20.6, y_mm: 0, width_mm: 1.6, height_mm: 1.6, hole_diameter_mm: 0.8 },
+            { number: '2', type: 'pth', shape: 'round', x_mm: 20.6, y_mm: 0, width_mm: 1.6, height_mm: 1.6, hole_diameter_mm: 0.8 },
+          ],
+        },
+      },
+    });
+    assert.equal(resFallback.ok, true);
+    assert.ok(resFallback.warnings?.some((w) => w.includes('2 条 PIN 记录')));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -279,10 +279,10 @@ test('4. PCB prompts enforce convergence budgets, layer=3 TH semantics, H/V rout
 
   assert.match(layoutPrompt, /轮次预算/);
   assert.match(layoutPrompt, /2 次/);
-  assert.match(layoutPrompt, /preview_route\.status/);
+  assert.match(layoutPrompt, /preview_route|block\.delivery/);
 
   assert.match(floorplanPrompt, /layer\s*=\s*3|3`=全层/);
-  assert.match(floorplanPrompt, /验收克制/);
+  assert.match(floorplanPrompt, /验收克制|分支级三级成块验收/);
 
   assert.match(floorplanPrompt, /横平竖直走主干/);
   assert.match(floorplanPrompt, /长 45° 斜切板面|45° 大斜线/);

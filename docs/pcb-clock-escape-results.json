@@ -1,0 +1,1605 @@
+{
+  "suite": "escape",
+  "stage": "stg_mycc7ies_90b3bf",
+  "input": "a56e451c42cd857c",
+  "worker": "27ef8b4330e42b9a",
+  "archived": [
+    {
+      "blockId": "T1-batt",
+      "variant": "v_nudged",
+      "pinned": true,
+      "status": "ok",
+      "routedConns": 2,
+      "totalConns": 2,
+      "gridMm": 0.1016,
+      "durationMs": 14618,
+      "tracks": 4,
+      "vias": 2
+    },
+    {
+      "blockId": "T1-usb",
+      "variant": "v_explicit_rework_2",
+      "pinned": true,
+      "status": "ok",
+      "routedConns": 27,
+      "totalConns": 27,
+      "gridMm": 0.1016,
+      "durationMs": 261,
+      "tracks": 33,
+      "vias": 4
+    },
+    {
+      "blockId": "T2-rx",
+      "variant": "v_nudged",
+      "pinned": true,
+      "status": "missing",
+      "tracks": 0,
+      "vias": 0
+    },
+    {
+      "blockId": "T3-decoder",
+      "variant": "v_t3a_rectfix_v6",
+      "pinned": true,
+      "status": "timeout",
+      "routedConns": 0,
+      "totalConns": 139,
+      "gridMm": 0.1016,
+      "durationMs": 25004,
+      "tracks": 0,
+      "vias": 0
+    },
+    {
+      "blockId": "T3b-decoder2",
+      "variant": "v_t3b_rowarray_v3",
+      "pinned": true,
+      "status": "timeout",
+      "routedConns": 0,
+      "totalConns": 217,
+      "gridMm": 0.1016,
+      "durationMs": 25016,
+      "tracks": 0,
+      "vias": 0
+    },
+    {
+      "blockId": "T4-time-display",
+      "variant": "v_t4_collision_fix2",
+      "pinned": true,
+      "status": "missing",
+      "tracks": 0,
+      "vias": 0
+    }
+  ],
+  "archivePatch": {
+    "moveParts": 207,
+    "addTrackSegments": 103,
+    "deleteTracks": 0,
+    "addVias": 6,
+    "deleteVias": 0,
+    "addPours": 0,
+    "deletePours": 0,
+    "addFills": 0,
+    "deleteFills": 0,
+    "moveDesignators": 0,
+    "rebuildCopper": false,
+    "totalOps": 316
+  },
+  "x": 113.25,
+  "y": -75,
+  "sitePitch": 0.762,
+  "layers": [1,2,16],
+  "width": 0.15,
+  "clearance": 0.15,
+  "denominators": {
+    "schematicNonGround": 722,
+    "projectedNonGround": 348,
+    "decNets": 52,
+    "dec": 121,
+    "tmNets": 66,
+    "tm": 100
+  },
+  "budgets": [
+    {
+      "total": 722,
+      "internal": 666,
+      "remote": 56,
+      "local": {
+        "T1-batt": 2,
+        "T1-usb": 27,
+        "T2-rx": 51,
+        "T3-decoder": 139,
+        "T3b-decoder2": 217,
+        "T4-time-display": 230
+      }
+    },
+    {
+      "total": 722,
+      "internal": 679,
+      "remote": 43,
+      "local": {
+        "T1-batt": 2,
+        "T1-usb": 27,
+        "T2-rx": 51,
+        "T3-decoder": 119,
+        "T3b-decoder2": 250,
+        "T4-time-display": 230
+      }
+    }
+  ],
+  "plans": [
+    {
+      "revision": "4b914124056b30af",
+      "transfer": [],
+      "counts": [36,54],
+      "cross": ["DEC1_A0","DEC1_A1","DEC1_A2","DEC1_A3","DEC1_A4","DEC1_A5","DEC1_A6","DEC1_A7","DEC1_A8","DEC1_A9","DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11","DEC1_B12","DEC1_B13","DEC1_FSTART","DEC1_TICK"]
+    },
+    {
+      "revision": "e04bb27a740a102d",
+      "transfer": ["U10","C28","U11","C29"],
+      "counts": [32,58],
+      "cross": ["DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11","DEC1_B12","DEC1_B13","DEC1_FSTART","DEC1_FSTART_N","DEC1_TICK"]
+    }
+  ],
+  "batches": {
+    "open": [
+      {
+        "id": "old-local",
+        "revision": "4b914124056b30af",
+        "cross": ["DEC1_A0","DEC1_A1","DEC1_A2","DEC1_A3","DEC1_A4","DEC1_A5","DEC1_A6","DEC1_A7","DEC1_A8","DEC1_A9","DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11"],
+        "sites": 0,
+        "fixture": "b24f51d80566ac6d",
+        "local": [
+          {
+            "status": "sample_pass",
+            "total": 65,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 128,
+            "afterAll": 63,
+            "copperMm": 2128.3,
+            "vias": 78,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 26,
+                "remaining": 0,
+                "rustMs": 6629
+              },
+              {
+                "nets": 12,
+                "remaining": 0,
+                "rustMs": 6521
+              }
+            ],
+            "rustMs": 13150,
+            "elapsedMs": 13288,
+            "nets": 38
+          },
+          {
+            "status": "rejected",
+            "total": 30,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 183,
+            "afterAll": 153,
+            "copperMm": 696,
+            "vias": 30,
+            "budgetStopped": false,
+            "diffOk": false,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [
+              ["DEC1_B8","TM1_P01","U24.3"]
+            ],
+            "warnings": 0,
+            "validationErrors": [],
+            "rustMs": 1581,
+            "elapsedMs": 1624,
+            "nets": 12
+          }
+        ],
+        "status": "withheld"
+      },
+      {
+        "id": "new-local",
+        "revision": "e04bb27a740a102d",
+        "cross": ["DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11","DEC1_FSTART_N"],
+        "sites": 0,
+        "fixture": "6bf412d33a4e17f6",
+        "local": [
+          {
+            "status": "sample_pass",
+            "total": 51,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 108,
+            "afterAll": 57,
+            "copperMm": 1277.5,
+            "vias": 52,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "rustMs": 6111,
+            "elapsedMs": 6134,
+            "nets": 25
+          },
+          {
+            "status": "rejected",
+            "total": 57,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 216,
+            "afterAll": 159,
+            "copperMm": 1158.5,
+            "vias": 56,
+            "budgetStopped": false,
+            "diffOk": false,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [
+              ["DEC1_B8","TM1_P01","U24.3"]
+            ],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 14,
+                "remaining": 0,
+                "rustMs": 514
+              },
+              {
+                "nets": 13,
+                "remaining": 0,
+                "rustMs": 1579
+              }
+            ],
+            "rustMs": 2093,
+            "elapsedMs": 2179,
+            "nets": 27
+          }
+        ],
+        "status": "withheld"
+      },
+      {
+        "id": "new-joint",
+        "revision": "e04bb27a740a102d",
+        "cross": ["DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11","DEC1_FSTART_N"],
+        "sites": 13,
+        "fixture": "f143e22f4266f4e8",
+        "local": [
+          {
+            "status": "sample_pass",
+            "total": 64,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 121,
+            "afterAll": 57,
+            "copperMm": 2281.9,
+            "vias": 71,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 26,
+                "remaining": 0,
+                "rustMs": 5988
+              },
+              {
+                "nets": 12,
+                "remaining": 0,
+                "rustMs": 304
+              }
+            ],
+            "rustMs": 6292,
+            "elapsedMs": 6354,
+            "nets": 38
+          },
+          {
+            "status": "sample_pass",
+            "total": 70,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 229,
+            "afterAll": 159,
+            "copperMm": 1356.4,
+            "vias": 62,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 14,
+                "remaining": 0,
+                "rustMs": 463
+              },
+              {
+                "nets": 13,
+                "remaining": 0,
+                "rustMs": 11874
+              }
+            ],
+            "rustMs": 12337,
+            "elapsedMs": 12406,
+            "nets": 27
+          }
+        ],
+        "beforeJoin": {
+          "clean": true,
+          "total": 121,
+          "closed": 115,
+          "remaining": 6,
+          "open": ["DEC1_B10","DEC1_B11","DEC1_B5","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+          "reopened": [],
+          "afterAll": 233,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 133
+        },
+        "joined": {
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "inherited": {
+          "totalTrackSegments": 789,
+          "totalVias": 146,
+          "droppedNets": [],
+          "stamp": "a856136e46ac7d08",
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "status": "sample_pass",
+        "displaced": {
+          "dx": 1,
+          "totalTrackSegments": 789,
+          "totalVias": 146,
+          "droppedNets": [],
+          "stamp": "08cfff81346039ab",
+          "clean": false,
+          "total": 121,
+          "closed": 108,
+          "remaining": 13,
+          "open": ["DEC1_B0","DEC1_B1","DEC1_B10","DEC1_B11","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+          "reopened": [],
+          "afterAll": 240,
+          "shorts": 3,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [
+            ["unknown:U3","DEC1_A13"]
+          ],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "displacedLeft": {
+          "dx": -1,
+          "totalTrackSegments": 789,
+          "totalVias": 146,
+          "droppedNets": [],
+          "stamp": "0ac5308caa97b7d0",
+          "clean": true,
+          "total": 121,
+          "closed": 108,
+          "remaining": 13,
+          "open": ["DEC1_B0","DEC1_B1","DEC1_B10","DEC1_B11","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+          "reopened": [],
+          "afterAll": 240,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        }
+      }
+    ],
+    "original": [
+      {
+        "id": "old-local",
+        "revision": "4b914124056b30af",
+        "cross": ["DEC1_A0","DEC1_A1","DEC1_A2","DEC1_A3","DEC1_A4","DEC1_A5","DEC1_A6","DEC1_A7","DEC1_A8","DEC1_A9","DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11"],
+        "sites": 0,
+        "fixture": "b24f51d80566ac6d",
+        "local": [
+          {
+            "status": "sample_pass",
+            "total": 65,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 128,
+            "afterAll": 63,
+            "copperMm": 2128.3,
+            "vias": 78,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 26,
+                "remaining": 0,
+                "rustMs": 6422
+              },
+              {
+                "nets": 12,
+                "remaining": 0,
+                "rustMs": 5729
+              }
+            ],
+            "rustMs": 12151,
+            "elapsedMs": 12283,
+            "nets": 38
+          },
+          {
+            "status": "rejected",
+            "total": 30,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 183,
+            "afterAll": 153,
+            "copperMm": 696,
+            "vias": 30,
+            "budgetStopped": false,
+            "diffOk": false,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [
+              ["DEC1_B8","TM1_P01","U24.3"]
+            ],
+            "warnings": 0,
+            "validationErrors": [],
+            "rustMs": 1173,
+            "elapsedMs": 1211,
+            "nets": 12
+          }
+        ],
+        "status": "withheld"
+      },
+      {
+        "id": "old-joint",
+        "revision": "4b914124056b30af",
+        "cross": ["DEC1_A0","DEC1_A1","DEC1_A2","DEC1_A3","DEC1_A4","DEC1_A5","DEC1_A6","DEC1_A7","DEC1_A8","DEC1_A9","DEC1_A10","DEC1_A11","DEC1_A12","DEC1_A13","DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11"],
+        "sites": 26,
+        "fixture": "97c1e496aa6876e8",
+        "local": [
+          {
+            "status": "inconclusive",
+            "total": 91,
+            "remaining": 4,
+            "open": ["DEC1_A10","DEC1_A11","DEC1_A8","DEC1_A9"],
+            "solverRemaining": 4,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 154,
+            "afterAll": 67,
+            "copperMm": 2758.9,
+            "vias": 109,
+            "budgetStopped": true,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 26,
+                "remaining": 0,
+                "rustMs": 5883
+              },
+              {
+                "nets": 26,
+                "remaining": 4,
+                "rustMs": 19791
+              }
+            ],
+            "rustMs": 25674,
+            "elapsedMs": 25800,
+            "nets": 52
+          },
+          {
+            "status": "rejected",
+            "total": 56,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 209,
+            "afterAll": 153,
+            "copperMm": 1312.5,
+            "vias": 58,
+            "budgetStopped": false,
+            "diffOk": false,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [
+              ["DEC1_B8","TM1_P01","U24.3"],
+              ["DEC1_B2","TM1_AMPM","U28.11"]
+            ],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 14,
+                "remaining": 0,
+                "rustMs": 399
+              },
+              {
+                "nets": 12,
+                "remaining": 0,
+                "rustMs": 7058
+              }
+            ],
+            "rustMs": 7457,
+            "elapsedMs": 7539,
+            "nets": 26
+          }
+        ],
+        "status": "withheld"
+      }
+    ],
+    "extend": [
+      {
+        "id": "new-joint",
+        "revision": "e04bb27a740a102d",
+        "cross": ["DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11","DEC1_FSTART_N"],
+        "sites": 13,
+        "fixture": "f143e22f4266f4e8",
+        "local": [
+          {
+            "status": "sample_pass",
+            "total": 64,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 121,
+            "afterAll": 57,
+            "copperMm": 2281.9,
+            "vias": 71,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 26,
+                "remaining": 0,
+                "rustMs": 5597
+              },
+              {
+                "nets": 12,
+                "remaining": 0,
+                "rustMs": 276
+              }
+            ],
+            "rustMs": 5873,
+            "elapsedMs": 5984,
+            "nets": 38
+          },
+          {
+            "status": "sample_pass",
+            "total": 70,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 229,
+            "afterAll": 159,
+            "copperMm": 1356.4,
+            "vias": 62,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 14,
+                "remaining": 0,
+                "rustMs": 446
+              },
+              {
+                "nets": 13,
+                "remaining": 0,
+                "rustMs": 11466
+              }
+            ],
+            "rustMs": 11912,
+            "elapsedMs": 11999,
+            "nets": 27
+          }
+        ],
+        "beforeJoin": {
+          "clean": true,
+          "total": 121,
+          "closed": 115,
+          "remaining": 6,
+          "open": ["DEC1_B10","DEC1_B11","DEC1_B5","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+          "reopened": [],
+          "afterAll": 233,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 133
+        },
+        "joined": {
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "inherited": {
+          "totalTrackSegments": 789,
+          "totalVias": 146,
+          "droppedNets": [],
+          "stamp": "06961148bc7a3548",
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "status": "sample_pass",
+        "extension": {
+          "batches": [
+            {
+              "nets": 28,
+              "budget": false,
+              "rustMs": 18379,
+              "solverOpen": 0,
+              "rawClosed": 158,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": [],
+              "retained": 28,
+              "closed": 158,
+              "segments": 1070,
+              "accepted": true
+            },
+            {
+              "nets": 38,
+              "budget": true,
+              "rustMs": 37162,
+              "solverOpen": 10,
+              "rawClosed": 211,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": ["TM1_DATAEN","TM1_P01","TM1_PAR_OK","TM1_X0","TM1_X4"],
+              "retained": 61,
+              "closed": 203,
+              "segments": 2006,
+              "accepted": true
+            },
+            {
+              "nets": 5,
+              "budget": false,
+              "rustMs": 2439,
+              "solverOpen": 11,
+              "rawClosed": 210,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": ["TM1_DATAEN","TM1_P01","TM1_PAR_OK","TM1_X0","TM1_X4"],
+              "retained": 61,
+              "closed": 203,
+              "segments": 2006,
+              "accepted": true
+            }
+          ],
+          "checkpoints": [
+            {
+              "stamp": "e50eb5631b359783",
+              "closed": 158
+            },
+            {
+              "stamp": "dd3b6cfd10ed5e86",
+              "closed": 203
+            },
+            {
+              "stamp": "dd3b6cfd10ed5e86",
+              "closed": 203
+            }
+          ],
+          "final": {
+            "totalTrackSegments": 2006,
+            "totalVias": 309,
+            "droppedNets": [],
+            "stamp": "dd3b6cfd10ed5e86",
+            "clean": true,
+            "total": 221,
+            "closed": 203,
+            "remaining": 18,
+            "open": ["TM1_DATAEN","TM1_P01","TM1_PAR_OK","TM1_X0","TM1_X4"],
+            "reopened": [],
+            "afterAll": 145,
+            "shorts": 0,
+            "sealed": [],
+            "protectedHits": 0,
+            "warnings": 0,
+            "masks": [],
+            "errors": [],
+            "copperMm": 6595.4,
+            "vias": 309
+          }
+        }
+      }
+    ],
+    "repeat": [
+      {
+        "id": "new-joint",
+        "revision": "e04bb27a740a102d",
+        "cross": ["DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11","DEC1_FSTART_N"],
+        "sites": 13,
+        "fixture": "f143e22f4266f4e8",
+        "local": [
+          {
+            "status": "sample_pass",
+            "total": 64,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 121,
+            "afterAll": 57,
+            "copperMm": 2281.9,
+            "vias": 71,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 26,
+                "remaining": 0,
+                "rustMs": 6262
+              },
+              {
+                "nets": 12,
+                "remaining": 0,
+                "rustMs": 334
+              }
+            ],
+            "rustMs": 6596,
+            "elapsedMs": 6725,
+            "nets": 38
+          },
+          {
+            "status": "sample_pass",
+            "total": 70,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 229,
+            "afterAll": 159,
+            "copperMm": 1356.4,
+            "vias": 62,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 14,
+                "remaining": 0,
+                "rustMs": 516
+              },
+              {
+                "nets": 13,
+                "remaining": 0,
+                "rustMs": 12277
+              }
+            ],
+            "rustMs": 12793,
+            "elapsedMs": 12900,
+            "nets": 27
+          }
+        ],
+        "beforeJoin": {
+          "clean": true,
+          "total": 121,
+          "closed": 115,
+          "remaining": 6,
+          "open": ["DEC1_B10","DEC1_B11","DEC1_B5","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+          "reopened": [],
+          "afterAll": 233,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 133
+        },
+        "joined": {
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "inherited": {
+          "totalTrackSegments": 789,
+          "totalVias": 146,
+          "droppedNets": [],
+          "stamp": "a856136e46ac7d08",
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "status": "sample_pass",
+        "displaced": {
+          "dx": 1,
+          "totalTrackSegments": 789,
+          "totalVias": 146,
+          "droppedNets": [],
+          "stamp": "08cfff81346039ab",
+          "clean": false,
+          "total": 121,
+          "closed": 108,
+          "remaining": 13,
+          "open": ["DEC1_B0","DEC1_B1","DEC1_B10","DEC1_B11","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+          "reopened": [],
+          "afterAll": 240,
+          "shorts": 3,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [
+            ["unknown:U3","DEC1_A13"]
+          ],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "extension": {
+          "priority": [],
+          "batches": [
+            {
+              "nets": 28,
+              "budget": false,
+              "rustMs": 19850,
+              "solverOpen": 0,
+              "rawClosed": 158,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": [],
+              "retained": 28,
+              "closed": 158,
+              "segments": 1070,
+              "accepted": true
+            },
+            {
+              "nets": 38,
+              "budget": true,
+              "rustMs": 37124,
+              "solverOpen": 10,
+              "rawClosed": 211,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": ["TM1_DATAEN","TM1_P01","TM1_PAR_OK","TM1_X0","TM1_X4"],
+              "retained": 61,
+              "closed": 203,
+              "segments": 2009,
+              "accepted": true
+            },
+            {
+              "nets": 5,
+              "budget": false,
+              "rustMs": 3212,
+              "solverOpen": 11,
+              "rawClosed": 210,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": ["TM1_DATAEN","TM1_P01","TM1_PAR_OK","TM1_X0","TM1_X4"],
+              "retained": 61,
+              "closed": 203,
+              "segments": 2009,
+              "accepted": true
+            }
+          ],
+          "checkpoints": [
+            {
+              "stamp": "decfd38657c51818",
+              "closed": 158
+            },
+            {
+              "stamp": "6e695b02f5e756de",
+              "closed": 203
+            },
+            {
+              "stamp": "6e695b02f5e756de",
+              "closed": 203
+            }
+          ],
+          "final": {
+            "totalTrackSegments": 2009,
+            "totalVias": 309,
+            "droppedNets": [],
+            "stamp": "6e695b02f5e756de",
+            "clean": true,
+            "total": 221,
+            "closed": 203,
+            "remaining": 18,
+            "open": ["TM1_DATAEN","TM1_P01","TM1_PAR_OK","TM1_X0","TM1_X4"],
+            "reopened": [],
+            "afterAll": 145,
+            "shorts": 0,
+            "sealed": [],
+            "protectedHits": 0,
+            "warnings": 0,
+            "masks": [],
+            "errors": [],
+            "copperMm": 6595.3,
+            "vias": 309
+          }
+        }
+      }
+    ],
+    "repair": [
+      {
+        "id": "new-joint",
+        "revision": "e04bb27a740a102d",
+        "cross": ["DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11","DEC1_FSTART_N"],
+        "sites": 13,
+        "fixture": "f143e22f4266f4e8",
+        "local": [
+          {
+            "status": "sample_pass",
+            "total": 64,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 121,
+            "afterAll": 57,
+            "copperMm": 2281.9,
+            "vias": 71,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 26,
+                "remaining": 0,
+                "rustMs": 5995
+              },
+              {
+                "nets": 12,
+                "remaining": 0,
+                "rustMs": 316
+              }
+            ],
+            "rustMs": 6311,
+            "elapsedMs": 6419,
+            "nets": 38
+          },
+          {
+            "status": "sample_pass",
+            "total": 70,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 229,
+            "afterAll": 159,
+            "copperMm": 1356.4,
+            "vias": 62,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 14,
+                "remaining": 0,
+                "rustMs": 521
+              },
+              {
+                "nets": 13,
+                "remaining": 0,
+                "rustMs": 12050
+              }
+            ],
+            "rustMs": 12571,
+            "elapsedMs": 12661,
+            "nets": 27
+          }
+        ],
+        "beforeJoin": {
+          "clean": true,
+          "total": 121,
+          "closed": 115,
+          "remaining": 6,
+          "open": ["DEC1_B10","DEC1_B11","DEC1_B5","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+          "reopened": [],
+          "afterAll": 233,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 133
+        },
+        "joined": {
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "inherited": {
+          "totalTrackSegments": 789,
+          "totalVias": 146,
+          "droppedNets": [],
+          "stamp": "06961148bc7a3548",
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "status": "sample_pass",
+        "extension": {
+          "priority": ["TM1_DATAEN","TM1_P01","TM1_PAR_OK","TM1_X0","TM1_X4"],
+          "batches": [
+            {
+              "nets": 28,
+              "budget": false,
+              "rustMs": 17440,
+              "solverOpen": 0,
+              "rawClosed": 158,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": [],
+              "retained": 28,
+              "closed": 158,
+              "segments": 1070,
+              "accepted": true
+            },
+            {
+              "nets": 5,
+              "budget": false,
+              "rustMs": 1868,
+              "solverOpen": 8,
+              "rawClosed": 168,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": ["TM1_DATAEN","TM1_P01","TM1_X4"],
+              "retained": 30,
+              "closed": 160,
+              "segments": 1101,
+              "accepted": true
+            },
+            {
+              "nets": 33,
+              "budget": true,
+              "rustMs": 37121,
+              "solverOpen": 4,
+              "rawClosed": 201,
+              "rawClean": false,
+              "rawSealed": [
+                ["TM1_HRC20","TM1_DATAEN","U38.13"]
+              ],
+              "excluded": ["TM1_G4","TM1_X1"],
+              "retained": 61,
+              "closed": 201,
+              "segments": 1747,
+              "accepted": false
+            },
+            {
+              "nets": 36,
+              "budget": true,
+              "rustMs": 37071,
+              "solverOpen": 12,
+              "rawClosed": 209,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": ["TM1_DATAEN","TM1_G4","TM1_P01","TM1_X1","TM1_X4"],
+              "retained": 61,
+              "closed": 201,
+              "segments": 1783,
+              "accepted": true
+            }
+          ],
+          "checkpoints": [
+            {
+              "stamp": "e50eb5631b359783",
+              "closed": 158
+            },
+            {
+              "stamp": "292ed8ea0268c0c1",
+              "closed": 160
+            },
+            {
+              "stamp": "ff276046c081a086",
+              "closed": 201
+            }
+          ],
+          "final": {
+            "totalTrackSegments": 1783,
+            "totalVias": 295,
+            "droppedNets": [],
+            "stamp": "ff276046c081a086",
+            "clean": true,
+            "total": 221,
+            "closed": 201,
+            "remaining": 20,
+            "open": ["TM1_DATAEN","TM1_G4","TM1_P01","TM1_X1","TM1_X4"],
+            "reopened": [],
+            "afterAll": 147,
+            "shorts": 0,
+            "sealed": [],
+            "protectedHits": 0,
+            "warnings": 0,
+            "masks": [],
+            "errors": [],
+            "copperMm": 6664,
+            "vias": 295
+          }
+        }
+      }
+    ],
+    "early": [
+      {
+        "id": "new-joint",
+        "revision": "e04bb27a740a102d",
+        "cross": ["DEC1_B0","DEC1_B1","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_B10","DEC1_B11","DEC1_FSTART_N"],
+        "sites": 13,
+        "fixture": "f143e22f4266f4e8",
+        "local": [
+          {
+            "status": "sample_pass",
+            "total": 64,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 121,
+            "afterAll": 57,
+            "copperMm": 2281.9,
+            "vias": 71,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 26,
+                "remaining": 0,
+                "rustMs": 7101
+              },
+              {
+                "nets": 12,
+                "remaining": 0,
+                "rustMs": 414
+              }
+            ],
+            "rustMs": 7515,
+            "elapsedMs": 7680,
+            "nets": 38
+          },
+          {
+            "status": "sample_pass",
+            "total": 70,
+            "remaining": 0,
+            "open": [],
+            "solverRemaining": 0,
+            "disagreements": [],
+            "reopened": [],
+            "gridMm": 0.127,
+            "beforeAll": 229,
+            "afterAll": 159,
+            "copperMm": 1356.4,
+            "vias": 62,
+            "budgetStopped": false,
+            "diffOk": true,
+            "shorts": 0,
+            "protectedHits": 0,
+            "sealed": [],
+            "warnings": 0,
+            "validationErrors": [],
+            "stages": [
+              {
+                "nets": 14,
+                "remaining": 0,
+                "rustMs": 727
+              },
+              {
+                "nets": 13,
+                "remaining": 0,
+                "rustMs": 14591
+              }
+            ],
+            "rustMs": 15318,
+            "elapsedMs": 15433,
+            "nets": 27
+          }
+        ],
+        "beforeJoin": {
+          "clean": true,
+          "total": 121,
+          "closed": 115,
+          "remaining": 6,
+          "open": ["DEC1_B10","DEC1_B11","DEC1_B5","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+          "reopened": [],
+          "afterAll": 233,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 133
+        },
+        "joined": {
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "inherited": {
+          "totalTrackSegments": 789,
+          "totalVias": 146,
+          "droppedNets": [],
+          "stamp": "a856136e46ac7d08",
+          "clean": true,
+          "total": 121,
+          "closed": 121,
+          "remaining": 0,
+          "open": [],
+          "reopened": [],
+          "afterAll": 227,
+          "shorts": 0,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "status": "sample_pass",
+        "displaced": {
+          "dx": 1,
+          "totalTrackSegments": 789,
+          "totalVias": 146,
+          "droppedNets": [],
+          "stamp": "08cfff81346039ab",
+          "clean": false,
+          "total": 121,
+          "closed": 108,
+          "remaining": 13,
+          "open": ["DEC1_B0","DEC1_B1","DEC1_B10","DEC1_B11","DEC1_B2","DEC1_B3","DEC1_B4","DEC1_B5","DEC1_B6","DEC1_B7","DEC1_B8","DEC1_B9","DEC1_FSTART_N"],
+          "reopened": [],
+          "afterAll": 240,
+          "shorts": 3,
+          "sealed": [],
+          "protectedHits": 0,
+          "warnings": 0,
+          "masks": [
+            ["unknown:U3","DEC1_A13"]
+          ],
+          "errors": [],
+          "copperMm": 3638.3,
+          "vias": 146
+        },
+        "extension": {
+          "priority": ["TM1_DATAEN","TM1_P01","TM1_PAR_OK","TM1_X0","TM1_X4"],
+          "batches": [
+            {
+              "nets": 5,
+              "budget": false,
+              "rustMs": 1232,
+              "solverOpen": 1,
+              "rawClosed": 138,
+              "rawClean": true,
+              "rawSealed": [],
+              "excluded": ["TM1_P01"],
+              "retained": 4,
+              "closed": 138,
+              "segments": 886,
+              "accepted": true
+            },
+            {
+              "nets": 28,
+              "budget": true,
+              "rustMs": 37101,
+              "solverOpen": 6,
+              "rawClosed": 169,
+              "rawClean": false,
+              "rawSealed": [
+                ["TM1_MINT10","TM1_X3","U36.1"],
+                ["TM1_HRT10","TM1_HRC10","U41.6"]
+              ],
+              "excluded": ["TM1_HHU3","TM1_HRC10","TM1_HRC20","TM1_HRC20N","TM1_HRT10","TM1_MINC20","TM1_MINT10","TM1_MU0"],
+              "retained": 24,
+              "closed": 161,
+              "segments": 1056,
+              "accepted": true
+            },
+            {
+              "nets": 33,
+              "budget": true,
+              "rustMs": 37042,
+              "solverOpen": 5,
+              "rawClosed": 201,
+              "rawClean": false,
+              "rawSealed": [
+                ["TM1_X2","TM1_X1","U41.10"],
+                ["TM1_ARMED","VCC_5V","U42.14"]
+              ],
+              "excluded": ["TM1_ARMED","TM1_G2","TM1_G4","TM1_X1","TM1_X2","TM1_X3"],
+              "retained": 51,
+              "closed": 191,
+              "segments": 1374,
+              "accepted": true
+            },
+            {
+              "nets": 15,
+              "budget": true,
+              "rustMs": 37144,
+              "solverOpen": 14,
+              "rawClosed": 207,
+              "rawClean": false,
+              "rawSealed": [
+                ["TM1_HRC20N","VCC_5V","U42.14"]
+              ],
+              "excluded": ["TM1_G2","TM1_G4","TM1_HHU3","TM1_HRC10","TM1_HRC20","TM1_HRC20N","TM1_HRT10","TM1_MINC20","TM1_MU0","TM1_P01","TM1_X1","TM1_X2","TM1_X3"],
+              "retained": 53,
+              "closed": 194,
+              "segments": 1449,
+              "accepted": true
+            }
+          ],
+          "checkpoints": [
+            {
+              "stamp": "d57e2d49c68efebb",
+              "closed": 138
+            },
+            {
+              "stamp": "0ab550f639979bcc",
+              "closed": 161
+            },
+            {
+              "stamp": "d7adaddf5d0d164d",
+              "closed": 191
+            },
+            {
+              "stamp": "894760c3180f4874",
+              "closed": 194
+            }
+          ],
+          "final": {
+            "totalTrackSegments": 1449,
+            "totalVias": 258,
+            "droppedNets": [],
+            "stamp": "894760c3180f4874",
+            "clean": true,
+            "total": 221,
+            "closed": 194,
+            "remaining": 27,
+            "open": ["TM1_G2","TM1_G4","TM1_HHU3","TM1_HRC10","TM1_HRC20","TM1_HRC20N","TM1_HRT10","TM1_MINC20","TM1_MU0","TM1_P01","TM1_X1","TM1_X2","TM1_X3"],
+            "reopened": [],
+            "afterAll": 154,
+            "shorts": 0,
+            "sealed": [],
+            "protectedHits": 0,
+            "warnings": 0,
+            "masks": [],
+            "errors": [],
+            "copperMm": 6014.9,
+            "vias": 258
+          }
+        }
+      }
+    ]
+  }
+}

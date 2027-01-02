@@ -1758,12 +1758,37 @@ test('P1-R4: Lossless-before-trim guarantees visibility of 29th-char MPN diff, 7
   }
 });
 
+// The host runs every registered listener in order. The harness also listens
+// for these events and must not replace the extension's baseline/offload hooks.
+function mockExtensionEvents() {
+  const listeners = new Map();
+  return {
+    on(event, fn) {
+      const handlers = listeners.get(event) ?? [];
+      handlers.push(fn);
+      listeners.set(event, handlers);
+    },
+    async emit(event, input, ctx) {
+      assert.ok(listeners.has(event), 'no listener registered for ' + event);
+      let result;
+      for (const handler of listeners.get(event)) {
+        const change = await handler(input, ctx);
+        if (change) {
+          result = { ...result, ...change };
+          input = { ...input, ...change };
+        }
+      }
+      return result;
+    },
+  };
+}
+
 test('P1-R5: Async lifecycle epoch prevents in-flight request from old session polluting new session baseline', async () => {
   const registerExt = typeof extMod.default === 'function' ? extMod.default : extMod.default?.default;
-  const hooks = new Map();
+  const hooks = mockExtensionEvents();
   const tools = new Map();
   const mockPi = {
-    on(event, fn) { hooks.set(event, fn); },
+    on: hooks.on,
     registerTool(def) { tools.set(def.name, def); },
     getActiveTools() { return []; },
     setActiveTools() {},
@@ -1802,8 +1827,8 @@ test('P1-R5: Async lifecycle epoch prevents in-flight request from old session p
     });
 
     // 2. While in-flight, host switches to new session B
-    hooks.get('session_before_switch')?.();
-    hooks.get('session_start')?.();
+    await hooks.emit('session_before_switch');
+    await hooks.emit('session_start');
 
     // 3. Old session A response finally arrives (must NOT write into session B's cache)
     resolveOldFetch();
@@ -1841,23 +1866,22 @@ test('P2-R1: YAML 1.2 round-trip preserves whitespace-only multiline strings, C1
   assert.deepEqual(parsed, payload);
 });
 
-test('P2-R2: tool_result still offloads oversized structuredContent when text was compacted-only', () => {
+test('P2-R2: tool_result still offloads oversized structuredContent when text was compacted-only', async () => {
   const cwd = tempWorkspace();
   resetOffloadSequenceForTest();
   const registerExt = typeof extMod.default === 'function' ? extMod.default : extMod.default?.default;
-  const hooks = new Map();
+  const hooks = mockExtensionEvents();
   registerExt({
-    on(event, fn) { hooks.set(event, fn); },
+    on: hooks.on,
     registerTool() {},
     getActiveTools() { return []; },
     setActiveTools() {},
   });
-  const toolResultHook = hooks.get('tool_result');
   try {
     // Pretty JSON > 16KB that compacts to < 16KB (compactedOnly) + distinct oversized structuredContent
     const prettyText = JSON.stringify({ ok: true, items: Array.from({ length: 240 }, (_, i) => ({ a: i })) }, null, 10);
     assert.ok(utf8Bytes(prettyText) > 16384);
-    const scRes = toolResultHook(
+    const scRes = await hooks.emit('tool_result',
       {
         type: 'tool_result',
         toolName: 'mcp__custom__dual',

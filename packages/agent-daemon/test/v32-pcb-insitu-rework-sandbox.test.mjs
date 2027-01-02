@@ -771,7 +771,7 @@ describe('v32: In-Situ PCB Rework Sandbox, SoftKeepout Escape Guards & Joint Rer
       const ripReceipt = await svc.runTool({
         mode: 'tool',
         tool_id: 'route.ripup_nets',
-        params: { nets: ['SIG_2'] },
+        params: { nets: ['SIG_2'], allow_global_regression: true },
         apply: true,
         callerRole: 'pcb_floorplan',
         workspaceDir: ws,
@@ -849,7 +849,7 @@ describe('v32: In-Situ PCB Rework Sandbox, SoftKeepout Escape Guards & Joint Rer
       const stagedRip = await svc.runTool({
         mode: 'tool',
         tool_id: 'route.ripup_nets',
-        params: { nets: ['SIG_2'] },
+        params: { nets: ['SIG_2'], allow_global_regression: true },
         apply: false,
         callerRole: 'pcb_floorplan',
         workspaceDir: ws,

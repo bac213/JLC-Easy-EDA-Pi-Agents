@@ -1,0 +1,1943 @@
+{
+  "schema": 1,
+  "offline_only": true,
+  "official_drc": null,
+  "inheritance": {
+    "clock": [
+      {
+        "legacy": {
+          "filter_ms": 394,
+          "retained": 331,
+          "display": 17,
+          "cross": 34,
+          "promised": "blocked",
+          "dropped": 51,
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        },
+        "auto": {
+          "filter_ms": 322,
+          "retained": 408,
+          "display": 19,
+          "cross": 37,
+          "promised": "verified",
+          "dropped": 0,
+          "budget": {
+            "mode": "single",
+            "requested_segments": 3004,
+            "requested_vias": 533,
+            "batch_limit": 4070,
+            "elapsed_ms": 321,
+            "deferred": [],
+            "batches": [
+              {
+                "segments": 3004,
+                "vias": 533,
+                "nets": 256,
+                "kept_segments": 3003,
+                "elapsed_ms": 321
+              }
+            ]
+          },
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        },
+        "split": {
+          "filter_ms": 242,
+          "retained": 408,
+          "display": 19,
+          "cross": 37,
+          "promised": "verified",
+          "dropped": 0,
+          "budget": {
+            "mode": "batched",
+            "requested_segments": 3004,
+            "requested_vias": 533,
+            "batch_limit": 2400,
+            "elapsed_ms": 242,
+            "deferred": [],
+            "batches": [
+              {
+                "segments": 1716,
+                "vias": 339,
+                "nets": 124,
+                "kept_segments": 1715,
+                "elapsed_ms": 135
+              },
+              {
+                "segments": 1288,
+                "vias": 194,
+                "nets": 132,
+                "kept_segments": 1288,
+                "elapsed_ms": 107
+              }
+            ]
+          },
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        }
+      },
+      {
+        "legacy": {
+          "filter_ms": 151,
+          "retained": 329,
+          "display": 17,
+          "cross": 34,
+          "promised": "blocked",
+          "dropped": 52,
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        },
+        "auto": {
+          "filter_ms": 241,
+          "retained": 404,
+          "display": 19,
+          "cross": 37,
+          "promised": "verified",
+          "dropped": 0,
+          "budget": {
+            "mode": "single",
+            "requested_segments": 2977,
+            "requested_vias": 529,
+            "batch_limit": 4035,
+            "elapsed_ms": 241,
+            "deferred": [],
+            "batches": [
+              {
+                "segments": 2977,
+                "vias": 529,
+                "nets": 255,
+                "kept_segments": 2976,
+                "elapsed_ms": 241
+              }
+            ]
+          },
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        },
+        "split": {
+          "filter_ms": 274,
+          "retained": 404,
+          "display": 19,
+          "cross": 37,
+          "promised": "verified",
+          "dropped": 0,
+          "budget": {
+            "mode": "batched",
+            "requested_segments": 2977,
+            "requested_vias": 529,
+            "batch_limit": 2400,
+            "elapsed_ms": 274,
+            "deferred": [],
+            "batches": [
+              {
+                "segments": 1720,
+                "vias": 339,
+                "nets": 124,
+                "kept_segments": 1719,
+                "elapsed_ms": 129
+              },
+              {
+                "segments": 1257,
+                "vias": 190,
+                "nets": 131,
+                "kept_segments": 1257,
+                "elapsed_ms": 145
+              }
+            ]
+          },
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        }
+      }
+    ],
+    "example": [
+      {
+        "legacy": {
+          "filter_ms": 5,
+          "retained": 39,
+          "display": 0,
+          "cross": 1,
+          "promised": "verified",
+          "dropped": 0,
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        },
+        "auto": {
+          "filter_ms": 2,
+          "retained": 39,
+          "display": 0,
+          "cross": 1,
+          "promised": "verified",
+          "dropped": 0,
+          "budget": {
+            "mode": "single",
+            "requested_segments": 135,
+            "requested_vias": 3,
+            "batch_limit": 2400,
+            "elapsed_ms": 2,
+            "deferred": [],
+            "batches": [
+              {
+                "segments": 135,
+                "vias": 3,
+                "nets": 27,
+                "kept_segments": 135,
+                "elapsed_ms": 2
+              }
+            ]
+          },
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        },
+        "split": {
+          "filter_ms": 2,
+          "retained": 39,
+          "display": 0,
+          "cross": 1,
+          "promised": "verified",
+          "dropped": 0,
+          "budget": {
+            "mode": "batched",
+            "requested_segments": 135,
+            "requested_vias": 3,
+            "batch_limit": 100,
+            "elapsed_ms": 1,
+            "deferred": [],
+            "batches": [
+              {
+                "segments": 93,
+                "vias": 3,
+                "nets": 19,
+                "kept_segments": 93,
+                "elapsed_ms": 1
+              },
+              {
+                "segments": 42,
+                "vias": 0,
+                "nets": 8,
+                "kept_segments": 42,
+                "elapsed_ms": 0
+              }
+            ]
+          },
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        }
+      },
+      {
+        "legacy": {
+          "filter_ms": 2,
+          "retained": 39,
+          "display": 0,
+          "cross": 1,
+          "promised": "verified",
+          "dropped": 0,
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        },
+        "auto": {
+          "filter_ms": 5,
+          "retained": 39,
+          "display": 0,
+          "cross": 1,
+          "promised": "verified",
+          "dropped": 0,
+          "budget": {
+            "mode": "single",
+            "requested_segments": 135,
+            "requested_vias": 3,
+            "batch_limit": 2400,
+            "elapsed_ms": 5,
+            "deferred": [],
+            "batches": [
+              {
+                "segments": 135,
+                "vias": 3,
+                "nets": 27,
+                "kept_segments": 135,
+                "elapsed_ms": 5
+              }
+            ]
+          },
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        },
+        "split": {
+          "filter_ms": 2,
+          "retained": 39,
+          "display": 0,
+          "cross": 1,
+          "promised": "verified",
+          "dropped": 0,
+          "budget": {
+            "mode": "batched",
+            "requested_segments": 135,
+            "requested_vias": 3,
+            "batch_limit": 100,
+            "elapsed_ms": 2,
+            "deferred": [],
+            "batches": [
+              {
+                "segments": 93,
+                "vias": 3,
+                "nets": 19,
+                "kept_segments": 93,
+                "elapsed_ms": 1
+              },
+              {
+                "segments": 42,
+                "vias": 0,
+                "nets": 8,
+                "kept_segments": 42,
+                "elapsed_ms": 1
+              }
+            ]
+          },
+          "shorts": 0,
+          "reopened": 0,
+          "sealed": 0
+        }
+      }
+    ]
+  },
+  "search": [
+    {
+      "round": 0,
+      "board": "555",
+      "snapshot": "91a7f08a2cf3f7ab91bc10b8",
+      "policy": "equal",
+      "elapsed_ms": 497,
+      "search": {
+        "source": "estimated",
+        "limit_ms": 13000,
+        "estimated_ms": 13000,
+        "connections": 39,
+        "crossings": 1,
+        "dense_pads": 11,
+        "layers": 2,
+        "jobs": 7,
+        "feedback_blocks": 0,
+        "elapsed_ms": 380
+      },
+      "attempts": [
+        {
+          "block": "usb",
+          "nets": 2,
+          "allocated": 2599,
+          "elapsed": 73,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "charge",
+          "nets": 6,
+          "allocated": 3231,
+          "elapsed": 49,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "protection",
+          "nets": 5,
+          "allocated": 4292,
+          "elapsed": 49,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "timer",
+          "nets": 1,
+          "allocated": 6414,
+          "elapsed": 11,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "timer",
+          "nets": 3,
+          "allocated": 6403,
+          "elapsed": 47,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "led_ring",
+          "nets": 1,
+          "allocated": 12770,
+          "elapsed": 25,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "led_ring",
+          "nets": 10,
+          "allocated": 12745,
+          "elapsed": 125,
+          "timeout": false,
+          "unresolved": 0
+        }
+      ],
+      "inheritance": {
+        "mode": "single",
+        "requested_segments": 135,
+        "requested_vias": 3,
+        "batch_limit": 2400,
+        "elapsed_ms": 12,
+        "deferred": [],
+        "batches": [
+          {
+            "segments": 135,
+            "vias": 3,
+            "nets": 27,
+            "kept_segments": 135,
+            "elapsed_ms": 12
+          }
+        ]
+      },
+      "failed": 0,
+      "cross": 1,
+      "raw_closed": 39,
+      "retained": 39,
+      "closed_nets": 27,
+      "segments": 135,
+      "display_nets": 0,
+      "partial_inclusive": 39,
+      "board_open": 26,
+      "reopened": 0,
+      "full_status": "blocked",
+      "closed_check": "verified",
+      "safe": true,
+      "shorts": 0,
+      "sealed": 0,
+      "protected_hits": 0,
+      "offline_errors": 0,
+      "vias": 3,
+      "length_mm": 186.8
+    },
+    {
+      "round": 0,
+      "board": "555",
+      "snapshot": "91a7f08a2cf3f7ab91bc10b8",
+      "policy": "weighted",
+      "elapsed_ms": 397,
+      "search": {
+        "source": "estimated",
+        "limit_ms": 13000,
+        "estimated_ms": 13000,
+        "connections": 39,
+        "crossings": 1,
+        "dense_pads": 11,
+        "layers": 2,
+        "jobs": 7,
+        "feedback_blocks": 0,
+        "elapsed_ms": 321
+      },
+      "attempts": [
+        {
+          "block": "usb",
+          "nets": 2,
+          "allocated": 1370,
+          "elapsed": 19,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "charge",
+          "nets": 6,
+          "allocated": 2102,
+          "elapsed": 46,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "protection",
+          "nets": 5,
+          "allocated": 2650,
+          "elapsed": 44,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "timer",
+          "nets": 1,
+          "allocated": 2255,
+          "elapsed": 12,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "timer",
+          "nets": 3,
+          "allocated": 3475,
+          "elapsed": 45,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "led_ring",
+          "nets": 1,
+          "allocated": 3485,
+          "elapsed": 22,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "led_ring",
+          "nets": 10,
+          "allocated": 12811,
+          "elapsed": 132,
+          "timeout": false,
+          "unresolved": 0
+        }
+      ],
+      "inheritance": {
+        "mode": "single",
+        "requested_segments": 135,
+        "requested_vias": 3,
+        "batch_limit": 2400,
+        "elapsed_ms": 5,
+        "deferred": [],
+        "batches": [
+          {
+            "segments": 135,
+            "vias": 3,
+            "nets": 27,
+            "kept_segments": 135,
+            "elapsed_ms": 5
+          }
+        ]
+      },
+      "failed": 0,
+      "cross": 1,
+      "raw_closed": 39,
+      "retained": 39,
+      "closed_nets": 27,
+      "segments": 135,
+      "display_nets": 0,
+      "partial_inclusive": 39,
+      "board_open": 26,
+      "reopened": 0,
+      "full_status": "blocked",
+      "closed_check": "verified",
+      "safe": true,
+      "shorts": 0,
+      "sealed": 0,
+      "protected_hits": 0,
+      "offline_errors": 0,
+      "vias": 3,
+      "length_mm": 186.8
+    },
+    {
+      "round": 0,
+      "board": "radio-clock",
+      "snapshot": "83988cbe631f334b437be958",
+      "policy": "equal",
+      "elapsed_ms": 93486,
+      "repair": {
+        "requested": [
+          "DEC1_B10",
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "elapsed_ms": 3391,
+        "rejected": [],
+        "accepted": true,
+        "cross": 37,
+        "raw_closed": 403,
+        "retained": 403,
+        "closed_nets": 252,
+        "segments": 3087,
+        "display_nets": 19,
+        "partial_inclusive": 403,
+        "board_open": 320,
+        "reopened": 0,
+        "full_status": "blocked",
+        "closed_check": "verified",
+        "safe": true,
+        "shorts": 0,
+        "sealed": 0,
+        "protected_hits": 0,
+        "offline_errors": 0,
+        "vias": 541,
+        "length_mm": 11695.6
+      },
+      "search": {
+        "source": "estimated",
+        "limit_ms": 90000,
+        "estimated_ms": 90000,
+        "connections": 501,
+        "crossings": 37,
+        "dense_pads": 199,
+        "layers": 3,
+        "jobs": 8,
+        "feedback_blocks": 0,
+        "elapsed_ms": 84148
+      },
+      "attempts": [
+        {
+          "block": "T1-usb",
+          "nets": 1,
+          "allocated": 22500,
+          "elapsed": 70,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T1-usb",
+          "nets": 6,
+          "allocated": 22430,
+          "elapsed": 580,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3-decoder",
+          "nets": 17,
+          "allocated": 29783,
+          "elapsed": 1275,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3-decoder",
+          "nets": 27,
+          "allocated": 28508,
+          "elapsed": 23438,
+          "timeout": true,
+          "unresolved": 9
+        },
+        {
+          "block": "T3b-decoder2",
+          "nets": 36,
+          "allocated": 32318,
+          "elapsed": 6281,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3b-decoder2",
+          "nets": 107,
+          "allocated": 26036,
+          "elapsed": 21658,
+          "timeout": true,
+          "unresolved": 25
+        },
+        {
+          "block": "T4-time-display",
+          "nets": 20,
+          "allocated": 36695,
+          "elapsed": 2026,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T4-time-display",
+          "nets": 147,
+          "allocated": 34668,
+          "elapsed": 28815,
+          "timeout": true,
+          "unresolved": 28
+        }
+      ],
+      "inheritance": {
+        "mode": "single",
+        "requested_segments": 2938,
+        "requested_vias": 521,
+        "batch_limit": 3980,
+        "elapsed_ms": 543,
+        "deferred": [],
+        "batches": [
+          {
+            "segments": 2938,
+            "vias": 521,
+            "nets": 249,
+            "kept_segments": 2937,
+            "elapsed_ms": 542
+          }
+        ]
+      },
+      "failed": 75,
+      "cross": 34,
+      "raw_closed": 392,
+      "retained": 392,
+      "closed_nets": 249,
+      "segments": 2938,
+      "display_nets": 17,
+      "partial_inclusive": 392,
+      "board_open": 331,
+      "reopened": 0,
+      "full_status": "blocked",
+      "closed_check": "verified",
+      "safe": true,
+      "shorts": 0,
+      "sealed": 0,
+      "protected_hits": 0,
+      "offline_errors": 0,
+      "vias": 521,
+      "length_mm": 11104.8
+    },
+    {
+      "round": 0,
+      "board": "radio-clock",
+      "snapshot": "83988cbe631f334b437be958",
+      "policy": "weighted",
+      "elapsed_ms": 87870,
+      "repair": {
+        "requested": [
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "elapsed_ms": 2250,
+        "rejected": [],
+        "accepted": true,
+        "cross": 37,
+        "raw_closed": 409,
+        "retained": 409,
+        "closed_nets": 254,
+        "segments": 3123,
+        "display_nets": 19,
+        "partial_inclusive": 409,
+        "board_open": 314,
+        "reopened": 0,
+        "full_status": "blocked",
+        "closed_check": "verified",
+        "safe": true,
+        "shorts": 0,
+        "sealed": 0,
+        "protected_hits": 0,
+        "offline_errors": 0,
+        "vias": 547,
+        "length_mm": 11831.6
+      },
+      "search": {
+        "source": "estimated",
+        "limit_ms": 90000,
+        "estimated_ms": 90000,
+        "connections": 501,
+        "crossings": 37,
+        "dense_pads": 199,
+        "layers": 3,
+        "jobs": 8,
+        "feedback_blocks": 0,
+        "elapsed_ms": 81539
+      },
+      "attempts": [
+        {
+          "block": "T1-usb",
+          "nets": 1,
+          "allocated": 1573,
+          "elapsed": 83,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T1-usb",
+          "nets": 6,
+          "allocated": 2785,
+          "elapsed": 676,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3-decoder",
+          "nets": 17,
+          "allocated": 7136,
+          "elapsed": 1504,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3-decoder",
+          "nets": 27,
+          "allocated": 8516,
+          "elapsed": 7067,
+          "timeout": true,
+          "unresolved": 9
+        },
+        {
+          "block": "T3b-decoder2",
+          "nets": 36,
+          "allocated": 20871,
+          "elapsed": 6339,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3b-decoder2",
+          "nets": 107,
+          "allocated": 27464,
+          "elapsed": 22802,
+          "timeout": true,
+          "unresolved": 25
+        },
+        {
+          "block": "T4-time-display",
+          "nets": 20,
+          "allocated": 12422,
+          "elapsed": 1988,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T4-time-display",
+          "nets": 147,
+          "allocated": 49536,
+          "elapsed": 41074,
+          "timeout": true,
+          "unresolved": 28
+        }
+      ],
+      "inheritance": {
+        "mode": "single",
+        "requested_segments": 3028,
+        "requested_vias": 537,
+        "batch_limit": 4102,
+        "elapsed_ms": 563,
+        "deferred": [],
+        "batches": [
+          {
+            "segments": 3028,
+            "vias": 537,
+            "nets": 252,
+            "kept_segments": 3027,
+            "elapsed_ms": 563
+          }
+        ]
+      },
+      "failed": 72,
+      "cross": 35,
+      "raw_closed": 407,
+      "retained": 407,
+      "closed_nets": 252,
+      "segments": 3028,
+      "display_nets": 17,
+      "partial_inclusive": 407,
+      "board_open": 316,
+      "reopened": 0,
+      "full_status": "blocked",
+      "closed_check": "verified",
+      "safe": true,
+      "shorts": 0,
+      "sealed": 0,
+      "protected_hits": 0,
+      "offline_errors": 0,
+      "vias": 537,
+      "length_mm": 11512.4
+    },
+    {
+      "round": 1,
+      "board": "555",
+      "snapshot": "91a7f08a2cf3f7ab91bc10b8",
+      "policy": "weighted",
+      "elapsed_ms": 507,
+      "search": {
+        "source": "estimated",
+        "limit_ms": 13000,
+        "estimated_ms": 13000,
+        "connections": 39,
+        "crossings": 1,
+        "dense_pads": 11,
+        "layers": 2,
+        "jobs": 7,
+        "feedback_blocks": 0,
+        "elapsed_ms": 377
+      },
+      "attempts": [
+        {
+          "block": "usb",
+          "nets": 2,
+          "allocated": 1369,
+          "elapsed": 62,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "charge",
+          "nets": 6,
+          "allocated": 2094,
+          "elapsed": 46,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "protection",
+          "nets": 5,
+          "allocated": 2640,
+          "elapsed": 47,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "timer",
+          "nets": 1,
+          "allocated": 2247,
+          "elapsed": 11,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "timer",
+          "nets": 3,
+          "allocated": 3463,
+          "elapsed": 46,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "led_ring",
+          "nets": 1,
+          "allocated": 3473,
+          "elapsed": 26,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "led_ring",
+          "nets": 10,
+          "allocated": 12759,
+          "elapsed": 136,
+          "timeout": false,
+          "unresolved": 0
+        }
+      ],
+      "inheritance": {
+        "mode": "single",
+        "requested_segments": 135,
+        "requested_vias": 3,
+        "batch_limit": 2400,
+        "elapsed_ms": 14,
+        "deferred": [],
+        "batches": [
+          {
+            "segments": 135,
+            "vias": 3,
+            "nets": 27,
+            "kept_segments": 135,
+            "elapsed_ms": 14
+          }
+        ]
+      },
+      "failed": 0,
+      "cross": 1,
+      "raw_closed": 39,
+      "retained": 39,
+      "closed_nets": 27,
+      "segments": 135,
+      "display_nets": 0,
+      "partial_inclusive": 39,
+      "board_open": 26,
+      "reopened": 0,
+      "full_status": "blocked",
+      "closed_check": "verified",
+      "safe": true,
+      "shorts": 0,
+      "sealed": 0,
+      "protected_hits": 0,
+      "offline_errors": 0,
+      "vias": 3,
+      "length_mm": 186.8
+    },
+    {
+      "round": 1,
+      "board": "555",
+      "snapshot": "91a7f08a2cf3f7ab91bc10b8",
+      "policy": "equal",
+      "elapsed_ms": 430,
+      "search": {
+        "source": "estimated",
+        "limit_ms": 13000,
+        "estimated_ms": 13000,
+        "connections": 39,
+        "crossings": 1,
+        "dense_pads": 11,
+        "layers": 2,
+        "jobs": 7,
+        "feedback_blocks": 0,
+        "elapsed_ms": 350
+      },
+      "attempts": [
+        {
+          "block": "usb",
+          "nets": 2,
+          "allocated": 2600,
+          "elapsed": 19,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "charge",
+          "nets": 6,
+          "allocated": 3245,
+          "elapsed": 48,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "protection",
+          "nets": 5,
+          "allocated": 4311,
+          "elapsed": 49,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "timer",
+          "nets": 1,
+          "allocated": 6442,
+          "elapsed": 12,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "timer",
+          "nets": 3,
+          "allocated": 6430,
+          "elapsed": 51,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "led_ring",
+          "nets": 1,
+          "allocated": 12821,
+          "elapsed": 25,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "led_ring",
+          "nets": 10,
+          "allocated": 12796,
+          "elapsed": 146,
+          "timeout": false,
+          "unresolved": 0
+        }
+      ],
+      "inheritance": {
+        "mode": "single",
+        "requested_segments": 135,
+        "requested_vias": 3,
+        "batch_limit": 2400,
+        "elapsed_ms": 6,
+        "deferred": [],
+        "batches": [
+          {
+            "segments": 135,
+            "vias": 3,
+            "nets": 27,
+            "kept_segments": 135,
+            "elapsed_ms": 6
+          }
+        ]
+      },
+      "failed": 0,
+      "cross": 1,
+      "raw_closed": 39,
+      "retained": 39,
+      "closed_nets": 27,
+      "segments": 135,
+      "display_nets": 0,
+      "partial_inclusive": 39,
+      "board_open": 26,
+      "reopened": 0,
+      "full_status": "blocked",
+      "closed_check": "verified",
+      "safe": true,
+      "shorts": 0,
+      "sealed": 0,
+      "protected_hits": 0,
+      "offline_errors": 0,
+      "vias": 3,
+      "length_mm": 186.8
+    },
+    {
+      "round": 1,
+      "board": "radio-clock",
+      "snapshot": "83988cbe631f334b437be958",
+      "policy": "weighted",
+      "elapsed_ms": 87879,
+      "repair": {
+        "requested": [
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "elapsed_ms": 2319,
+        "rejected": [],
+        "accepted": true,
+        "cross": 37,
+        "raw_closed": 409,
+        "retained": 409,
+        "closed_nets": 254,
+        "segments": 3123,
+        "display_nets": 19,
+        "partial_inclusive": 409,
+        "board_open": 314,
+        "reopened": 0,
+        "full_status": "blocked",
+        "closed_check": "verified",
+        "safe": true,
+        "shorts": 0,
+        "sealed": 0,
+        "protected_hits": 0,
+        "offline_errors": 0,
+        "vias": 547,
+        "length_mm": 11831.6
+      },
+      "search": {
+        "source": "estimated",
+        "limit_ms": 90000,
+        "estimated_ms": 90000,
+        "connections": 501,
+        "crossings": 37,
+        "dense_pads": 199,
+        "layers": 3,
+        "jobs": 8,
+        "feedback_blocks": 0,
+        "elapsed_ms": 81419
+      },
+      "attempts": [
+        {
+          "block": "T1-usb",
+          "nets": 1,
+          "allocated": 1573,
+          "elapsed": 78,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T1-usb",
+          "nets": 6,
+          "allocated": 2785,
+          "elapsed": 597,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3-decoder",
+          "nets": 17,
+          "allocated": 7142,
+          "elapsed": 1298,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3-decoder",
+          "nets": 27,
+          "allocated": 8543,
+          "elapsed": 7132,
+          "timeout": true,
+          "unresolved": 9
+        },
+        {
+          "block": "T3b-decoder2",
+          "nets": 36,
+          "allocated": 20930,
+          "elapsed": 6091,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3b-decoder2",
+          "nets": 107,
+          "allocated": 27640,
+          "elapsed": 23017,
+          "timeout": true,
+          "unresolved": 25
+        },
+        {
+          "block": "T4-time-display",
+          "nets": 20,
+          "allocated": 12482,
+          "elapsed": 2019,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T4-time-display",
+          "nets": 147,
+          "allocated": 49765,
+          "elapsed": 41183,
+          "timeout": true,
+          "unresolved": 28
+        }
+      ],
+      "inheritance": {
+        "mode": "single",
+        "requested_segments": 3028,
+        "requested_vias": 537,
+        "batch_limit": 4102,
+        "elapsed_ms": 574,
+        "deferred": [],
+        "batches": [
+          {
+            "segments": 3028,
+            "vias": 537,
+            "nets": 252,
+            "kept_segments": 3027,
+            "elapsed_ms": 574
+          }
+        ]
+      },
+      "failed": 72,
+      "cross": 35,
+      "raw_closed": 407,
+      "retained": 407,
+      "closed_nets": 252,
+      "segments": 3028,
+      "display_nets": 17,
+      "partial_inclusive": 407,
+      "board_open": 316,
+      "reopened": 0,
+      "full_status": "blocked",
+      "closed_check": "verified",
+      "safe": true,
+      "shorts": 0,
+      "sealed": 0,
+      "protected_hits": 0,
+      "offline_errors": 0,
+      "vias": 537,
+      "length_mm": 11512.4
+    },
+    {
+      "round": 1,
+      "board": "radio-clock",
+      "snapshot": "83988cbe631f334b437be958",
+      "policy": "equal",
+      "elapsed_ms": 93663,
+      "repair": {
+        "requested": [
+          "DEC1_B10",
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "elapsed_ms": 3758,
+        "rejected": [],
+        "accepted": true,
+        "cross": 37,
+        "raw_closed": 403,
+        "retained": 403,
+        "closed_nets": 252,
+        "segments": 3088,
+        "display_nets": 19,
+        "partial_inclusive": 403,
+        "board_open": 320,
+        "reopened": 0,
+        "full_status": "blocked",
+        "closed_check": "verified",
+        "safe": true,
+        "shorts": 0,
+        "sealed": 0,
+        "protected_hits": 0,
+        "offline_errors": 0,
+        "vias": 541,
+        "length_mm": 11695.2
+      },
+      "search": {
+        "source": "estimated",
+        "limit_ms": 90000,
+        "estimated_ms": 90000,
+        "connections": 501,
+        "crossings": 37,
+        "dense_pads": 199,
+        "layers": 3,
+        "jobs": 8,
+        "feedback_blocks": 0,
+        "elapsed_ms": 84277
+      },
+      "attempts": [
+        {
+          "block": "T1-usb",
+          "nets": 1,
+          "allocated": 22500,
+          "elapsed": 70,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T1-usb",
+          "nets": 6,
+          "allocated": 22430,
+          "elapsed": 596,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3-decoder",
+          "nets": 17,
+          "allocated": 29778,
+          "elapsed": 1328,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3-decoder",
+          "nets": 27,
+          "allocated": 28450,
+          "elapsed": 23649,
+          "timeout": true,
+          "unresolved": 9
+        },
+        {
+          "block": "T3b-decoder2",
+          "nets": 36,
+          "allocated": 32178,
+          "elapsed": 6069,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T3b-decoder2",
+          "nets": 107,
+          "allocated": 26108,
+          "elapsed": 21914,
+          "timeout": true,
+          "unresolved": 25
+        },
+        {
+          "block": "T4-time-display",
+          "nets": 20,
+          "allocated": 36371,
+          "elapsed": 2353,
+          "timeout": false,
+          "unresolved": 0
+        },
+        {
+          "block": "T4-time-display",
+          "nets": 147,
+          "allocated": 34018,
+          "elapsed": 28294,
+          "timeout": true,
+          "unresolved": 28
+        }
+      ],
+      "inheritance": {
+        "mode": "single",
+        "requested_segments": 2939,
+        "requested_vias": 521,
+        "batch_limit": 3981,
+        "elapsed_ms": 601,
+        "deferred": [],
+        "batches": [
+          {
+            "segments": 2939,
+            "vias": 521,
+            "nets": 249,
+            "kept_segments": 2938,
+            "elapsed_ms": 600
+          }
+        ]
+      },
+      "failed": 75,
+      "cross": 34,
+      "raw_closed": 392,
+      "retained": 392,
+      "closed_nets": 249,
+      "segments": 2939,
+      "display_nets": 17,
+      "partial_inclusive": 392,
+      "board_open": 331,
+      "reopened": 0,
+      "full_status": "blocked",
+      "closed_check": "verified",
+      "safe": true,
+      "shorts": 0,
+      "sealed": 0,
+      "protected_hits": 0,
+      "offline_errors": 0,
+      "vias": 521,
+      "length_mm": 11104.4
+    }
+  ],
+  "power": {
+    "snapshot": "83988cbe631f334b437be958",
+    "offline": true,
+    "power_demand": 162,
+    "ground_demand": 233,
+    "decoupling": {
+      "count": 31,
+      "needs_review": [
+        {
+          "ref": "C1",
+          "ic": "J1",
+          "supply": true,
+          "returns": true,
+          "together": true,
+          "candidates": [
+            "J1.A9",
+            "J1.B9"
+          ]
+        },
+        {
+          "ref": "C2",
+          "ic": "J1",
+          "supply": true,
+          "returns": true,
+          "together": true,
+          "candidates": [
+            "J1.A9",
+            "J1.B9"
+          ]
+        },
+        {
+          "ref": "C30",
+          "ic": "U12",
+          "supply": true,
+          "returns": true,
+          "together": true,
+          "candidates": [
+            "U12.1",
+            "U12.10",
+            "U12.13",
+            "U12.14",
+            "U12.4"
+          ]
+        },
+        {
+          "ref": "C31",
+          "ic": "U15",
+          "supply": true,
+          "returns": true,
+          "together": true,
+          "candidates": [
+            "U15.1",
+            "U15.10",
+            "U15.13",
+            "U15.14",
+            "U15.4"
+          ]
+        },
+        {
+          "ref": "C34",
+          "ic": "U31",
+          "supply": false,
+          "returns": true,
+          "together": true,
+          "target": "U31.16",
+          "candidates": [
+            "U31.16"
+          ]
+        },
+        {
+          "ref": "C37",
+          "ic": "U33",
+          "supply": true,
+          "returns": true,
+          "together": true,
+          "candidates": [
+            "U33.1",
+            "U33.10",
+            "U33.13",
+            "U33.14",
+            "U33.4"
+          ]
+        },
+        {
+          "ref": "C40",
+          "ic": "U43",
+          "supply": true,
+          "returns": true,
+          "together": true,
+          "candidates": [
+            "U43.13",
+            "U43.14"
+          ]
+        },
+        {
+          "ref": "C51",
+          "ic": "U55",
+          "supply": true,
+          "returns": true,
+          "together": true,
+          "candidates": [
+            "U55.16",
+            "U55.3"
+          ]
+        }
+      ]
+    },
+    "layers": [
+      1,
+      2,
+      16
+    ],
+    "trees": [
+      {
+        "net": "VBUS_5V",
+        "width_mm": 0.5,
+        "root": "T1-usb",
+        "sources": [
+          "J1.A9",
+          "J1.B9"
+        ],
+        "pads": 8,
+        "loads": {
+          "T1-usb": 8
+        },
+        "star": [],
+        "shared": []
+      },
+      {
+        "net": "VCC_5V",
+        "width_mm": 0.5,
+        "root": "T1-usb",
+        "sources": [
+          "FB1.2"
+        ],
+        "pads": 104,
+        "loads": {
+          "T3-decoder": 52,
+          "T3b-decoder2": 46,
+          "T1-usb": 5,
+          "T2-rx": 1
+        },
+        "star": [
+          {
+            "net": "VCC_5V",
+            "from": "T1-usb",
+            "to": "T2-rx"
+          },
+          {
+            "net": "VCC_5V",
+            "from": "T1-usb",
+            "to": "T3-decoder"
+          },
+          {
+            "net": "VCC_5V",
+            "from": "T1-usb",
+            "to": "T3b-decoder2"
+          }
+        ],
+        "shared": [
+          {
+            "net": "VCC_5V",
+            "from": "T1-usb",
+            "to": "T2-rx"
+          },
+          {
+            "net": "VCC_5V",
+            "from": "T1-usb",
+            "to": "T3-decoder"
+          },
+          {
+            "net": "VCC_5V",
+            "from": "T3-decoder",
+            "to": "T3b-decoder2"
+          }
+        ]
+      },
+      {
+        "net": "$1N89",
+        "width_mm": 0.4,
+        "root": "T1-batt",
+        "sources": [
+          "BT3.2"
+        ],
+        "pads": 2,
+        "loads": {
+          "T1-batt": 2
+        },
+        "star": [],
+        "shared": []
+      },
+      {
+        "net": "$1N90",
+        "width_mm": 0.4,
+        "root": "T1-batt",
+        "sources": [
+          "BT2.2"
+        ],
+        "pads": 2,
+        "loads": {
+          "T1-batt": 2
+        },
+        "star": [],
+        "shared": []
+      },
+      {
+        "net": "VBAT_BK",
+        "width_mm": 0.4,
+        "root": "T1-batt",
+        "sources": [
+          "BT1.2"
+        ],
+        "pads": 2,
+        "loads": {
+          "T1-batt": 1,
+          "T1-usb": 1
+        },
+        "star": [
+          {
+            "net": "VBAT_BK",
+            "from": "T1-batt",
+            "to": "T1-usb"
+          }
+        ],
+        "shared": [
+          {
+            "net": "VBAT_BK",
+            "from": "T1-batt",
+            "to": "T1-usb"
+          }
+        ]
+      },
+      {
+        "net": "VCC_RTC",
+        "width_mm": 0.5,
+        "root": "T1-usb",
+        "sources": [
+          "D1.1",
+          "D2.1"
+        ],
+        "pads": 42,
+        "loads": {
+          "T4-time-display": 37,
+          "T1-usb": 5
+        },
+        "star": [
+          {
+            "net": "VCC_RTC",
+            "from": "T1-usb",
+            "to": "T4-time-display"
+          }
+        ],
+        "shared": [
+          {
+            "net": "VCC_RTC",
+            "from": "T1-usb",
+            "to": "T4-time-display"
+          }
+        ]
+      },
+      {
+        "net": "RF1_VDD",
+        "width_mm": 0.3,
+        "root": "T2-rx",
+        "sources": [
+          "R23.2"
+        ],
+        "pads": 9,
+        "loads": {
+          "T2-rx": 9
+        },
+        "star": [],
+        "shared": []
+      }
+    ],
+    "before": [
+      {
+        "id": "T1-batt",
+        "signal_count": 0,
+        "power": [
+          "VBAT_BK"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 1,
+        "signal_only_mm": 0,
+        "span_mm": 0.7
+      },
+      {
+        "id": "T1-usb",
+        "signal_count": 1,
+        "power": [
+          "VCC_5V",
+          "VCC_5V",
+          "VCC_5V",
+          "VBAT_BK",
+          "VCC_RTC"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 19,
+        "signal_only_mm": 0.45,
+        "span_mm": 1.45
+      },
+      {
+        "id": "T2-rx",
+        "signal_count": 0,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [
+          "RF1_SIG"
+        ],
+        "ground_pads": 24,
+        "signal_only_mm": 0,
+        "span_mm": 0.8
+      },
+      {
+        "id": "T3-decoder",
+        "signal_count": 30,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [
+          "RF1_SIG"
+        ],
+        "ground_pads": 41,
+        "signal_only_mm": 3.15,
+        "span_mm": 3.45
+      },
+      {
+        "id": "T3b-decoder2",
+        "signal_count": 49,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 75,
+        "signal_only_mm": 5.25,
+        "span_mm": 5.3
+      },
+      {
+        "id": "T4-time-display",
+        "signal_count": 20,
+        "power": [
+          "VCC_RTC"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 74,
+        "signal_only_mm": 2.25,
+        "span_mm": 2.55
+      }
+    ],
+    "star": [
+      {
+        "id": "T1-batt",
+        "signal_count": 0,
+        "power": [
+          "VBAT_BK"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 1,
+        "signal_only_mm": 0,
+        "span_mm": 0.7
+      },
+      {
+        "id": "T1-usb",
+        "signal_count": 1,
+        "power": [
+          "VCC_5V",
+          "VCC_5V",
+          "VCC_5V",
+          "VBAT_BK",
+          "VCC_RTC"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 19,
+        "signal_only_mm": 0.45,
+        "span_mm": 1.45
+      },
+      {
+        "id": "T2-rx",
+        "signal_count": 0,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [
+          "RF1_SIG"
+        ],
+        "ground_pads": 24,
+        "signal_only_mm": 0,
+        "span_mm": 0.8
+      },
+      {
+        "id": "T3-decoder",
+        "signal_count": 17,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [
+          "RF1_SIG"
+        ],
+        "ground_pads": 33,
+        "signal_only_mm": 1.95,
+        "span_mm": 2.25
+      },
+      {
+        "id": "T3b-decoder2",
+        "signal_count": 36,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 83,
+        "signal_only_mm": 3.75,
+        "span_mm": 4.05
+      },
+      {
+        "id": "T4-time-display",
+        "signal_count": 20,
+        "power": [
+          "VCC_RTC"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 74,
+        "signal_only_mm": 2.25,
+        "span_mm": 2.55
+      }
+    ],
+    "shared": [
+      {
+        "id": "T1-batt",
+        "signal_count": 0,
+        "power": [
+          "VBAT_BK"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 1,
+        "signal_only_mm": 0,
+        "span_mm": 0.7
+      },
+      {
+        "id": "T1-usb",
+        "signal_count": 1,
+        "power": [
+          "VCC_5V",
+          "VCC_5V",
+          "VBAT_BK",
+          "VCC_RTC"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 19,
+        "signal_only_mm": 0.45,
+        "span_mm": 1.35
+      },
+      {
+        "id": "T2-rx",
+        "signal_count": 0,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [
+          "RF1_SIG"
+        ],
+        "ground_pads": 24,
+        "signal_only_mm": 0,
+        "span_mm": 0.8
+      },
+      {
+        "id": "T3-decoder",
+        "signal_count": 17,
+        "power": [
+          "VCC_5V",
+          "VCC_5V"
+        ],
+        "protected_crossings": [
+          "RF1_SIG"
+        ],
+        "ground_pads": 33,
+        "signal_only_mm": 1.95,
+        "span_mm": 2.3
+      },
+      {
+        "id": "T3b-decoder2",
+        "signal_count": 36,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 83,
+        "signal_only_mm": 3.75,
+        "span_mm": 4.05
+      },
+      {
+        "id": "T4-time-display",
+        "signal_count": 20,
+        "power": [
+          "VCC_RTC"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 74,
+        "signal_only_mm": 2.25,
+        "span_mm": 2.55
+      }
+    ],
+    "guard_scenario": [
+      {
+        "id": "T1-batt",
+        "signal_count": 0,
+        "power": [
+          "VBAT_BK"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 1,
+        "signal_only_mm": 0.6,
+        "span_mm": 1.3
+      },
+      {
+        "id": "T1-usb",
+        "signal_count": 1,
+        "power": [
+          "VCC_5V",
+          "VCC_5V",
+          "VBAT_BK",
+          "VCC_RTC"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 19,
+        "signal_only_mm": 1.05,
+        "span_mm": 1.95
+      },
+      {
+        "id": "T2-rx",
+        "signal_count": 0,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [
+          "RF1_SIG"
+        ],
+        "ground_pads": 24,
+        "signal_only_mm": 0.6,
+        "span_mm": 1.4
+      },
+      {
+        "id": "T3-decoder",
+        "signal_count": 17,
+        "power": [
+          "VCC_5V",
+          "VCC_5V"
+        ],
+        "protected_crossings": [
+          "RF1_SIG"
+        ],
+        "ground_pads": 33,
+        "signal_only_mm": 2.55,
+        "span_mm": 2.9
+      },
+      {
+        "id": "T3b-decoder2",
+        "signal_count": 36,
+        "power": [
+          "VCC_5V"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 83,
+        "signal_only_mm": 4.35,
+        "span_mm": 4.65
+      },
+      {
+        "id": "T4-time-display",
+        "signal_count": 20,
+        "power": [
+          "VCC_RTC"
+        ],
+        "protected_crossings": [],
+        "ground_pads": 74,
+        "signal_only_mm": 2.85,
+        "span_mm": 3.15
+      }
+    ]
+  }
+}

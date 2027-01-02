@@ -1,0 +1,2828 @@
+{
+  "schema": 1,
+  "offline_only": true,
+  "official_drc": null,
+  "time_to_signoff_ms": null,
+  "clock": {
+    "board": {
+      "board": "radio-clock",
+      "pcb_only": [
+        "$2N114"
+      ],
+      "transfer": [
+        "U10",
+        "C28",
+        "U11",
+        "C29"
+      ],
+      "cut_signals": [
+        30,
+        17
+      ],
+      "original_open": 8,
+      "snapshot": "83988cbe631f334b437be958",
+      "parts": 207,
+      "pads": 1423,
+      "holes": 4,
+      "board_vertices": 36,
+      "static_obstacles": 4,
+      "stack": [
+        1,
+        2,
+        15,
+        16
+      ],
+      "layers": [
+        1,
+        2,
+        16
+      ],
+      "tracks_removed": 6495,
+      "vias_removed": 1194,
+      "pours_removed": 1,
+      "non_ground": 723,
+      "demand": {
+        "power": 162,
+        "signal": 501,
+        "ground": 233,
+        "rf": 45,
+        "clock": 14,
+        "pcb_only": 1
+      },
+      "signal_nets": 324,
+      "signal_demand": 501,
+      "alias_count": 48
+    },
+    "budget": 90000,
+    "rounds": 2,
+    "cpu": "Intel(R) Core(TM) i5-14600KF",
+    "node": "v22.23.0",
+    "runs": [
+      {
+        "legacy": {
+          "solve_ms": 67570,
+          "trials": [
+            {
+              "block": "T1-batt",
+              "ms": 2,
+              "status": "empty"
+            },
+            {
+              "block": "T1-usb",
+              "ms": 124,
+              "status": "ok",
+              "attempted": 12,
+              "unresolved": 0
+            },
+            {
+              "block": "T2-rx",
+              "ms": 1,
+              "status": "empty"
+            },
+            {
+              "block": "T3-decoder",
+              "ms": 12380,
+              "status": "ok",
+              "attempted": 76,
+              "unresolved": 1
+            },
+            {
+              "block": "T3b-decoder2",
+              "ms": 19853,
+              "status": "ok",
+              "attempted": 176,
+              "unresolved": 9
+            },
+            {
+              "block": "T4-time-display",
+              "ms": 35192,
+              "status": "ok",
+              "attempted": 187,
+              "unresolved": 12
+            }
+          ],
+          "standard": {
+            "raw_closed": 317,
+            "retained": 0,
+            "display_nets": 0,
+            "board_open": 358,
+            "closed_nets": 224,
+            "segments": 2400,
+            "vias": 378,
+            "length_mm": 7667,
+            "partial_inclusive": 365,
+            "safe": false,
+            "sealed": 9,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "blocked",
+            "dropped": 35,
+            "preview_ms": 68170,
+            "checked_ms": 70103,
+            "elapsed_ms": 73698,
+            "reduced": {
+              "raw_closed": 297,
+              "retained": 297,
+              "display_nets": 0,
+              "board_open": 426,
+              "closed_nets": 212,
+              "segments": 1876,
+              "vias": 289,
+              "length_mm": 5892.3,
+              "partial_inclusive": 297,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 3,
+              "removed": 28,
+              "closed_lost": 12
+            }
+          },
+          "extended": {
+            "raw_closed": 363,
+            "retained": 0,
+            "display_nets": 0,
+            "board_open": 304,
+            "closed_nets": 256,
+            "segments": 2714,
+            "vias": 422,
+            "length_mm": 8694.3,
+            "partial_inclusive": 419,
+            "safe": false,
+            "sealed": 10,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "blocked",
+            "dropped": 0,
+            "preview_ms": 67965,
+            "checked_ms": 69556,
+            "elapsed_ms": 72522,
+            "reduced": {
+              "raw_closed": 343,
+              "retained": 343,
+              "display_nets": 0,
+              "board_open": 380,
+              "closed_nets": 244,
+              "segments": 2131,
+              "vias": 324,
+              "length_mm": 6765.8,
+              "partial_inclusive": 343,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 3,
+              "removed": 31,
+              "closed_lost": 12
+            }
+          }
+        },
+        "regroup": {
+          "solve_ms": 67651,
+          "trials": [
+            {
+              "block": "T1-batt",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "T1-usb",
+              "ms": 57,
+              "status": "ok",
+              "attempted": 12,
+              "unresolved": 0
+            },
+            {
+              "block": "T2-rx",
+              "ms": 1,
+              "status": "empty"
+            },
+            {
+              "block": "T3-decoder",
+              "ms": 12348,
+              "status": "ok",
+              "attempted": 60,
+              "unresolved": 0
+            },
+            {
+              "block": "T3b-decoder2",
+              "ms": 20223,
+              "status": "ok",
+              "attempted": 205,
+              "unresolved": 9
+            },
+            {
+              "block": "T4-time-display",
+              "ms": 35004,
+              "status": "ok",
+              "attempted": 187,
+              "unresolved": 12
+            }
+          ],
+          "standard": {
+            "raw_closed": 334,
+            "retained": 0,
+            "display_nets": 0,
+            "board_open": 342,
+            "closed_nets": 241,
+            "segments": 2400,
+            "vias": 371,
+            "length_mm": 7595.2,
+            "partial_inclusive": 381,
+            "safe": false,
+            "sealed": 10,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "blocked",
+            "dropped": 32,
+            "preview_ms": 67982,
+            "checked_ms": 69664,
+            "elapsed_ms": 71599,
+            "reduced": {
+              "raw_closed": 322,
+              "retained": 322,
+              "display_nets": 0,
+              "board_open": 401,
+              "closed_nets": 233,
+              "segments": 2020,
+              "vias": 312,
+              "length_mm": 6420.7,
+              "partial_inclusive": 322,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 1,
+              "removed": 23,
+              "closed_lost": 8
+            }
+          },
+          "extended": {
+            "raw_closed": 375,
+            "retained": 0,
+            "display_nets": 0,
+            "board_open": 293,
+            "closed_nets": 269,
+            "segments": 2687,
+            "vias": 415,
+            "length_mm": 8538.7,
+            "partial_inclusive": 430,
+            "safe": false,
+            "sealed": 11,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "blocked",
+            "dropped": 1,
+            "preview_ms": 68083,
+            "checked_ms": 69747,
+            "elapsed_ms": 71938,
+            "reduced": {
+              "raw_closed": 363,
+              "retained": 363,
+              "display_nets": 0,
+              "board_open": 360,
+              "closed_nets": 261,
+              "segments": 2248,
+              "vias": 347,
+              "length_mm": 7210.4,
+              "partial_inclusive": 363,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 2,
+              "removed": 26,
+              "closed_lost": 8
+            }
+          }
+        },
+        "joint": {
+          "solve_ms": 92115,
+          "elapsed_ms": 100815,
+          "picked": 0,
+          "retained": 390,
+          "display_nets": 17,
+          "restored": false,
+          "trials": [
+            {
+              "budget_ms": 90000,
+              "solve_ms": 92115,
+              "replay_ms": 7511,
+              "elapsed_ms": 100792,
+              "requested": 324,
+              "failed": 77,
+              "unverified": 0,
+              "rejected": {
+                "timeout": 65,
+                "sealed_pad": 12
+              },
+              "sealed_removed": 14,
+              "standard": {
+                "retained": 299,
+                "segments": 2227,
+                "display_nets": 17,
+                "rejected_limit": 70
+              },
+              "calls": [
+                {
+                  "block": "T1-usb",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T1-usb",
+                  "nets": 6,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3-decoder",
+                  "nets": 17,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3-decoder",
+                  "nets": 27,
+                  "failed": 9,
+                  "timeout": true
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 36,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 107,
+                  "failed": 28,
+                  "timeout": true
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 20,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 147,
+                  "failed": 28,
+                  "timeout": true
+                }
+              ],
+              "eligible": true,
+              "raw_closed": 390,
+              "retained": 390,
+              "display_nets": 17,
+              "board_open": 333,
+              "closed_nets": 247,
+              "segments": 2799,
+              "vias": 508,
+              "length_mm": 10791.1,
+              "partial_inclusive": 390,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            }
+          ]
+        },
+        "controller": {
+          "solve_ms": 90990,
+          "elapsed_ms": 103119,
+          "picked": 1,
+          "retained": 397,
+          "display_nets": 17,
+          "restored": true,
+          "trials": [
+            {
+              "budget_ms": 60000,
+              "solve_ms": 63458,
+              "replay_ms": 6723,
+              "elapsed_ms": 71221,
+              "requested": 324,
+              "failed": 80,
+              "unverified": 0,
+              "rejected": {
+                "timeout": 68,
+                "sealed_pad": 12
+              },
+              "sealed_removed": 14,
+              "standard": {
+                "retained": 317,
+                "segments": 2229,
+                "display_nets": 17,
+                "rejected_limit": 52
+              },
+              "calls": [
+                {
+                  "block": "T1-usb",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T1-usb",
+                  "nets": 6,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3-decoder",
+                  "nets": 17,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3-decoder",
+                  "nets": 27,
+                  "failed": 9,
+                  "timeout": true
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 36,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 107,
+                  "failed": 31,
+                  "timeout": true
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 20,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 147,
+                  "failed": 28,
+                  "timeout": true
+                }
+              ],
+              "eligible": true,
+              "kept": true,
+              "raw_closed": 387,
+              "retained": 387,
+              "display_nets": 17,
+              "board_open": 336,
+              "closed_nets": 244,
+              "segments": 2700,
+              "vias": 495,
+              "length_mm": 10537.7,
+              "partial_inclusive": 387,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            },
+            {
+              "budget_ms": 26542,
+              "solve_ms": 27532,
+              "replay_ms": 2821,
+              "elapsed_ms": 31371,
+              "requested": 80,
+              "failed": 71,
+              "unverified": 0,
+              "rejected": {
+                "timeout": 65,
+                "sealed_pad": 5,
+                "inheritance: 块内过孔 (DEC1_B10) 与块 __live_pcb__ 异网导线 (DEC1_FSTART_N) 间距不足 (0.00mm)": 1
+              },
+              "sealed_removed": 6,
+              "standard": {
+                "retained": 10,
+                "segments": 155,
+                "display_nets": 0,
+                "rejected_limit": 0
+              },
+              "calls": [
+                {
+                  "block": "T3-decoder",
+                  "nets": 13,
+                  "failed": 8,
+                  "timeout": true
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 34,
+                  "failed": 29,
+                  "timeout": true
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 34,
+                  "failed": 28,
+                  "timeout": true
+                }
+              ],
+              "eligible": true,
+              "kept": true,
+              "raw_closed": 397,
+              "retained": 397,
+              "display_nets": 17,
+              "board_open": 326,
+              "closed_nets": 253,
+              "segments": 2855,
+              "vias": 516,
+              "length_mm": 10990.5,
+              "partial_inclusive": 397,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            }
+          ]
+        }
+      },
+      {
+        "controller": {
+          "solve_ms": 91296,
+          "elapsed_ms": 103938,
+          "picked": 1,
+          "retained": 393,
+          "display_nets": 17,
+          "restored": true,
+          "trials": [
+            {
+              "budget_ms": 60000,
+              "solve_ms": 64468,
+              "replay_ms": 7029,
+              "elapsed_ms": 72719,
+              "requested": 324,
+              "failed": 80,
+              "unverified": 0,
+              "rejected": {
+                "timeout": 68,
+                "sealed_pad": 12
+              },
+              "sealed_removed": 14,
+              "standard": {
+                "retained": 304,
+                "segments": 2230,
+                "display_nets": 17,
+                "rejected_limit": 63
+              },
+              "calls": [
+                {
+                  "block": "T1-usb",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T1-usb",
+                  "nets": 6,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3-decoder",
+                  "nets": 17,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3-decoder",
+                  "nets": 27,
+                  "failed": 9,
+                  "timeout": true
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 36,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 107,
+                  "failed": 29,
+                  "timeout": true
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 20,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 147,
+                  "failed": 30,
+                  "timeout": true
+                }
+              ],
+              "eligible": true,
+              "kept": true,
+              "raw_closed": 384,
+              "retained": 384,
+              "display_nets": 17,
+              "board_open": 339,
+              "closed_nets": 244,
+              "segments": 2729,
+              "vias": 496,
+              "length_mm": 10515.3,
+              "partial_inclusive": 384,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            },
+            {
+              "budget_ms": 25532,
+              "solve_ms": 26828,
+              "replay_ms": 2722,
+              "elapsed_ms": 30679,
+              "requested": 80,
+              "failed": 72,
+              "unverified": 0,
+              "rejected": {
+                "timeout": 66,
+                "sealed_pad": 4,
+                "inheritance: 块内过孔 (DEC1_B10) 与块 __live_pcb__ 异网导线 (DEC1_FSTART_N) 间距不足 (0.00mm)": 1,
+                "inheritance: 块内过孔 (TM_HHU2) 与块 __live_pcb__ 异网导线 (TM_HHT0) 间距不足 (0.00mm)": 1
+              },
+              "sealed_removed": 4,
+              "standard": {
+                "retained": 9,
+                "segments": 109,
+                "display_nets": 0,
+                "rejected_limit": 0
+              },
+              "calls": [
+                {
+                  "block": "T3-decoder",
+                  "nets": 13,
+                  "failed": 8,
+                  "timeout": true
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 32,
+                  "failed": 28,
+                  "timeout": true
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 37,
+                  "failed": 30,
+                  "timeout": true
+                }
+              ],
+              "eligible": true,
+              "kept": true,
+              "raw_closed": 393,
+              "retained": 393,
+              "display_nets": 17,
+              "board_open": 330,
+              "closed_nets": 252,
+              "segments": 2838,
+              "vias": 511,
+              "length_mm": 10771.1,
+              "partial_inclusive": 393,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            }
+          ]
+        },
+        "joint": {
+          "solve_ms": 91478,
+          "elapsed_ms": 99529,
+          "picked": 0,
+          "retained": 393,
+          "display_nets": 17,
+          "restored": false,
+          "trials": [
+            {
+              "budget_ms": 90000,
+              "solve_ms": 91478,
+              "replay_ms": 6946,
+              "elapsed_ms": 99518,
+              "requested": 324,
+              "failed": 74,
+              "unverified": 0,
+              "rejected": {
+                "timeout": 62,
+                "sealed_pad": 12
+              },
+              "sealed_removed": 14,
+              "standard": {
+                "retained": 282,
+                "segments": 2242,
+                "display_nets": 17,
+                "rejected_limit": 87
+              },
+              "calls": [
+                {
+                  "block": "T1-usb",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T1-usb",
+                  "nets": 6,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3-decoder",
+                  "nets": 17,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3-decoder",
+                  "nets": 27,
+                  "failed": 9,
+                  "timeout": true
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 36,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T3b-decoder2",
+                  "nets": 107,
+                  "failed": 25,
+                  "timeout": true
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 20,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "T4-time-display",
+                  "nets": 147,
+                  "failed": 28,
+                  "timeout": true
+                }
+              ],
+              "eligible": true,
+              "raw_closed": 393,
+              "retained": 393,
+              "display_nets": 17,
+              "board_open": 330,
+              "closed_nets": 250,
+              "segments": 2970,
+              "vias": 524,
+              "length_mm": 11153.6,
+              "partial_inclusive": 393,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            }
+          ]
+        },
+        "regroup": {
+          "solve_ms": 67207,
+          "trials": [
+            {
+              "block": "T1-batt",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "T1-usb",
+              "ms": 56,
+              "status": "ok",
+              "attempted": 12,
+              "unresolved": 0
+            },
+            {
+              "block": "T2-rx",
+              "ms": 1,
+              "status": "empty"
+            },
+            {
+              "block": "T3-decoder",
+              "ms": 9595,
+              "status": "ok",
+              "attempted": 60,
+              "unresolved": 0
+            },
+            {
+              "block": "T3b-decoder2",
+              "ms": 21001,
+              "status": "ok",
+              "attempted": 205,
+              "unresolved": 9
+            },
+            {
+              "block": "T4-time-display",
+              "ms": 36542,
+              "status": "ok",
+              "attempted": 187,
+              "unresolved": 10
+            }
+          ],
+          "standard": {
+            "raw_closed": 325,
+            "retained": 0,
+            "display_nets": 0,
+            "board_open": 351,
+            "closed_nets": 234,
+            "segments": 2398,
+            "vias": 370,
+            "length_mm": 7363.6,
+            "partial_inclusive": 372,
+            "safe": false,
+            "sealed": 7,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "blocked",
+            "dropped": 41,
+            "preview_ms": 67432,
+            "checked_ms": 68669,
+            "elapsed_ms": 70512,
+            "reduced": {
+              "raw_closed": 315,
+              "retained": 315,
+              "display_nets": 0,
+              "board_open": 408,
+              "closed_nets": 227,
+              "segments": 2024,
+              "vias": 311,
+              "length_mm": 6210.8,
+              "partial_inclusive": 315,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 2,
+              "removed": 22,
+              "closed_lost": 7
+            }
+          },
+          "extended": {
+            "raw_closed": 378,
+            "retained": 0,
+            "display_nets": 0,
+            "board_open": 290,
+            "closed_nets": 270,
+            "segments": 2781,
+            "vias": 436,
+            "length_mm": 8603.5,
+            "partial_inclusive": 433,
+            "safe": false,
+            "sealed": 7,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "blocked",
+            "dropped": 2,
+            "preview_ms": 67429,
+            "checked_ms": 68512,
+            "elapsed_ms": 70212,
+            "reduced": {
+              "raw_closed": 368,
+              "retained": 368,
+              "display_nets": 0,
+              "board_open": 355,
+              "closed_nets": 263,
+              "segments": 2363,
+              "vias": 369,
+              "length_mm": 7332.6,
+              "partial_inclusive": 368,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 2,
+              "removed": 25,
+              "closed_lost": 7
+            }
+          }
+        },
+        "legacy": {
+          "solve_ms": 67572,
+          "trials": [
+            {
+              "block": "T1-batt",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "T1-usb",
+              "ms": 62,
+              "status": "ok",
+              "attempted": 12,
+              "unresolved": 0
+            },
+            {
+              "block": "T2-rx",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "T3-decoder",
+              "ms": 12351,
+              "status": "ok",
+              "attempted": 76,
+              "unresolved": 1
+            },
+            {
+              "block": "T3b-decoder2",
+              "ms": 19817,
+              "status": "ok",
+              "attempted": 176,
+              "unresolved": 9
+            },
+            {
+              "block": "T4-time-display",
+              "ms": 35328,
+              "status": "ok",
+              "attempted": 187,
+              "unresolved": 10
+            }
+          ],
+          "standard": {
+            "raw_closed": 312,
+            "retained": 0,
+            "display_nets": 0,
+            "board_open": 363,
+            "closed_nets": 222,
+            "segments": 2400,
+            "vias": 373,
+            "length_mm": 7469,
+            "partial_inclusive": 360,
+            "safe": false,
+            "sealed": 7,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "blocked",
+            "dropped": 39,
+            "preview_ms": 67824,
+            "checked_ms": 68977,
+            "elapsed_ms": 71019,
+            "reduced": {
+              "raw_closed": 296,
+              "retained": 296,
+              "display_nets": 0,
+              "board_open": 427,
+              "closed_nets": 212,
+              "segments": 1906,
+              "vias": 287,
+              "length_mm": 5780.7,
+              "partial_inclusive": 296,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 2,
+              "removed": 26,
+              "closed_lost": 10
+            }
+          },
+          "extended": {
+            "raw_closed": 367,
+            "retained": 0,
+            "display_nets": 0,
+            "board_open": 300,
+            "closed_nets": 258,
+            "segments": 2816,
+            "vias": 443,
+            "length_mm": 8785.2,
+            "partial_inclusive": 423,
+            "safe": false,
+            "sealed": 8,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "blocked",
+            "dropped": 0,
+            "preview_ms": 67800,
+            "checked_ms": 68947,
+            "elapsed_ms": 70672,
+            "reduced": {
+              "raw_closed": 348,
+              "retained": 348,
+              "display_nets": 0,
+              "board_open": 375,
+              "closed_nets": 246,
+              "segments": 2258,
+              "vias": 346,
+              "length_mm": 6909.1,
+              "partial_inclusive": 348,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 2,
+              "removed": 31,
+              "closed_lost": 12
+            }
+          }
+        }
+      }
+    ]
+  },
+  "example": {
+    "board": {
+      "board": "555",
+      "checked_non_ground_pads": 96,
+      "matching_trace_endpoints": 94,
+      "source": "run-01-deepseek",
+      "regroup": "driver + led_ring",
+      "snapshot": "91a7f08a2cf3f7ab91bc10b8",
+      "parts": 48,
+      "pads": 132,
+      "holes": 0,
+      "board_vertices": 36,
+      "static_obstacles": 4,
+      "stack": [
+        1,
+        2
+      ],
+      "layers": [
+        1,
+        2
+      ],
+      "tracks_removed": 242,
+      "vias_removed": 16,
+      "pours_removed": 2,
+      "non_ground": 65,
+      "demand": {
+        "ground": 27,
+        "power": 26,
+        "signal": 39
+      },
+      "signal_nets": 27,
+      "signal_demand": 39
+    },
+    "budget": 90000,
+    "rounds": 2,
+    "cpu": "Intel(R) Core(TM) i5-14600KF",
+    "node": "v22.23.0",
+    "runs": [
+      {
+        "legacy": {
+          "solve_ms": 187,
+          "trials": [
+            {
+              "block": "usb",
+              "ms": 57,
+              "status": "ok",
+              "attempted": 2,
+              "unresolved": 0
+            },
+            {
+              "block": "charge",
+              "ms": 32,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "protection",
+              "ms": 17,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "battery",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "power_switch",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "timer",
+              "ms": 25,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "driver",
+              "ms": 16,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "led_ring",
+              "ms": 38,
+              "status": "ok",
+              "attempted": 11,
+              "unresolved": 0
+            }
+          ],
+          "standard": {
+            "raw_closed": 32,
+            "retained": 32,
+            "display_nets": 0,
+            "board_open": 28,
+            "closed_nets": 25,
+            "segments": 121,
+            "vias": 0,
+            "length_mm": 138.3,
+            "partial_inclusive": 37,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "dropped": 0,
+            "preview_ms": 200,
+            "checked_ms": 281,
+            "elapsed_ms": 356,
+            "reduced": {
+              "raw_closed": 32,
+              "retained": 32,
+              "display_nets": 0,
+              "board_open": 33,
+              "closed_nets": 25,
+              "segments": 105,
+              "vias": 0,
+              "length_mm": 90.9,
+              "partial_inclusive": 32,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 1,
+              "removed": 1,
+              "closed_lost": 0
+            }
+          },
+          "extended": {
+            "raw_closed": 32,
+            "retained": 32,
+            "display_nets": 0,
+            "board_open": 28,
+            "closed_nets": 25,
+            "segments": 121,
+            "vias": 0,
+            "length_mm": 138.3,
+            "partial_inclusive": 37,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "dropped": 0,
+            "preview_ms": 193,
+            "checked_ms": 230,
+            "elapsed_ms": 287,
+            "reduced": {
+              "raw_closed": 32,
+              "retained": 32,
+              "display_nets": 0,
+              "board_open": 33,
+              "closed_nets": 25,
+              "segments": 105,
+              "vias": 0,
+              "length_mm": 90.9,
+              "partial_inclusive": 32,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 1,
+              "removed": 1,
+              "closed_lost": 0
+            }
+          }
+        },
+        "regroup": {
+          "solve_ms": 153,
+          "trials": [
+            {
+              "block": "usb",
+              "ms": 6,
+              "status": "ok",
+              "attempted": 2,
+              "unresolved": 0
+            },
+            {
+              "block": "charge",
+              "ms": 28,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "protection",
+              "ms": 17,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "battery",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "power_switch",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "timer",
+              "ms": 23,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "led_ring",
+              "ms": 78,
+              "status": "ok",
+              "attempted": 18,
+              "unresolved": 0
+            }
+          ],
+          "standard": {
+            "raw_closed": 38,
+            "retained": 38,
+            "display_nets": 0,
+            "board_open": 27,
+            "closed_nets": 26,
+            "segments": 123,
+            "vias": 0,
+            "length_mm": 156.9,
+            "partial_inclusive": 38,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "dropped": 0,
+            "preview_ms": 157,
+            "checked_ms": 183,
+            "elapsed_ms": 220,
+            "reduced": {
+              "raw_closed": 38,
+              "retained": 38,
+              "display_nets": 0,
+              "board_open": 27,
+              "closed_nets": 26,
+              "segments": 123,
+              "vias": 0,
+              "length_mm": 156.9,
+              "partial_inclusive": 38,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 0,
+              "removed": 0,
+              "closed_lost": 0
+            }
+          },
+          "extended": {
+            "raw_closed": 38,
+            "retained": 38,
+            "display_nets": 0,
+            "board_open": 27,
+            "closed_nets": 26,
+            "segments": 123,
+            "vias": 0,
+            "length_mm": 156.9,
+            "partial_inclusive": 38,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "dropped": 0,
+            "preview_ms": 160,
+            "checked_ms": 194,
+            "elapsed_ms": 233,
+            "reduced": {
+              "raw_closed": 38,
+              "retained": 38,
+              "display_nets": 0,
+              "board_open": 27,
+              "closed_nets": 26,
+              "segments": 123,
+              "vias": 0,
+              "length_mm": 156.9,
+              "partial_inclusive": 38,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 0,
+              "removed": 0,
+              "closed_lost": 0
+            }
+          }
+        },
+        "joint": {
+          "solve_ms": 414,
+          "elapsed_ms": 540,
+          "picked": 0,
+          "retained": 39,
+          "display_nets": 0,
+          "restored": false,
+          "trials": [
+            {
+              "budget_ms": 90000,
+              "solve_ms": 414,
+              "replay_ms": 55,
+              "elapsed_ms": 534,
+              "requested": 27,
+              "failed": 0,
+              "unverified": 0,
+              "rejected": {},
+              "sealed_removed": 0,
+              "standard": {
+                "retained": 39,
+                "segments": 135,
+                "display_nets": 0,
+                "rejected_limit": 0
+              },
+              "calls": [
+                {
+                  "block": "usb",
+                  "nets": 2,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "charge",
+                  "nets": 6,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "protection",
+                  "nets": 5,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "timer",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "timer",
+                  "nets": 3,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "led_ring",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "led_ring",
+                  "nets": 10,
+                  "failed": 0,
+                  "timeout": false
+                }
+              ],
+              "eligible": true,
+              "raw_closed": 39,
+              "retained": 39,
+              "display_nets": 0,
+              "board_open": 26,
+              "closed_nets": 27,
+              "segments": 135,
+              "vias": 3,
+              "length_mm": 186.8,
+              "partial_inclusive": 39,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            }
+          ]
+        },
+        "controller": {
+          "solve_ms": 405,
+          "elapsed_ms": 559,
+          "picked": 0,
+          "retained": 39,
+          "display_nets": 0,
+          "restored": true,
+          "trials": [
+            {
+              "budget_ms": 60000,
+              "solve_ms": 405,
+              "replay_ms": 60,
+              "elapsed_ms": 532,
+              "requested": 27,
+              "failed": 0,
+              "unverified": 0,
+              "rejected": {},
+              "sealed_removed": 0,
+              "standard": {
+                "retained": 39,
+                "segments": 135,
+                "display_nets": 0,
+                "rejected_limit": 0
+              },
+              "calls": [
+                {
+                  "block": "usb",
+                  "nets": 2,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "charge",
+                  "nets": 6,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "protection",
+                  "nets": 5,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "timer",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "timer",
+                  "nets": 3,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "led_ring",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "led_ring",
+                  "nets": 10,
+                  "failed": 0,
+                  "timeout": false
+                }
+              ],
+              "eligible": true,
+              "kept": true,
+              "raw_closed": 39,
+              "retained": 39,
+              "display_nets": 0,
+              "board_open": 26,
+              "closed_nets": 27,
+              "segments": 135,
+              "vias": 3,
+              "length_mm": 186.8,
+              "partial_inclusive": 39,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            }
+          ]
+        }
+      },
+      {
+        "controller": {
+          "solve_ms": 413,
+          "elapsed_ms": 588,
+          "picked": 0,
+          "retained": 39,
+          "display_nets": 0,
+          "restored": true,
+          "trials": [
+            {
+              "budget_ms": 60000,
+              "solve_ms": 413,
+              "replay_ms": 56,
+              "elapsed_ms": 557,
+              "requested": 27,
+              "failed": 0,
+              "unverified": 0,
+              "rejected": {},
+              "sealed_removed": 0,
+              "standard": {
+                "retained": 39,
+                "segments": 135,
+                "display_nets": 0,
+                "rejected_limit": 0
+              },
+              "calls": [
+                {
+                  "block": "usb",
+                  "nets": 2,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "charge",
+                  "nets": 6,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "protection",
+                  "nets": 5,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "timer",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "timer",
+                  "nets": 3,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "led_ring",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "led_ring",
+                  "nets": 10,
+                  "failed": 0,
+                  "timeout": false
+                }
+              ],
+              "eligible": true,
+              "kept": true,
+              "raw_closed": 39,
+              "retained": 39,
+              "display_nets": 0,
+              "board_open": 26,
+              "closed_nets": 27,
+              "segments": 135,
+              "vias": 3,
+              "length_mm": 186.8,
+              "partial_inclusive": 39,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            }
+          ]
+        },
+        "joint": {
+          "solve_ms": 406,
+          "elapsed_ms": 509,
+          "picked": 0,
+          "retained": 39,
+          "display_nets": 0,
+          "restored": false,
+          "trials": [
+            {
+              "budget_ms": 90000,
+              "solve_ms": 406,
+              "replay_ms": 49,
+              "elapsed_ms": 509,
+              "requested": 27,
+              "failed": 0,
+              "unverified": 0,
+              "rejected": {},
+              "sealed_removed": 0,
+              "standard": {
+                "retained": 39,
+                "segments": 135,
+                "display_nets": 0,
+                "rejected_limit": 0
+              },
+              "calls": [
+                {
+                  "block": "usb",
+                  "nets": 2,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "charge",
+                  "nets": 6,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "protection",
+                  "nets": 5,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "timer",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "timer",
+                  "nets": 3,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "led_ring",
+                  "nets": 1,
+                  "failed": 0,
+                  "timeout": false
+                },
+                {
+                  "block": "led_ring",
+                  "nets": 10,
+                  "failed": 0,
+                  "timeout": false
+                }
+              ],
+              "eligible": true,
+              "raw_closed": 39,
+              "retained": 39,
+              "display_nets": 0,
+              "board_open": 26,
+              "closed_nets": 27,
+              "segments": 135,
+              "vias": 3,
+              "length_mm": 186.8,
+              "partial_inclusive": 39,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified"
+            }
+          ]
+        },
+        "regroup": {
+          "solve_ms": 169,
+          "trials": [
+            {
+              "block": "usb",
+              "ms": 7,
+              "status": "ok",
+              "attempted": 2,
+              "unresolved": 0
+            },
+            {
+              "block": "charge",
+              "ms": 30,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "protection",
+              "ms": 17,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "battery",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "power_switch",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "timer",
+              "ms": 26,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "led_ring",
+              "ms": 88,
+              "status": "ok",
+              "attempted": 18,
+              "unresolved": 0
+            }
+          ],
+          "standard": {
+            "raw_closed": 38,
+            "retained": 38,
+            "display_nets": 0,
+            "board_open": 27,
+            "closed_nets": 26,
+            "segments": 123,
+            "vias": 0,
+            "length_mm": 156.9,
+            "partial_inclusive": 38,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "dropped": 0,
+            "preview_ms": 173,
+            "checked_ms": 200,
+            "elapsed_ms": 237,
+            "reduced": {
+              "raw_closed": 38,
+              "retained": 38,
+              "display_nets": 0,
+              "board_open": 27,
+              "closed_nets": 26,
+              "segments": 123,
+              "vias": 0,
+              "length_mm": 156.9,
+              "partial_inclusive": 38,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 0,
+              "removed": 0,
+              "closed_lost": 0
+            }
+          },
+          "extended": {
+            "raw_closed": 38,
+            "retained": 38,
+            "display_nets": 0,
+            "board_open": 27,
+            "closed_nets": 26,
+            "segments": 123,
+            "vias": 0,
+            "length_mm": 156.9,
+            "partial_inclusive": 38,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "dropped": 0,
+            "preview_ms": 173,
+            "checked_ms": 198,
+            "elapsed_ms": 233,
+            "reduced": {
+              "raw_closed": 38,
+              "retained": 38,
+              "display_nets": 0,
+              "board_open": 27,
+              "closed_nets": 26,
+              "segments": 123,
+              "vias": 0,
+              "length_mm": 156.9,
+              "partial_inclusive": 38,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 0,
+              "removed": 0,
+              "closed_lost": 0
+            }
+          }
+        },
+        "legacy": {
+          "solve_ms": 115,
+          "trials": [
+            {
+              "block": "usb",
+              "ms": 6,
+              "status": "ok",
+              "attempted": 2,
+              "unresolved": 0
+            },
+            {
+              "block": "charge",
+              "ms": 25,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "protection",
+              "ms": 16,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "battery",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "power_switch",
+              "ms": 0,
+              "status": "empty"
+            },
+            {
+              "block": "timer",
+              "ms": 21,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "driver",
+              "ms": 13,
+              "status": "ok",
+              "attempted": 6,
+              "unresolved": 0
+            },
+            {
+              "block": "led_ring",
+              "ms": 34,
+              "status": "ok",
+              "attempted": 11,
+              "unresolved": 0
+            }
+          ],
+          "standard": {
+            "raw_closed": 32,
+            "retained": 32,
+            "display_nets": 0,
+            "board_open": 28,
+            "closed_nets": 25,
+            "segments": 121,
+            "vias": 0,
+            "length_mm": 138.3,
+            "partial_inclusive": 37,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "dropped": 0,
+            "preview_ms": 117,
+            "checked_ms": 144,
+            "elapsed_ms": 201,
+            "reduced": {
+              "raw_closed": 32,
+              "retained": 32,
+              "display_nets": 0,
+              "board_open": 33,
+              "closed_nets": 25,
+              "segments": 105,
+              "vias": 0,
+              "length_mm": 90.9,
+              "partial_inclusive": 32,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 1,
+              "removed": 1,
+              "closed_lost": 0
+            }
+          },
+          "extended": {
+            "raw_closed": 32,
+            "retained": 32,
+            "display_nets": 0,
+            "board_open": 28,
+            "closed_nets": 25,
+            "segments": 121,
+            "vias": 0,
+            "length_mm": 138.3,
+            "partial_inclusive": 37,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "dropped": 0,
+            "preview_ms": 116,
+            "checked_ms": 143,
+            "elapsed_ms": 202,
+            "reduced": {
+              "raw_closed": 32,
+              "retained": 32,
+              "display_nets": 0,
+              "board_open": 33,
+              "closed_nets": 25,
+              "segments": 105,
+              "vias": 0,
+              "length_mm": 90.9,
+              "partial_inclusive": 32,
+              "safe": true,
+              "sealed": 0,
+              "shorts": 0,
+              "reopened": 0,
+              "protected_hits": 0,
+              "offline_errors": 0,
+              "full_status": "blocked",
+              "closed_check": "verified",
+              "rounds": 1,
+              "removed": 1,
+              "closed_lost": 0
+            }
+          }
+        }
+      }
+    ]
+  },
+  "post_budget": [
+    {
+      "windows": {
+        "elapsed_ms": 29715,
+        "unmet": [
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "related": [
+          "D9_HHT9",
+          "HRP"
+        ],
+        "trials": [
+          {
+            "raw_closed": 397,
+            "retained": 397,
+            "display_nets": 17,
+            "board_open": 326,
+            "closed_nets": 253,
+            "segments": 2855,
+            "vias": 516,
+            "length_mm": 10990.5,
+            "partial_inclusive": 397,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 10675,
+            "accepted": false,
+            "preserved": 397,
+            "display_status": "blocked",
+            "display_connections": 19,
+            "rejected": [
+              {
+                "net": "TM_HHT2",
+                "reason": "unresolved"
+              },
+              {
+                "net": "HRP",
+                "reason": "unresolved"
+              },
+              {
+                "net": "TM_HHU2",
+                "reason": "unresolved"
+              },
+              {
+                "net": "D9_HHT9",
+                "reason": "local_validation"
+              }
+            ],
+            "attempts": [
+              {
+                "block": "T3b-decoder2",
+                "nets": [
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [
+                  "TM_HHT2"
+                ],
+                "timeout": false,
+                "elapsed_ms": 888
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "D9_HHT9",
+                  "HRP"
+                ],
+                "unresolved": [
+                  "HRP"
+                ],
+                "timeout": false,
+                "elapsed_ms": 7395
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "TM_HHU2"
+                ],
+                "unresolved": [
+                  "TM_HHU2"
+                ],
+                "timeout": false,
+                "elapsed_ms": 1029
+              }
+            ]
+          },
+          {
+            "raw_closed": 397,
+            "retained": 397,
+            "display_nets": 17,
+            "board_open": 326,
+            "closed_nets": 253,
+            "segments": 2855,
+            "vias": 516,
+            "length_mm": 10990.5,
+            "partial_inclusive": 397,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 9760,
+            "accepted": false,
+            "preserved": 397,
+            "display_status": "blocked",
+            "display_connections": 19,
+            "rejected": [
+              {
+                "net": "TM_HHT2",
+                "reason": "unresolved"
+              },
+              {
+                "net": "HRP",
+                "reason": "unresolved"
+              },
+              {
+                "net": "TM_HHU2",
+                "reason": "inheritance: 块内过孔 (TM_HHU2) 与块 __live_pcb__ 异网导线 (TM_HHT0) 间距不足 (0.00mm)"
+              },
+              {
+                "net": "D9_HHT9",
+                "reason": "local_validation"
+              }
+            ],
+            "attempts": [
+              {
+                "block": "T3b-decoder2",
+                "nets": [
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [
+                  "TM_HHT2"
+                ],
+                "timeout": false,
+                "elapsed_ms": 1950
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "D9_HHT9",
+                  "HRP"
+                ],
+                "unresolved": [
+                  "HRP"
+                ],
+                "timeout": false,
+                "elapsed_ms": 5957
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "TM_HHU2"
+                ],
+                "unresolved": [],
+                "timeout": false,
+                "elapsed_ms": 376
+              }
+            ]
+          },
+          {
+            "raw_closed": 397,
+            "retained": 397,
+            "display_nets": 17,
+            "board_open": 326,
+            "closed_nets": 253,
+            "segments": 2855,
+            "vias": 516,
+            "length_mm": 10990.5,
+            "partial_inclusive": 397,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 9280,
+            "accepted": false,
+            "preserved": 397,
+            "display_status": "blocked",
+            "display_connections": 19,
+            "rejected": [
+              {
+                "net": "TM_HHU2",
+                "reason": "unresolved"
+              },
+              {
+                "net": "HRP",
+                "reason": "unresolved"
+              },
+              {
+                "net": "TM_HHT2",
+                "reason": "inheritance: 块内过孔 (TM_HHT2) 与块 __live_pcb__ 异网导线 (TM_LOAD_MIN) 间距不足 (0.00mm)"
+              },
+              {
+                "net": "D9_HHT9",
+                "reason": "local_validation"
+              }
+            ],
+            "attempts": [
+              {
+                "block": "T3b-decoder2",
+                "nets": [
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [
+                  "TM_HHU2"
+                ],
+                "timeout": false,
+                "elapsed_ms": 220
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "D9_HHT9",
+                  "HRP"
+                ],
+                "unresolved": [
+                  "HRP"
+                ],
+                "timeout": false,
+                "elapsed_ms": 7397
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "TM_HHT2"
+                ],
+                "unresolved": [],
+                "timeout": false,
+                "elapsed_ms": 117
+              }
+            ]
+          }
+        ]
+      },
+      "direct": {
+        "elapsed_ms": 5143,
+        "unmet": [
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "related": [
+          "D9_HHT9",
+          "HRP"
+        ],
+        "restored": 399,
+        "trials": [
+          {
+            "raw_closed": 399,
+            "retained": 399,
+            "display_nets": 19,
+            "board_open": 324,
+            "closed_nets": 255,
+            "segments": 2946,
+            "vias": 525,
+            "length_mm": 11337.3,
+            "partial_inclusive": 399,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 4423,
+            "accepted": true,
+            "preserved": 397,
+            "display_status": "verified",
+            "display_connections": 21,
+            "rejected": [],
+            "attempts": [
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [],
+                "timeout": false,
+                "elapsed_ms": 1339
+              }
+            ]
+          }
+        ]
+      },
+      "interfaces": {
+        "elapsed_ms": 4482,
+        "unmet": [
+          "DEC1_B10",
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "related": [
+          "D9_HHT9",
+          "HRP"
+        ],
+        "restored": 408,
+        "trials": [
+          {
+            "raw_closed": 408,
+            "retained": 408,
+            "display_nets": 19,
+            "board_open": 315,
+            "closed_nets": 256,
+            "segments": 3004,
+            "vias": 533,
+            "length_mm": 11597.8,
+            "partial_inclusive": 408,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 3935,
+            "accepted": true,
+            "preserved": 397,
+            "display_status": "verified",
+            "display_connections": 21,
+            "interface_nets": 37,
+            "interface_open": [],
+            "interface_status": "verified",
+            "rejected": [],
+            "attempts": [
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "DEC1_B10",
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [],
+                "timeout": false,
+                "elapsed_ms": 1640
+              }
+            ]
+          }
+        ],
+        "batches": [
+          {
+            "segments": 2398,
+            "nets": 201,
+            "cumulative": 340,
+            "reopened": 0,
+            "shorts": 0,
+            "sealed": 0
+          },
+          {
+            "segments": 606,
+            "nets": 55,
+            "cumulative": 408,
+            "reopened": 0,
+            "shorts": 0,
+            "sealed": 0
+          }
+        ]
+      }
+    },
+    {
+      "windows": {
+        "elapsed_ms": 26699,
+        "unmet": [
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "related": [
+          "D9_HHT9",
+          "HRP"
+        ],
+        "trials": [
+          {
+            "raw_closed": 395,
+            "retained": 395,
+            "display_nets": 18,
+            "board_open": 328,
+            "closed_nets": 254,
+            "segments": 2874,
+            "vias": 519,
+            "length_mm": 10956.6,
+            "partial_inclusive": 395,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 9209,
+            "accepted": false,
+            "preserved": 393,
+            "display_status": "blocked",
+            "display_connections": 20,
+            "rejected": [
+              {
+                "net": "TM_HHT2",
+                "reason": "unresolved"
+              },
+              {
+                "net": "HRP",
+                "reason": "unresolved"
+              }
+            ],
+            "attempts": [
+              {
+                "block": "T3b-decoder2",
+                "nets": [
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [
+                  "TM_HHT2"
+                ],
+                "timeout": false,
+                "elapsed_ms": 635
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "D9_HHT9",
+                  "HRP"
+                ],
+                "unresolved": [
+                  "HRP"
+                ],
+                "timeout": false,
+                "elapsed_ms": 6782
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "TM_HHU2"
+                ],
+                "unresolved": [],
+                "timeout": false,
+                "elapsed_ms": 172
+              }
+            ]
+          },
+          {
+            "raw_closed": 393,
+            "retained": 393,
+            "display_nets": 17,
+            "board_open": 330,
+            "closed_nets": 252,
+            "segments": 2838,
+            "vias": 511,
+            "length_mm": 10771.1,
+            "partial_inclusive": 393,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 8856,
+            "accepted": false,
+            "preserved": 393,
+            "display_status": "blocked",
+            "display_connections": 19,
+            "rejected": [
+              {
+                "net": "TM_HHT2",
+                "reason": "unresolved"
+              },
+              {
+                "net": "HRP",
+                "reason": "unresolved"
+              },
+              {
+                "net": "TM_HHU2",
+                "reason": "inheritance: 块内过孔 (TM_HHU2) 与块 __live_pcb__ 异网导线 (TM_HHT0) 间距不足 (0.00mm)"
+              },
+              {
+                "net": "D9_HHT9",
+                "reason": "local_validation"
+              }
+            ],
+            "attempts": [
+              {
+                "block": "T3b-decoder2",
+                "nets": [
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [
+                  "TM_HHT2"
+                ],
+                "timeout": false,
+                "elapsed_ms": 1331
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "D9_HHT9",
+                  "HRP"
+                ],
+                "unresolved": [
+                  "HRP"
+                ],
+                "timeout": false,
+                "elapsed_ms": 5652
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "TM_HHU2"
+                ],
+                "unresolved": [],
+                "timeout": false,
+                "elapsed_ms": 395
+              }
+            ]
+          },
+          {
+            "raw_closed": 393,
+            "retained": 393,
+            "display_nets": 17,
+            "board_open": 330,
+            "closed_nets": 252,
+            "segments": 2838,
+            "vias": 511,
+            "length_mm": 10771.1,
+            "partial_inclusive": 393,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 8634,
+            "accepted": false,
+            "preserved": 393,
+            "display_status": "blocked",
+            "display_connections": 19,
+            "rejected": [
+              {
+                "net": "TM_HHU2",
+                "reason": "unresolved"
+              },
+              {
+                "net": "HRP",
+                "reason": "unresolved"
+              },
+              {
+                "net": "TM_HHT2",
+                "reason": "inheritance: 块内过孔 (TM_HHT2) 与块 __live_pcb__ 异网导线 (TM_LOAD_MIN) 间距不足 (0.00mm)"
+              },
+              {
+                "net": "D9_HHT9",
+                "reason": "local_validation"
+              }
+            ],
+            "attempts": [
+              {
+                "block": "T3b-decoder2",
+                "nets": [
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [
+                  "TM_HHU2"
+                ],
+                "timeout": false,
+                "elapsed_ms": 196
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "D9_HHT9",
+                  "HRP"
+                ],
+                "unresolved": [
+                  "HRP"
+                ],
+                "timeout": false,
+                "elapsed_ms": 6751
+              },
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "TM_HHT2"
+                ],
+                "unresolved": [],
+                "timeout": false,
+                "elapsed_ms": 119
+              }
+            ]
+          }
+        ]
+      },
+      "direct": {
+        "elapsed_ms": 4317,
+        "unmet": [
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "related": [
+          "D9_HHT9",
+          "HRP"
+        ],
+        "restored": 395,
+        "trials": [
+          {
+            "raw_closed": 395,
+            "retained": 395,
+            "display_nets": 19,
+            "board_open": 328,
+            "closed_nets": 254,
+            "segments": 2919,
+            "vias": 523,
+            "length_mm": 11074.8,
+            "partial_inclusive": 395,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 3707,
+            "accepted": true,
+            "preserved": 393,
+            "display_status": "verified",
+            "display_connections": 21,
+            "rejected": [],
+            "attempts": [
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [],
+                "timeout": false,
+                "elapsed_ms": 1288
+              }
+            ]
+          }
+        ]
+      },
+      "interfaces": {
+        "elapsed_ms": 4284,
+        "unmet": [
+          "DEC1_B10",
+          "TM_HHT2",
+          "TM_HHU2"
+        ],
+        "related": [
+          "D9_HHT9",
+          "HRP"
+        ],
+        "restored": 404,
+        "trials": [
+          {
+            "raw_closed": 404,
+            "retained": 404,
+            "display_nets": 19,
+            "board_open": 319,
+            "closed_nets": 255,
+            "segments": 2977,
+            "vias": 529,
+            "length_mm": 11334.6,
+            "partial_inclusive": 404,
+            "safe": true,
+            "sealed": 0,
+            "shorts": 0,
+            "reopened": 0,
+            "protected_hits": 0,
+            "offline_errors": 0,
+            "full_status": "blocked",
+            "closed_check": "verified",
+            "ms": 3731,
+            "accepted": true,
+            "preserved": 393,
+            "display_status": "verified",
+            "display_connections": 21,
+            "interface_nets": 37,
+            "interface_open": [],
+            "interface_status": "verified",
+            "rejected": [],
+            "attempts": [
+              {
+                "block": "T4-time-display",
+                "nets": [
+                  "DEC1_B10",
+                  "TM_HHT2",
+                  "TM_HHU2"
+                ],
+                "unresolved": [],
+                "timeout": false,
+                "elapsed_ms": 1519
+              }
+            ]
+          }
+        ],
+        "batches": [
+          {
+            "segments": 2386,
+            "nets": 202,
+            "cumulative": 340,
+            "reopened": 0,
+            "shorts": 0,
+            "sealed": 0
+          },
+          {
+            "segments": 591,
+            "nets": 53,
+            "cumulative": 404,
+            "reopened": 0,
+            "shorts": 0,
+            "sealed": 0
+          }
+        ]
+      }
+    }
+  ]
+}

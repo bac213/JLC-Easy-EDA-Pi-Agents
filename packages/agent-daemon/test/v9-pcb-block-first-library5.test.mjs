@@ -1145,6 +1145,9 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
       ['lay save cli_script', '/api/eda/pcb/tools/save', { tool_id: 'cli.bad', kind: 'cli_script', title: 'x', summary: 'x', script_source: 'return 1;', cwd: tmpWs }],
       ['lay pinned_world_pos_mm', '/api/eda/pcb/blocks/build', { block_id: 'T1-mcu', pinned_world_pos_mm: { xMm: 10, yMm: 10 }, cwd: tmpWs }],
       ['lay blocks/pack', '/api/eda/pcb/blocks/pack', { cwd: tmpWs }],
+      ...['plan', 'draft', 'rollback'].map(action => [
+        'lay ' + action, '/api/eda/pcb/blocks/build', { action, cwd: tmpWs },
+      ]),
       ['lay patch apply', '/api/eda/pcb/patch', { action: 'apply', staged_id: packStaged.data.staged_id, cwd: tmpWs }],
     ]) {
       const denied = await post(url, body, layToken);
@@ -1251,13 +1254,61 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     );
     assert.equal(layAutoScoped.status, 200, `Expected auto-scoped block tool success: ${JSON.stringify(layAutoScoped.data)}`);
     assert.equal(layAutoScoped.data.block.block_id, 'T1-mcu', 'Omitted block_id MUST bind to pcb_layout moduleId');
+    assert.ok(layAutoScoped.data.block.delivery.exits.some(e => e.net === 'UART_TX' && e.external_pads === 1));
     assert.equal(fs.existsSync(path.join(tmpWs, '.eda-agent', 'pcb-blocks', 'block_1.json')), false);
 
-    // Now write valid pcb-brief.yaml -> review_staged passes and pcb_review lands atomically!
+    // The scoped rebuild and new brief invalidate the original pack. Review
+    // must refuse the old geometry, then pass a pack built from both updates.
     writeValidBrief();
-    const reviewed = await post(
+    const planning = await post('/api/eda/pcb/blocks/build', { action: 'plan', cwd: tmpWs }, fpToken);
+    assert.equal(planning.status, 200, JSON.stringify(planning.data));
+    assert.equal(planning.data.physical_plan.phase, 'legacy');
+    assert.equal(planning.data.physical_plan.eligible, true);
+    assert.equal(planning.data.physical_plan.assignments.length, 2);
+    const noReviewPromotion = await post('/api/eda/pcb/blocks/pack', { accept_plan: true, cwd: tmpWs }, revToken);
+    assert.equal(noReviewPromotion.status, 403);
+    const jointRequest = { joint_escape: { nets: ['UART_TX'] }, cwd: tmpWs };
+    const noReviewProbe = await post('/api/eda/pcb/blocks/pack', jointRequest, revToken);
+    assert.equal(noReviewProbe.status, 403);
+    const probe = await post('/api/eda/pcb/blocks/pack', jointRequest, fpToken);
+    assert.equal(probe.status, 200, probe.data.error);
+    assert.deepEqual(probe.data.diagnostics.joint_escape.requested, ['UART_TX']);
+    assert.equal(probe.data.staged_id, undefined);
+    assert.equal(probe.data.applied, false);
+    const controlled = { ...jointRequest, routing_control: { max_trials: 1 } };
+    assert.equal((await post('/api/eda/pcb/blocks/pack', controlled, revToken)).status, 403);
+    const comparison = await post('/api/eda/pcb/blocks/pack', controlled, fpToken);
+    assert.equal(comparison.status, 200, comparison.data.error);
+    const flow = comparison.data.diagnostics.routing_control;
+    assert.equal(flow.budget.remaining_trials, 0);
+    assert.equal(comparison.data.staged_id, undefined);
+    const restored = await post('/api/eda/pcb/blocks/pack', {
+      cwd:tmpWs, routing_control:{control_id:flow.control_id,action:'restore'},
+    }, fpToken);
+    assert.equal(restored.status, 200, restored.data.error);
+    assert.equal(restored.data.diagnostics.routing_control.round, 1);
+    assert.equal(restored.data.staged_id, undefined);
+    const clear = await post('/api/eda/pcb/patch', {action:'reconcile_landing',cwd:tmpWs}, revToken);
+    assert.equal(clear.data.landing_check.status, 'clear');
+    const staleReview = await post(
       '/api/eda/pcb/patch',
       { action: 'review_staged', staged_id: packStaged.data.staged_id, cwd: tmpWs },
+      revToken,
+    );
+    assert.equal(staleReview.status, 200);
+    assert.equal(staleReview.data.verdict, 'fail');
+    assert.equal(staleReview.data.pack_connectivity.stale, true);
+    const refreshed = await post(
+      '/api/eda/pcb/blocks/pack',
+      { inter_block_gap_mm: 1.0, cwd: tmpWs },
+      fpToken,
+    );
+    assert.equal(refreshed.status, 200);
+    assert.ok(refreshed.data.staged_id);
+    assert.notEqual(refreshed.data.staged_id, packStaged.data.staged_id);
+    const reviewed = await post(
+      '/api/eda/pcb/patch',
+      { action: 'review_staged', staged_id: refreshed.data.staged_id, cwd: tmpWs },
       revToken,
     );
     assert.equal(reviewed.status, 200, `review_staged failed: ${JSON.stringify(reviewed.data)}`);
@@ -1270,7 +1321,7 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
     // pcb_review lands the approved staged patch atomically (and double-apply MUST fail!)
     const landed = await post(
       '/api/eda/pcb/patch',
-      { action: 'apply', staged_id: packStaged.data.staged_id, cwd: tmpWs },
+      { action: 'apply', staged_id: refreshed.data.staged_id, cwd: tmpWs },
       revToken,
     );
     assert.equal(landed.status, 200, `pcb_review staged apply failed: ${JSON.stringify(landed.data)}`);
@@ -1281,7 +1332,7 @@ test('5. Live HTTP Block-First + CLI + Multimodal PNG + Staged Review closed loo
 
     const doubleLand = await post(
       '/api/eda/pcb/patch',
-      { action: 'apply', staged_id: packStaged.data.staged_id, cwd: tmpWs },
+      { action: 'apply', staged_id: refreshed.data.staged_id, cwd: tmpWs },
       revToken,
     );
     assert.equal(doubleLand.status, 400, 'Double-applying an already applied staged_id MUST be rejected');
