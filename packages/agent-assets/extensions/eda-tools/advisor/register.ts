@@ -60,6 +60,8 @@ export interface RegisterAdvisorOptions {
   isToolDisabledInWindow?: (toolName: string) => boolean;
   /** Optional clock override for deterministic tests. */
   nowMs?: () => number;
+  /** Optional backoff delay override (ms) for transient network retries in tests. */
+  retryDelayMs?: number;
   /** Optional diagnostic logger. */
   logger?: AdvisorLogger;
 }
@@ -210,6 +212,7 @@ const ROUTING_OR_REWORK_TOOLS = new Set<string>([
   "eda_pcb_route",
   "eda_pcb_patch",
   "eda_pcb_block_build",
+  "eda_pcb_block_pack",
   "eda_pcb_trial_edit",
   "eda_sch_place",
   "eda_sch_connect",
@@ -254,6 +257,11 @@ const WRITE_PROGRESS_TOOLS = new Set<string>([
   "edit",
 ]);
 
+export const ADVISOR_PLATEAU_STOP_LOSS_RUNS = 3;
+export const ADVISOR_PLATEAU_MIN_IMPROVEMENT_RATIO = 0.01;
+export const ADVISOR_PLATEAU_STOP_LOSS_REASON =
+  "plateau_stop_loss: 连续3轮净进展<1%，立即止损，停止盲目重跑，改用确定性尺子(qfn_escape/via_pockets/edit_explicit)或扩大局部沙盘返工/上报";
+
 interface ReworkQualitySnapshot {
   unroutedNonGnd?: number;
   drcCount?: number;
@@ -261,9 +269,11 @@ interface ReworkQualitySnapshot {
   beforeDrcCount?: number;
 }
 
-class EdaStallDetector {
+export class EdaStallDetector {
   private lastBaseline: { unroutedNonGnd?: number; drcCount?: number } | null = null;
   private stagnantReworkCalls = 0;
+  private lastPlateauUnresolved: number | undefined;
+  private plateauReworkCalls = 0;
   private pendingErrorTool: string | undefined;
   private readOnlyCallsAfterError = 0;
   private externalReason: string | undefined;
@@ -272,6 +282,8 @@ class EdaStallDetector {
   reset(): void {
     this.lastBaseline = null;
     this.stagnantReworkCalls = 0;
+    this.lastPlateauUnresolved = undefined;
+    this.plateauReworkCalls = 0;
     this.pendingErrorTool = undefined;
     this.readOnlyCallsAfterError = 0;
     this.externalReason = undefined;
@@ -280,6 +292,7 @@ class EdaStallDetector {
 
   clearPendingTrigger(): void {
     this.stagnantReworkCalls = 0;
+    this.plateauReworkCalls = 0;
     this.pendingErrorTool = undefined;
     this.readOnlyCallsAfterError = 0;
     this.externalReason = undefined;
@@ -336,6 +349,24 @@ class EdaStallDetector {
 
     // Track Signal 1: no net improvement across >= 2 routing/rework calls.
     if (isRoutingOrRework && parsed) {
+      const board = asRecord(parsed.routing_global);
+      if (board?.outcome === "preview") {
+        // Still observe sandbox routing_control stall counter on eda_pcb_block_pack previews
+        const rc = asRecord(asRecord(parsed.diagnostics)?.routing_control);
+        const rcStalled = finiteNonNeg(rc?.stalled_rounds ?? rc?.stalled);
+        if (rcStalled !== undefined && rcStalled >= ADVISOR_PLATEAU_STOP_LOSS_RUNS) {
+          this.pendingReason = `沙箱控制器连续 ${rcStalled} 轮未刷新最佳记录，请按 diagnostics.routing_control 检查责任网、改组或放宽布局。`;
+        }
+        return;
+      }
+      const stalled = finiteNonNeg(board?.stalled_rounds);
+      if (stalled !== undefined && stalled >= ADVISOR_PLATEAU_STOP_LOSS_RUNS) {
+        const strat = typeof board?.strategy === "string" && board.strategy.trim()
+          ? board.strategy.trim()
+          : "调整布线或局部布局策略";
+        this.pendingReason = `整板连续 ${stalled} 轮未刷新最佳记录，建议 ${strat}。请比较 routing_global.layout 中的替代方案。`;
+        return;
+      }
       const metrics = extractReworkMetrics(parsed);
       const curUnrouted = metrics.unroutedNonGnd;
       const curDrc = metrics.drcCount;
@@ -386,6 +417,37 @@ class EdaStallDetector {
         if (this.stagnantReworkCalls >= ADVISOR_STALL_NO_IMPROVEMENT_RUNS) {
           this.pendingReason = `no net improvement across ${this.stagnantReworkCalls} routing/rework calls (unrouted_non_gnd=${curUnrouted ?? "n/a"}, drc=${curDrc ?? "n/a"})`;
         }
+
+        // Track Plateau Stop-Loss: 3 consecutive routing/rework calls yielding < 1% net improvement
+        // while unresolved > 0 -> immediately trigger stop-loss strategy switch.
+        if (curUnrouted !== undefined) {
+          if (curUnrouted <= 0) {
+            this.plateauReworkCalls = 0;
+            this.lastPlateauUnresolved = 0;
+          } else {
+            const beforeVal =
+              metrics.beforeUnroutedNonGnd !== undefined
+                ? metrics.beforeUnroutedNonGnd
+                : this.lastPlateauUnresolved;
+            if (beforeVal === undefined) {
+              this.plateauReworkCalls = 1;
+            } else {
+              const delta = curUnrouted - beforeVal;
+              const isSubOnePercent =
+                delta >= 0 ||
+                Math.abs(delta) / Math.max(1, beforeVal) < ADVISOR_PLATEAU_MIN_IMPROVEMENT_RATIO;
+              if (isSubOnePercent) {
+                this.plateauReworkCalls += 1;
+              } else {
+                this.plateauReworkCalls = 0;
+              }
+            }
+            this.lastPlateauUnresolved = curUnrouted;
+            if (this.plateauReworkCalls >= ADVISOR_PLATEAU_STOP_LOSS_RUNS) {
+              this.pendingReason = ADVISOR_PLATEAU_STOP_LOSS_REASON;
+            }
+          }
+        }
       }
     }
   }
@@ -403,7 +465,8 @@ function classifyReadOnlyTool(
   if (toolName === "eda_pcb_tool_run") {
     const mode = typeof input?.mode === "string" ? input.mode.trim().toLowerCase() : "";
     const toolId = typeof input?.tool_id === "string" ? input.tool_id.trim().toLowerCase() : "";
-    if (mode === "cli_doc" || mode === "cli_script") return true;
+    if (mode === "cli_doc") return true;
+    if (mode === "cli_script") return input?.read_only === true;
     if (toolId.startsWith("cli.") || toolId.startsWith("analyze.")) return true;
   }
   return false;
@@ -499,6 +562,19 @@ function countNonGndUnresolved(value: unknown): number | undefined {
 
 function extractReworkMetrics(parsed: Record<string, unknown>): ReworkQualitySnapshot {
   const result: ReworkQualitySnapshot = {};
+  const board = asRecord(parsed.routing_global);
+  const estimate = asRecord(board?.estimate);
+  const hasBoardEstimate = Boolean(estimate && board?.scope === "board");
+  if (hasBoardEstimate) {
+    // Local solver output may describe a discarded patch or a subset of nets.
+    result.beforeUnroutedNonGnd = finiteNonNeg(estimate?.before);
+    result.unroutedNonGnd = finiteNonNeg(estimate?.non_gnd);
+    const official = asRecord(board?.official);
+    if (official && official.stale !== true) {
+      const offDrc = finiteNonNeg(official.drc_errors ?? official.drc);
+      if (offDrc !== undefined) result.drcCount = offDrc;
+    }
+  }
   const sources = [parsed, asRecord(parsed.meta), asRecord(parsed.analysis)].filter(
     (s): s is Record<string, unknown> => Boolean(s),
   );
@@ -508,7 +584,7 @@ function extractReworkMetrics(parsed: Record<string, unknown>): ReworkQualitySna
     const semanticDiff = asRecord(src.semantic_diff);
     if (!semanticDiff) continue;
     const diffUnrouted = asRecord(semanticDiff.unrouted_non_gnd);
-    if (diffUnrouted && result.unroutedNonGnd === undefined) {
+    if (!hasBoardEstimate && diffUnrouted && result.unroutedNonGnd === undefined) {
       result.beforeUnroutedNonGnd = finiteNonNeg(diffUnrouted.before);
       result.unroutedNonGnd = finiteNonNeg(diffUnrouted.after);
     }
@@ -518,6 +594,7 @@ function extractReworkMetrics(parsed: Record<string, unknown>): ReworkQualitySna
       result.drcCount = finiteNonNeg(diffDrc.after);
     }
   }
+  if (hasBoardEstimate) return result;
 
   // 2. Check before_unresolved / after_unresolved (place.rework_region & route.joint_reroute meta/analysis)
   for (const src of sources) {
@@ -958,6 +1035,7 @@ export function registerAdvisor(
           signal: combinedSignal,
           steps,
           nowMs,
+          retryDelayMs: opts.retryDelayMs,
           logger: opts.logger,
           detectNoConcerns: true,
         });
@@ -1141,6 +1219,7 @@ export function registerAdvisor(
         ...(closingNote ? { closingNote } : {}),
         signal,
         nowMs,
+        retryDelayMs: opts.retryDelayMs,
         logger: opts.logger,
       });
 
@@ -1457,6 +1536,7 @@ export function registerAdvisor(
       signal: args.ctx.signal,
       steps: args.steps,
       nowMs,
+      retryDelayMs: opts.retryDelayMs,
       logger: opts.logger,
       detectNoConcerns: true,
     });

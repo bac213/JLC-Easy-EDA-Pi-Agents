@@ -560,9 +560,253 @@ export function guardConnect(q: Queue, input: Row): string | undefined {
     const pinBases = new Set(pins.map(basePin));
     const targets = allWork.filter(w => w.pins.some(pin => pins.includes(key(pin)) || pinBases.has(basePin(pin))));
     if (new Set(targets.map(w => key(w.name))).size > 1 || targets.some(w => item.net && key(String(item.net)) !== key(w.name))) {
-      return "本次端点与蓝图网络不一致，请核对 wiring。";
+      return '本次端点与蓝图网络不一致，请核对 wiring。若确认是蓝图 circuit.yaml 本身引脚/网表写错，请勿弹 ask_user 找用户，直接调用 submit_artifact(task_id=当前任务ID, status="blocked", blocker_kind="blueprint_net_conflict", summary=..., suggested_fix=...) 自动上报主会话修正。';
     }
   }
+}
+
+export interface BlueprintResyncResult {
+  ok: boolean;
+  resetPlan?: boolean;
+  changedNets?: string[];
+  bomConflicts?: string[];
+  affectedCompletedBlocks?: number[];
+  error?: string;
+}
+
+/**
+ * Re-synchronizes an active script Queue in-place after the Orchestrator patches
+ * `circuit.yaml` (e.g. fixing an inverted pinout like D3.1 <-> D3.2 via
+ * `eda_sync_module_blueprint`), breaking the stale-hash deadlock without losing
+ * already-placed progress or bypassing BOM safety checks.
+ */
+export function resyncQueueWithBlueprint(
+  q: Queue,
+  locked: ReturnType<typeof lockedInput>,
+): BlueprintResyncResult {
+  const isPowerLikeName = (netName: string): boolean =>
+    /^(?:GND|AGND|DGND|PGND|CGND|SGND|GNDA|GNDD|GND_?[A-Z0-9_]+|[A-Z0-9_]+_GND|VSS[A-Z0-9_]*|VEE[A-Z0-9_]*|VCC[A-Z0-9_]*|VDD[A-Z0-9_]*|VBUS[A-Z0-9_]*|VBAT[A-Z0-9_]*|VIN[A-Z0-9_]*|VOUT[A-Z0-9_]*|VSYS[A-Z0-9_]*|VREF[A-Z0-9_]*|AVDD[A-Z0-9_]*|DVDD[A-Z0-9_]*|PVDD[A-Z0-9_]*|V[0-9]V[0-9][A-Z0-9_]*|[+-]?\d+(?:\.\d+)?V[A-Z0-9_]*)$/i.test(
+      netName.trim(),
+    );
+
+  const nothingPlacedYet = q.progress.index === 0 && q.progress.placed.length === 0;
+  const oldPartsByRef = new Map(q.plan.parts.map((p) => [key(p.ref), p]));
+  const newPartsByRef = new Map(locked.components.map((p) => [key(p.ref), p]));
+  const placedRefs = new Set<string>([
+    ...q.plan.batches.slice(0, q.progress.index).flatMap((b) => b.refs),
+    ...q.progress.placed,
+  ]);
+
+  const bomConflicts: string[] = [];
+  for (const ref of placedRefs) {
+    const oldP = oldPartsByRef.get(ref);
+    const newP = newPartsByRef.get(ref);
+    if (!newP) {
+      bomConflicts.push(`${ref} 已落盘但新蓝图已删除该器件`);
+      continue;
+    }
+    if (
+      oldP &&
+      ((oldP.lcsc && newP.lcsc && String(oldP.lcsc) !== String(newP.lcsc)) ||
+        (oldP.eda_device_uuid &&
+          newP.eda_device_uuid &&
+          String(oldP.eda_device_uuid) !== String(newP.eda_device_uuid)))
+    ) {
+      bomConflicts.push(
+        `${ref} 已落盘但新蓝图更换了物料（${String(oldP.lcsc ?? oldP.eda_device_uuid)} -> ${String(newP.lcsc ?? newP.eda_device_uuid)}）`,
+      );
+    }
+  }
+  if (bomConflicts.length > 0) {
+    return {
+      ok: false,
+      bomConflicts,
+      error: `新蓝图变更了已落盘器件的 BOM（${bomConflicts.join("；")}），请先删除/替换画布上对应旧器件或请主会话以 rework=true 重开干净施工会话。`,
+    };
+  }
+
+  // Check if ref set changed at all
+  const sameRefSet =
+    oldPartsByRef.size === newPartsByRef.size &&
+    [...oldPartsByRef.keys()].every((r) => newPartsByRef.has(r));
+
+  if (!sameRefSet && nothingPlacedYet) {
+    return { ok: true, resetPlan: true };
+  }
+
+  // Snapshot old net->pins map per batch to detect exact changed nets & affected blocks
+  const oldNetPins = new Map<string, string>();
+  const oldKindByNet = new Map<string, Work["kind"]>();
+  for (const b of q.plan.batches) {
+    for (const w of b.work) {
+      const nk = key(w.name);
+      if (!oldKindByNet.has(nk)) oldKindByNet.set(nk, w.kind);
+    }
+  }
+  for (const b of q.plan.batches) {
+    for (const w of b.work) {
+      const nk = key(w.name);
+      const prev = oldNetPins.get(nk) ? oldNetPins.get(nk)!.split(",") : [];
+      const merged = Array.from(new Set([...prev, ...w.pins.map(key)])).sort();
+      oldNetPins.set(nk, merged.join(","));
+    }
+  }
+
+  // Preserve batch partitioning for existing refs; prune deleted unplaced refs; append any new refs
+  const nextBatches: Batch[] = [];
+  const owner = new Map<string, number>();
+  for (const oldBatch of q.plan.batches) {
+    const keptRefs = oldBatch.refs.filter((r) => newPartsByRef.has(r));
+    if (keptRefs.length === 0) continue;
+    const idx = nextBatches.length;
+    nextBatches.push({
+      refs: keptRefs,
+      work: [],
+      deferred: [],
+      logicalBlockId: oldBatch.logicalBlockId,
+    });
+    for (const r of keptRefs) owner.set(r, idx);
+  }
+  const addedRefs = [...newPartsByRef.keys()].filter((r) => !owner.has(r));
+  if (addedRefs.length > 0) {
+    const MAX_BATCH_PARTS = 14;
+    for (let i = 0; i < addedRefs.length; i += MAX_BATCH_PARTS) {
+      const slice = addedRefs.slice(i, i + MAX_BATCH_PARTS);
+      const idx = nextBatches.length;
+      nextBatches.push({ refs: slice, work: [], deferred: [] });
+      for (const r of slice) owner.set(r, idx);
+    }
+  }
+  if (nextBatches.length === 0) {
+    return { ok: false, error: "新蓝图无有效器件清单，无法同步分块计划。" };
+  }
+
+  const physical = new Set((q.plan.directNets ?? []).map(key));
+  const autoDecoupledNets: string[] = [];
+  const newNetPins = new Map<string, string>();
+
+  for (const { name, pins } of locked.draft_nets) {
+    const net = key(name);
+    const byBatch = new Map<number, string[]>();
+    for (const pin of pins) {
+      const i = owner.get(refOf(pin));
+      if (i == null || !pin.includes(".")) {
+        return {
+          ok: false,
+          error: `新蓝图网络 ${name} 含未定义或格式非法引脚 "${pin}"，请上报主会话修正 circuit.yaml。`,
+        };
+      }
+      if (!byBatch.has(i)) byBatch.set(i, []);
+      byBatch.get(i)!.push(pin);
+    }
+    if (!byBatch.size) continue;
+    newNetPins.set(net, Array.from(new Set(pins.map(key))).sort().join(","));
+
+    const batchIndices = [...byBatch.keys()];
+    const distinctLogicalIds = new Set(
+      batchIndices.map((idx) =>
+        nextBatches[idx].logicalBlockId != null
+          ? `L:${String(nextBatches[idx].logicalBlockId)}`
+          : `B:${idx}`,
+      ),
+    );
+    const crossesLogicalModules = distinctLogicalIds.size > 1;
+    const prevKind = oldKindByNet.get(net);
+    const isFlag = prevKind === "flags" || isPowerLikeName(name);
+    const direction = locked.ports.get(net);
+    const dir =
+      direction === "in" ? "IN" : direction === "out" ? "OUT" : direction === "inout" ? "BI" : undefined;
+
+    let kind: Work["kind"];
+    if (crossesLogicalModules) {
+      kind = isFlag ? "flags" : "ports";
+      if (physical.has(net)) autoDecoupledNets.push(name);
+    } else {
+      kind = physical.has(net)
+        ? "nets"
+        : isFlag
+          ? "flags"
+          : dir || prevKind === "ports"
+            ? "ports"
+            : "nets";
+    }
+
+    const last = Math.max(...batchIndices);
+    for (const [i, local] of byBatch) {
+      if (kind === "nets" && i !== last) nextBatches[i].deferred.push(name);
+      else if (kind !== "nets" || pins.length > 1) {
+        nextBatches[i].work.push({
+          name,
+          kind,
+          pins: kind === "nets" ? pins : local,
+          ...(dir ? { dir } : {}),
+        });
+      }
+    }
+  }
+
+  const changedNetsSet = new Set<string>();
+  const allNetKeys = new Set([...oldNetPins.keys(), ...newNetPins.keys()]);
+  for (const nk of allNetKeys) {
+    if (oldNetPins.get(nk) !== newNetPins.get(nk)) changedNetsSet.add(nk);
+  }
+  const changedNets = [...changedNetsSet].sort();
+
+  const affectedCompletedBlocks: number[] = [];
+  for (let bi = 0; bi < Math.min(q.progress.index, nextBatches.length); bi++) {
+    const touchedByChange = nextBatches[bi].work.some((w) => changedNetsSet.has(key(w.name)));
+    if (touchedByChange) affectedCompletedBlocks.push(bi + 1);
+  }
+
+  // Update plan in-place
+  q.plan.parts = locked.components;
+  q.plan.batches = nextBatches;
+  q.plan.hash = locked.hash;
+  if (locked.shortRefs.length) q.plan.shortRefs = locked.shortRefs;
+  else delete q.plan.shortRefs;
+  if (locked.aliasGroups.length) q.plan.aliasGroups = locked.aliasGroups;
+  else delete q.plan.aliasGroups;
+  if (autoDecoupledNets.length) q.plan.autoDecoupledNets = autoDecoupledNets;
+  else delete q.plan.autoDecoupledNets;
+
+  // Clamp progress index and invalidate touched pins for any changed net in current block
+  if (q.progress.index > nextBatches.length) {
+    q.progress.index = nextBatches.length;
+  }
+  const curBatch = current(q);
+  if (curBatch) {
+    const curRefSet = new Set(curBatch.refs);
+    q.progress.placed = q.progress.placed.filter((r) => curRefSet.has(r));
+    const changedPinsInCur = new Set<string>();
+    for (const w of curBatch.work) {
+      if (changedNetsSet.has(key(w.name))) {
+        for (const p of w.pins) changedPinsInCur.add(key(p));
+      }
+    }
+    const validPinsInCur = new Set(curBatch.work.flatMap((w) => w.pins.map(key)));
+    q.progress.touched = q.progress.touched.filter(
+      (p) => validPinsInCur.has(p) && !changedPinsInCur.has(p),
+    );
+    delete q.progress.issues;
+    if (affectedCompletedBlocks.length > 0) {
+      q.progress.recheck = true;
+      q.progress.review = `蓝图已同步更新（变更网络：${changedNets.join(", ")}），且影响已完工块 ${affectedCompletedBlocks.map((i) => `#${i}`).join("、")}，请修正受影响连线后用 reviewed 复验。`;
+    } else if (changedNets.length > 0 && pending(q).length === 0) {
+      delete q.progress.recheck;
+      delete q.progress.review;
+    }
+  } else if (changedNets.length > 0) {
+    invalidate(
+      q,
+      `蓝图已同步更新（变更网络：${changedNets.join(", ")}），请核对并修复受影响连线后用 reviewed 复验。`,
+    );
+  }
+
+  return {
+    ok: true,
+    changedNets,
+    ...(affectedCompletedBlocks.length > 0 ? { affectedCompletedBlocks } : {}),
+  };
 }
 export function recordConnect(q: Queue, input: Row, result: Row) {
   if (!current(q) || result.ok !== true || pending(q).length) return;
@@ -600,6 +844,16 @@ export function reviewed(q: Queue, result: Row, page: string, uuid: string, mode
     invalidate(q, reason);
     q.progress.issues = [...problems].slice(0, 12);
     return false;
+  }
+  if (result.ok !== true) {
+    const errText = typeof result.error === "string" ? result.error.trim() : "";
+    if (errText) {
+      const codeTag =
+        typeof result.code === "string" && result.code.trim() && !errText.startsWith("[")
+          ? `[${result.code.trim()}] `
+          : "";
+      return stop(`验收回读失败（${codeTag}${errText}），请稍候用 reviewed 重试，勿重放写入。`);
+    }
   }
   if (result.ok !== true || result.netlist_source !== "schematic" || !Array.isArray(result.components) ||
       !physical || !groups || Array.isArray(groups) || typeof groups !== "object" || !liveName ||

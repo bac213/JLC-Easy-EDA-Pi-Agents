@@ -13,10 +13,15 @@ import {
 export function buildEdaPcbBlockBuildParams(env: EdaToolEnv) {
   return Type.Object({
     action: Type.Optional(
-      Type.Union([Type.Literal("build"), Type.Literal("list"), Type.Literal("delete")], {
-        description: "build（默认：构建/重塑拼块）、list（列出已构建拼块）或 delete（删除过期历史块缓存，支持 block_id / block_ids / clear_all）",
+      Type.Union([Type.Literal("build"), Type.Literal("list"), Type.Literal("delete"),
+        ...(["general", "pcb_floorplan"].includes(env.agentRole) ? [Type.Literal("plan"), Type.Literal("draft"), Type.Literal("rollback")] : [])], {
+        description: "build 成块，list 查版本和成员，delete 删除块缓存。主脑可用 plan 只读规划物理分组，draft 按 candidate_id 建草案，rollback 撤回当前分组版本。均不改变电气网表。",
       }),
     ),
+    ...(["general", "pcb_floorplan"].includes(env.agentRole)
+      ? { candidate_id: Type.Optional(Type.String({ description: "draft 选择 plan 返回的候选 id" })) }
+      : {}),
+    plan_revision: Type.Optional(Type.String({ description: "物理分组版本。草案及启用后成块、微调、删除或回退必须随请求传入当前版本。" })),
     block_id: Type.Optional(Type.String({ description: "模块拼块 ID，如 T1-power / T2-mcu / T3-io" })),
     block_ids: Type.Optional(
       Type.Array(Type.String(), { description: "action=delete 可选：批量删除的拼块 ID 列表" }),
@@ -25,15 +30,15 @@ export function buildEdaPcbBlockBuildParams(env: EdaToolEnv) {
       Type.Boolean({ description: "action=delete 可选（仅 pcb_floorplan/general）：设为 true 清空当前工程 .eda-agent/pcb-blocks 全部历史缓存块" }),
     ),
     refs: Type.Optional(
-      Type.Array(Type.String(), { description: "块内器件位号列表（省略时自动从 pcb-brief.yaml 按 block_id 查找）" }),
+      Type.Array(Type.String(), { description: "块内器件位号列表。启用物理分组时须与当前分组完全一致，省略时优先使用该分组的成员。" }),
     ),
     strategy: Type.Optional(
-      Type.String({ description: "可选：PCB 脚本工具库成块工具 ID（如 block.ic_star_micro / block.power_loop / block.edge_connector_bank / block.passive_array / block.circular_array）；省略时自动按器件特征选择最优策略" }),
+      Type.String({ description: "可选：PCB 脚本工具库成块工具 ID（如 block.ic_bus_bank / block.ic_star_micro / block.power_loop / block.edge_connector_bank / block.passive_array / block.circular_array）；省略时自动按器件特征选择最优策略（≥3 颗多脚 IC 自动走 block.ic_bus_bank）" }),
     ),
     script: Type.Optional(
       Type.String({
         description:
-          "可选：内联沙盒 JS 脚本。支持 blockBuilder.place(ref, xMm, yMm, rotationDeg, layer)、blockBuilder.placeByPin(ref, pinNum, pinXMm, pinYMm, { facingDeg?, rotationDeg?, layer? }) 与 blockBuilder.getPinOffset(ref, pinNum, rotationDeg, layer) + return blockBuilder.build()。底层(layer=2)严格采用 EasyEDA Pro 原生 Y 轴镜像 M_y（先 y=-y 再逆时针转 rotationDeg），优先用 placeByPin 免手算镜像坐标。",
+          "可选：内联沙盒 JS 脚本。支持 blockBuilder.place(ref, xMm, yMm, rotationDeg, layer)、blockBuilder.placeByPin(ref, pinNum, pinXMm, pinYMm, { facingDeg?, rotationDeg?, layer? })、blockBuilder.getPinOffset(...)、blockBuilder.sortRowByConnectivity(refs, { axis?: 'x'|'y', anchorRefs? })（按网表重心自动排齐同排排阻/芯片消除跨线）、blockBuilder.optimizeOrientations(refs?, { allow90? })（按焊盘连线自动修正背对背朝向）+ return blockBuilder.build()。底层(layer=2)严格采用 EasyEDA Pro 原生 Y 轴镜像 M_y。",
       }),
     ),
     nudges: Type.Optional(
@@ -66,7 +71,7 @@ export function buildEdaPcbBlockBuildParams(env: EdaToolEnv) {
     default_layer: Type.Optional(
       Type.Union([Type.Literal(1), Type.Literal(2)], {
         description:
-          "可选：指定本块 SMD 器件默认摆放面（1=顶层，2=底层）；传入 2 可一键将次要/阻容模块翻到底面，在宏观拼板中与顶面 SMD 模块正反叠放互不碰撞",
+          "可选：指定本块默认装配面（1=顶层，2=底层）；双面板下传 2 可对 SMD 及通孔模块（如电池盒 T1-batt、继电器、次要功率/阻容块）执行刚体镜像翻背，仅通孔焊盘占极小顶面禁区，可释放大片正面空间与顶层 SMD 叠放",
       }),
     ),
     title: Type.Optional(Type.String({ description: "可选：模块中文名称" })),
@@ -113,6 +118,12 @@ export function buildEdaPcbBlockBuildParams(env: EdaToolEnv) {
         description: "可选：已通过 pinned_world_pos_mm 定位的邻块 ID 列表，预览布线会自动避开邻块碰撞体，降低 Stage-2 全板校验降级率",
       }),
     ),
+    render_layer: Type.Optional(
+      Type.Union([Type.Number(), Type.String()], {
+        description:
+          "可选：预览 PNG 渲染层筛选（省略时默认按实际启用铜层严格分栏渲染 TOP/INNER1/INNER2/BOTTOM；传 1/2/15..20 或 'top'/'bottom'/'inner1'..'inner6' 可单独高清渲染其中一层）",
+      }),
+    ),
     params: Type.Optional(
       Type.Record(Type.String(), Type.Any(), {
         description:
@@ -149,8 +160,7 @@ export async function executeEdaPcbBlockBuild(
   if (
     rt.env.agentRole === "pcb_layout" &&
     rt.env.currentSessionId &&
-    (params.action ?? "build") !== "list" &&
-    params.action !== "delete" &&
+    (params.action ?? "build") === "build" &&
     rest?.ok === true
   ) {
     const blockObj =
@@ -193,7 +203,8 @@ export async function executeEdaPcbBlockBuild(
     const judgeScore =
       typeof activeVar?.judge_score === "number" ? activeVar.judge_score : undefined;
     const converged = collisions === 0 && judgeAlerts === 0;
-    const summaryParts = [`模块拼块 ${blockId} 已构建落盘`];
+    const summaryParts = [`模块拼块 ${blockId} 已保存`];
+    if (rest.plan_revision) summaryParts.push(`物理分组 ${rest.plan_phase} ${rest.plan_revision}`);
     if (partCount !== undefined) summaryParts.push(`${partCount} 件`);
     if (fillRatio) summaryParts.push(`填充率 ${fillRatio}`);
     if (collisions > 0) summaryParts.push(`块内碰撞 ${collisions} 处`);
@@ -233,8 +244,50 @@ export async function executeEdaPcbBlockBuild(
 
 export function buildEdaPcbBlockPackParams(canApplyPack: boolean) {
   return Type.Object({
+    plan_revision: Type.Optional(Type.String({ description: "草案或已启用物理分组的当前版本" })),
+    accept_plan: Type.Optional(Type.Boolean({ description: "主脑确认草案。只有真实板框和受影响接口通过验收才统一切换，生成待审单，不直接写板。省略时草案只试拼。" })),
+    trial_interfaces: Type.Optional(Type.Boolean({ description: "在真实板框沙箱上用 15 秒预算增量试布物理改组前后受影响的接口。超时或未通不保留试布铜线，结果见 diagnostics.interface_trial。" })),
+    joint_escape: Type.Optional(Type.Object({
+      nets: Type.Array(Type.String(), { minItems: 1, description: "本轮要接通的信号网，按全部真实焊盘验收。可同时包含块内与跨块网。" }),
+      window: Type.Optional(Type.Integer({ minimum: 0, maximum: 2, description: "0 中间、1 偏负、2 偏正，冲突时尝试其他开口。" })),
+      budget_ms: Type.Optional(Type.Integer({ minimum: 1000, maximum: 90000, description: "本轮求解上限。省略时按连接、跨块、密集焊盘和可布线层数估算 6000 至 90000 ms。验收另计。" })),
+      layers: Type.Optional(Type.Array(Type.Integer(), { minItems: 1, description: "仅限可布线层，默认按板层解析。" })),
+      first_nets: Type.Optional(Type.Record(Type.String(),Type.Array(Type.String()), { description: "按块 ID 指定优先试布的子集。" })),
+      include_power_return: Type.Optional(Type.Boolean({ description: "是否同步运行供电全端点真实铜皮试布与地回流连续性核验（默认 true；有跨块供电轨、critical_power_nets 或双层以上地回流时自动参与候选淘汰）" })),
+      power_nets: Type.Optional(Type.Array(Type.String(), { description: "可选：显式指定需实布验证的供电轨网名（省略时自动从 pcb-brief 与网表识别跨块供电轨）" })),
+      critical_power_nets: Type.Optional(Type.Array(Type.String(), { description: "可选：关键供电轨列表（自动并入必检集合，按整网全端点强校验；缺失或任一连接未通即淘汰）" })),
+      order_mode: Type.Optional(Type.Union([Type.Literal("signal_first"), Type.Literal("power_first")], { description: "可选：跨块信号与供电试布顺序（signal_first 或 power_first，默认 signal_first）" })),
+      persist_return_copper: Type.Optional(Type.Boolean({ description: "可选：双层板地回流试布产出合法 GND 铜线时是否并入补丁与检查点（默认 true；false 时仅作 sandbox_probe_only 探测）" })),
+    },{ description: "真实板框联合逃线与供电/回流实布。按位姿分配共用出口，自动验连并保存可复用子集。仅生成沙箱记录，不能同时传 trial_interfaces、apply 或 accept_plan。" })),
+    joint_escape_id: Type.Optional(Type.String({ description: "复用 diagnostics.joint_escape.checkpoint_id。可配 joint_escape 增量续布。单独传入则复验并交审，物理草案还需 accept_plan=true。" })),
+    routing_control: Type.Optional(Type.Object({
+      action: Type.Optional(Type.Union([Type.Literal("advance"),Type.Literal("status"),Type.Literal("restore")])),
+      control_id: Type.Optional(Type.String({ description: "续跑或恢复时传入上次 diagnostics.routing_control.control_id。只需另传当前 plan_revision。" })),
+      max_trials: Type.Optional(Type.Integer({ minimum:1,maximum:9,description:"首次指定比较轮数上限。省略时自动安排 3 至 6 轮，全部通过或高阶杠杆耗尽时提前停止。各轮使用相同求解上限。" })),
+      critical_nets: Type.Optional(Type.Array(Type.String(),{ description:"目标中的关键信号网，任何一个未完整验通即淘汰该候选。" })),
+      critical_power_nets: Type.Optional(Type.Array(Type.String(),{ description:"关键供电轨，自动并入必检集合并按整网全端点强验，缺失或任一连接未通即淘汰。" })),
+      allow_geometry_actions: Type.Optional(Type.Boolean({ description:"是否允许控制器按失败归因在纯沙箱内主动挪动可动阻塞阻容 (displace_blocker) 与调整瓶颈模块形状 (reshape_block)，默认 true（严守 locked_refs 与块文件不可变）" })),
+      allow_outline_compare: Type.Optional(Type.Boolean({ description:"是否允许控制器在当前板框（支持矩形与圆角矩形）停滞/无解时执行 1 次只读虚拟扩板实布对照 (compare_outline)，仅产出 outline_comparison 供 ask_user 确认，绝不自动改板框，默认 true" })),
+      allow_intra_block_takeover: Type.Optional(Type.Boolean({ description:"跨块信号+供电全端点+回流全部验通且整板仍有块内未连时，是否自动切换至块内补线并生成 <=4000 ops 分批交付队列，默认 true" })),
+    },{ description:"沙箱控制器。首次同时指定 joint_escape.nets，advance 每次按失败归因比较一个新候选（支持供电反序、power_done 回退重排、几何破局、圆角扩板对照与跨块通过后块内自动接管）。status 和 restore 不启动求解。不能同时写板或确认分组。" })),
+    required_connections: Type.Optional(
+      Type.Array(Type.Object({
+        net: Type.String({ minLength: 1 }),
+        pins: Type.Array(Type.String({ minLength: 3 }), { minItems: 2 }),
+      }), { description: "必须保留的非地端点组。每组填写网名和应当彼此接通的真实焊盘，如 U1.2、U3.4。同一焊盘只出现一次。未声明的接口不计为已验收。" }),
+    ),
     block_ids: Type.Optional(
       Type.Array(Type.String(), { description: "可选：指定参与拼板的 block_id 列表，省略则拼合全部已构建拼块" }),
+    ),
+    block_sides: Type.Optional(
+      Type.Record(
+        Type.String(),
+        Type.Union([Type.Literal("top"), Type.Literal("bottom"), Type.Literal(1), Type.Literal(2)]),
+        {
+          description:
+            "可选（双面板 double_sided 强烈推荐）：按 block_id 在沙箱内整块指定顶/底装配面（如 {\"T1-batt\": \"bottom\"}），支持通孔电池盒与 SMD 块整块刚体翻背，背面通孔器件仅在正面留极小焊盘禁区、释放绝大部分正面空间供译码/主控舒展布线",
+        },
+      ),
     ),
     inter_block_gap_mm: Type.Optional(
       Type.Number({ description: "拼块之间预留走线走廊间隙 mm，默认 1.0" }),
@@ -249,7 +302,13 @@ export function buildEdaPcbBlockPackParams(canApplyPack: boolean) {
       Type.Boolean({ description: "是否允许求解器替你切换块的历史变体，默认 false（尊重当前选定/微调变体）" }),
     ),
     legalize_only: Type.Optional(
-      Type.Boolean({ description: "纯最小位移物理合法化模式（仅消除 OBB 碰撞与越界，绝不施加弹簧拉扯；Macro 先验默认开启，手传 seed_origins_mm 时建议传 true）" }),
+      Type.Boolean({ description: "纯最小位移物理合法化模式（仅消除 OBB 碰撞与越界，绝不施加弹簧拉扯；默认 false，仅在已明确锁定部分坐标需最小位移微调时启用，避免过早锁死整板）" }),
+    ),
+    auto_nudge: Type.Optional(
+      Type.Boolean({ description: "碰撞微调合法化：拼板后若仍有未锁定块轻微碰撞，自动在 8 mm 内以 0.25 mm 精步长做板内避碰微调并在 diagnostics.auto_nudged_blocks 披露位移，默认 true；传 false 关闭" }),
+    ),
+    dynamic_streets: Type.Optional(
+      Type.Boolean({ description: "总线需求驱动的动态块间走廊：板面有空地时按两块共享非地总线数（≥4 根）自动撑开 1.5~6.0 mm 河道间隙并在 diagnostics.allocated_streets 披露（过紧时自动回退至 inter_block_gap_mm），默认开启；传 false 关闭" }),
     ),
     include_local_copper: Type.Optional(
       Type.Boolean({ description: "是否自动继承 Stage 1 沙盒预布好的块内安全铜线/过孔进入 staged_id 补丁（经全板板框/焊盘/禁盘中孔/跨块间距原子校验），默认 true" }),
@@ -259,7 +318,7 @@ export function buildEdaPcbBlockPackParams(canApplyPack: boolean) {
     ),
     style: Type.Optional(
       Type.Union([Type.Literal("auto"), Type.Literal("macro_prior"), Type.Literal("compact_flow")], {
-        description: "布局风格：auto（默认，Macro 物理合法时直接采用 Macro，同时附带 compact_flow 客观指标对比）/ macro_prior / compact_flow",
+        description: "auto 默认比较模型和几何布局。两者通过检查且指定 joint_escape 时平分本轮试布预算，按端点和整板结果选择。可指定 macro_prior 或 compact_flow。查看 macro_prior.decision 核对原因及候选指标。",
       }),
     ),
     virtual_board_mm: Type.Optional(
@@ -308,6 +367,12 @@ export function buildEdaPcbBlockPackParams(canApplyPack: boolean) {
         { description: "可选：仅将宏观预览 PNG 局部放大裁剪到指定毫米视口，便于核查板边接口与毫米级间隙" },
       ),
     ),
+    render_layer: Type.Optional(
+      Type.Union([Type.Number(), Type.String()], {
+        description:
+          "可选：预览 PNG 渲染层筛选（省略时默认分栏渲染 TOP/INNER/BOTTOM；传 1/2/15..20 或 'top'/'bottom'/'inner1'..'inner6' 可单独渲染其中一层）",
+      }),
+    ),
     ...(canApplyPack
       ? {
           apply: Type.Optional(
@@ -334,7 +399,11 @@ export async function executeEdaPcbBlockPack(
       ...params,
       ...(!canApplyPack ? { apply: false } : {}),
     },
-    isWrite ? PCB_WRITE_TIMEOUT_MS : 60000,
+    params.joint_escape || params.routing_control || params.trial_interfaces || params.joint_escape_id
+      ? 180000
+      : isWrite
+        ? PCB_WRITE_TIMEOUT_MS
+        : 90000,
     signal,
   )) as Record<string, unknown>;
   if (isWrite) describeUnconfirmedWrite(result);
@@ -356,6 +425,7 @@ export const edaPcbPatchParams = Type.Object({
     [
       Type.Literal("list_staged"),
       Type.Literal("review_staged"),
+      Type.Literal("reconcile_landing"),
       Type.Literal("dry_run"),
       Type.Literal("apply"),
       Type.Literal("undo"),
@@ -370,6 +440,7 @@ export const edaPcbPatchParams = Type.Object({
     ],
     { description: "执行动作类型" },
   ),
+  accept_observed_stamp: Type.Optional(Type.String({description:"仅 reconcile_landing 使用。核对实际板、改动来源和检查点后，确认以该次实际观测为后续基准。省略时只复核，不接受差异。"})),
   staged_id: Type.Optional(
     Type.String({ description: "action 为 review_staged / apply 时指定沙箱暂存单 ID（review_staged 省略则审最新一单）" }),
   ),
@@ -447,8 +518,8 @@ export async function executeEdaPcbPatch(
       rt.pcbTurn.lastStagedId ||
       "pcb-review";
     if (stagedId !== "pcb-review") rt.pcbTurn.lastStagedId = stagedId;
-    if (params.action === "review_staged" && rest.ready_to_land === true) {
-      rt.pcbTurn.pendingPassReview = true;
+    if (params.action === "review_staged") {
+      rt.pcbTurn.pendingPassReview = rest.ready_to_land === true;
     } else if (params.action === "apply" || params.action === "undo") {
       rt.pcbTurn.pendingPassReview = false;
     }

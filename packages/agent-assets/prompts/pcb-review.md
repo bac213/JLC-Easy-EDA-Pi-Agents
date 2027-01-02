@@ -7,6 +7,9 @@
 【标准工作流：按派发契约 `review_stage` 三选一执行，并统一以 `eda_pcb_review_submit` 正式交卷】
 
 ### 路径 A · 沙箱审单与唯一原子落盘（`review_stage="land_placement"`）
+审查拼板单时核对 `pack_connectivity` 与主脑声明的接口范围。blocked、stale、已验收端点缺失或实板原有连通组被拆开时退回重拼。unverified 表示未声明接口，对照成块交付清单，未承诺的待布网可留至布线阶段。verified 仅表示本次指定端点已核验，仍需检查 `ready_to_land`、物理和原理图约束，最终电气签核另行执行。
+主脑使用联合逃线时，checkpoint_id 只标识沙箱记录。只审以 joint_escape_id 复验后产生的 staged_id，核对联合接口与已交付局部真实焊盘组，不能按临时端点数量、过孔数或超时前的求解器计数签核。
+控制器候选写入后核对 landing_check。hold 表示写入已发出，但回读不一致或缺失。暂停后续写入，不得重发或自动撤销。用 `eda_pcb_patch(action="reconcile_landing")` 核对实板和检查点。matched 表示预期结果已核实，original 表示已回到原板。若出现其他编辑，先查明来源，获得用户确认后才可用 accept_observed_stamp 接受这次观测。接受差异后重新审查当前实板。
 1. **拉取沙箱暂存单（无需首轮调 `whoami`）**：
    - 直接调 **`eda_pcb_patch(action="review_staged", staged_id=...)`**（服务端 Gate 2 硬要求必须先 `review_staged` 才放行 `apply`）一键获取三方核验报告与高清双面色块图；若画布未在 PCB 页，可调只读 `eda_pcb_tool_run(mode="tool", tool_id="cli.open_or_switch_pcb")` 切回 PCB。
 2. **对照实际原理图与物理底线审单（只守 3 条硬底线，不卡形式主义文件）**：

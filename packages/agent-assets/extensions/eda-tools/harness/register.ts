@@ -201,9 +201,19 @@ export function registerHarnessEfficiency(
     return undefined;
   });
 
-  // Passive dead-end capture on tool_result for external EDA constraint ledger
+  // Passive dead-end capture + repeated unchanged `read` polling guard on tool_result
   pi.on("tool_result", (event) => {
-    earlyCompact.observeToolResult(event.toolName, event.content, Boolean(event.isError));
+    const warning = earlyCompact.observeToolResult(
+      event.toolName,
+      event.content,
+      Boolean(event.isError),
+      (event as { input?: Record<string, unknown> }).input,
+    );
+    if (!warning) return undefined;
+    const blocks = Array.isArray(event.content) ? event.content : [];
+    return {
+      content: [...blocks, { type: "text" as const, text: warning }],
+    };
   });
 
   // Read-only prefix stability diagnostics via compareContextPrefix

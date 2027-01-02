@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   applyDirectNetsToCurrentBlock,
   blockWork, current, describe, guardConnect, guardPlace, guardSandbox, invalidate, lockedInput, nextParts, pending, readyForCheck, recordCommit, recordConnect,
-  recordPlace, reconcilePlacement, reviewed, reviewRefs, schedule, type Queue, type ReviewMode,
+  recordPlace, reconcilePlacement, resyncQueueWithBlueprint, reviewed, reviewRefs, schedule, type Queue, type ReviewMode,
 } from "./schBlocks";
 import type { ScriptActiveTelemetry } from "./cotGuard";
 
@@ -374,7 +374,12 @@ export function registerSchScript(
       for (const page of queues.keys()) {
         const receipt = await exclusive({ ...call, page }, async (_, q, commit) => {
           if (!q) return { ok: true };
-          if (changed(q, call.cwd)) return failure("蓝图已变更或不可读，请重新核对。", q);
+          if (changed(q, call.cwd)) {
+            return failure(
+              '蓝图 circuit.yaml 已更新，请先调用 eda_sch_place(block_action="status") 同步最新蓝图并核对现场后再提交。',
+              q,
+            );
+          }
           // If all blocks' parts are placed and the final block is ONLY waiting on a post-edit recheck
           // (no unresolved electrical_issues from an earlier failed review), auto-verify right here instead
           // of forcing a redundant `block_action="reviewed"` round-trip before `submit_artifact`!
@@ -437,7 +442,71 @@ export function registerSchScript(
     place(params: Place, call: Call) {
       return exclusive(call, async (page, q, commit) => {
         const action = params.block_action;
-        if (q && changed(q, call.cwd)) return failure("蓝图已变更或不可读，请停止施工，重新核对任务和现场。", q);
+        if (q && changed(q, call.cwd)) {
+          // Explicit read/sync via `block_action="status"` (or `preview_only=true` before any parts
+          // are placed) safely resyncs the cached block queue with an Orchestrator-revised `circuit.yaml`
+          // instead of deadlocking forever. Blind writes still fail fast until status resyncs!
+          const nothingPlacedYet = q.progress.index === 0 && q.progress.placed.length === 0;
+          if (action === "status" || (params.preview_only && nothingPlacedYet)) {
+            let latest: ReturnType<typeof lockedInput>;
+            try {
+              latest = lockedInput(call.cwd, q.plan.task || task);
+            } catch (err) {
+              return failure(
+                `蓝图 circuit.yaml 不可读或校验失败（${err instanceof Error ? err.message : String(err)}），请调用 submit_artifact(status="blocked", ...) 上报主会话修复。`,
+                q,
+              );
+            }
+            const resynced = resyncQueueWithBlueprint(q, latest);
+            if (!resynced.ok) {
+              return failure(resynced.error ?? "蓝图同步失败，请上报主会话处理。", q);
+            }
+            if (resynced.resetPlan) {
+              queues.delete(page);
+              telemetryByPage.delete(page);
+              if (action === "status") {
+                return {
+                  ok: true,
+                  has_plan: false,
+                  blueprint_resynced: true,
+                  reset_plan: true,
+                  note: "检测到蓝图 BOM 清单已变更且当前尚未落件，已重置旧分块计划；请重新调用 eda_sch_place(preview_only=true) 生成最新分块计划。",
+                  block: {
+                    total: 0,
+                    phase: "none",
+                    next: "请调用 eda_sch_place(preview_only=true) 按最新蓝图重新生成分块计划。",
+                  },
+                };
+              }
+              // Fall through to normal preview_only=true with `q = undefined` semantics below!
+              q = undefined;
+            } else {
+              commit(q, true);
+              updateTelemetry(page, q, "reviewed");
+              if (action === "status") {
+                return {
+                  ok: true,
+                  has_plan: true,
+                  blueprint_resynced: true,
+                  ...(resynced.changedNets?.length ? { changed_nets: resynced.changedNets } : {}),
+                  ...(resynced.affectedCompletedBlocks?.length
+                    ? { affected_completed_blocks: resynced.affectedCompletedBlocks }
+                    : {}),
+                  note:
+                    resynced.changedNets && resynced.changedNets.length > 0
+                      ? `已同步最新 circuit.yaml 蓝图（变更网络：${resynced.changedNets.join(", ")}），请按最新 wiring 继续连线或复验。`
+                      : "已同步最新 circuit.yaml 蓝图哈希，请继续当前块施工。",
+                  block: describe(q),
+                };
+              }
+            }
+          } else {
+            return failure(
+              '蓝图 circuit.yaml 已变更，为避免按旧网表误写已拦截本次操作；请先调用 eda_sch_place(block_action="status") 同步最新蓝图后再继续施工。',
+              q,
+            );
+          }
+        }
         if (q && !current(q) && action === "status") {
           if (!await verify(q, page, call)) {
             commit(q);
@@ -699,7 +768,12 @@ export function registerSchScript(
       return exclusive(call, async (page, q, commit) => {
         if (q) {
           if (checkCanvas.has(q)) return failure("请先用 block_action=status 核对图面。", q);
-          if (changed(q, call.cwd)) return failure("蓝图已变更或不可读，请先核对。", q);
+          if (changed(q, call.cwd)) {
+            return failure(
+              '蓝图 circuit.yaml 已变更，请先调用 eda_sch_place(block_action="status") 同步最新蓝图与 wiring 后再连线。',
+              q,
+            );
+          }
           const error = guardConnect(q, params);
           if (error) return failure(error, q);
         }

@@ -107,6 +107,8 @@ import {
   executeSubmitArtifact,
   edaSyncModuleBlueprintParams,
   executeEdaSyncModuleBlueprint,
+  edaEcoPinSwapParams,
+  executeEdaEcoPinSwap,
   askUserParams,
   executeAskUser,
 } from "./handlers/workflow";
@@ -790,7 +792,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
             ? "主会话受控修订口子：修订 modules/<task_id>/circuit.yaml 和/或 design.md（支持 write_mode='replace'|'append' 与 finalize=false 分步暂存，finalize=true 时执行 Zod 与电气自检并保持任务当前状态不变）。"
             : AGENT_ROLE === "audit"
               ? "图页整理与全图复核完成后，将 Markdown 审计报告落盘至 .eda-agent/audit-report.md（支持 finalize=false + write_mode='replace'|'append' 分段写入长报告；最后一次调用 finalize=true 完成归档至 .eda-agent/audits/ 并自动唤醒主会话）。"
-              : "脚本绘制并回读自检完成后，将验收结论追加写入 modules/<task_id>/design.md（支持 finalize=false 分段追加，最后 finalize=true 标记为 completed 并唤醒主会话；无权覆写 circuit.yaml）。",
+              : "脚本绘制并回读自检完成后，将验收结论追加写入 modules/<task_id>/design.md（支持 finalize=false 分段追加，最后 finalize=true 标记为 completed 并唤醒主会话；无权覆写 circuit.yaml）。遇蓝图引脚/网表写错、库符号冲突、UUID 失效或工具门禁阻断时，请传 status='blocked' + blocker_kind + summary + suggested_fix 立即上报唤醒主会话（编排）修正，严禁弹 ask_user 打断用户。",
       parameters: buildSubmitArtifactParams(ENV),
       execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
         executeSubmitArtifact(rt, params, signal, ctx),
@@ -807,6 +809,27 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       parameters: edaSyncModuleBlueprintParams,
       execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
         executeEdaSyncModuleBlueprint(rt, params, signal, ctx),
+    });
+  }
+
+  // 6.6 P1 PCB<->SCH Equivalent Pin/Channel Swap ECO closed loop
+  if (
+    AGENT_ROLE === "pcb_floorplan" ||
+    AGENT_ROLE === "pcb_layout" ||
+    AGENT_ROLE === "pcb_review" ||
+    AGENT_ROLE === "orchestrator" ||
+    AGENT_ROLE === "script" ||
+    AGENT_ROLE === "audit" ||
+    AGENT_ROLE === "general"
+  ) {
+    pi.registerTool({
+      name: "eda_eco_pin_swap",
+      label: "PCB↔原理图 等价引脚/排阻通道交换 ECO",
+      description:
+        "管理并落地由 `analyze.pin_swap_candidates` 生成的等价引脚/排阻通道 0 交叉换脚 ECO 提案（严格图同构 + BOM 零变更）：`list`/`inspect` 查提案 → `apply_blueprint` 锁死 BOM 同步回写 `circuit.yaml` → `apply_schematic` 在原理图页原子交换独立网络标签/端口（遇直接硬连线自动保护回退并输出 `sch_handoff_brief` 交原理图侧改线）→ `sync_to_pcb` 拉回 PCB 并逐脚核验全部焊盘已切换。",
+      parameters: edaEcoPinSwapParams,
+      execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
+        executeEdaEcoPinSwap(rt, params, signal, ctx),
     });
   }
 
@@ -1130,7 +1153,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_pcb_block_build",
       label: "局部异形成块或单块重塑（ModuleBlock）",
       description:
-        "Block-First 局部成块工具：脱离板框在纯局部坐标系 (0,0) 为单个功能模块生成边界清晰的异形大拼块 ModuleBlock（精确子矩形碰撞体 collisionRects[]、真实凹凸边界出线口 ports[]、fillRatio 与多变体，绝不用假外接矩形替代）。自动无感运行 Micro + Micro-Judge + 毫秒级 Rust ROUTE3D 真实线宽沙盒预览布线（识别真实焊盘大小、封装内 NPTH 定位孔与元件腹下走线通道，按每网线宽/间距检查真实铜皮体积碰撞），返回 CAM 级语义色块 PNG。支持 PCB 脚本工具库内置成块器、已沉淀脚本、内联沙盒 script 或原地微调 nudges（微调保持原坐标系不漂移）；传 action=\"list\" 查看全部已构建拼块。",
+        "Block-First 局部成块工具：脱离板框在纯局部坐标系 (0,0) 为单个功能模块生成边界清晰的异形大拼块 ModuleBlock（精确子矩形碰撞体 collisionRects[]、真实凹凸边界出线口 ports[]、fillRatio 与多变体，绝不用假外接矩形替代）。自动无感运行 Micro + Micro-Judge + 毫秒级 Rust ROUTE3D 真实线宽沙盒预览布线（识别真实焊盘大小、封装内 NPTH 定位孔与元件腹下走线通道，按每网线宽/间距检查真实铜皮体积碰撞），返回 CAM 级语义色块 PNG。支持 PCB 脚本工具库内置成块器、已沉淀脚本、内联沙盒 script 或原地微调 nudges（微调保持原坐标系不漂移）；传 action=\"list\" 查看全部已构建拼块。主脑首次派工前用 action=plan 检查分组，选用候选时以 draft 建草案，后续携带 plan_revision，必要时 rollback。",
       parameters: buildEdaPcbBlockBuildParams(ENV),
       execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
         executeEdaPcbBlockBuild(rt, params, signal, ctx),
@@ -1143,7 +1166,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
       name: "eda_pcb_block_pack",
       label: "宏观异形搭积木拼板（Macro + 非矩形沙箱色块图）",
       description:
-        "Block-First 宏观搭积木沙箱工具：以 Macro ONNX 整板先验（含已钉死块 Lock Inpainting）及 Agent 给定坐标为主权基准，仅做最小位移 OBB 刚体避碰与异形板框/挖槽合法化（块级刚体旋转仅支持 0/90/180/270°；任意径向角度须在块内计算）。存在底面器件时自动渲染左右并排 TOP/BOTTOM 双面高清色块图（去全局电源蜘蛛网、标明精准碰撞编号 C1..CN），顶层返回 diagnostics（碰撞对/越界/正反面利用率/逐块位移 displacement_mm/降级铜皮明细）与暂存单号 staged_id。",
+        "Block-First 宏观搭积木沙箱工具：以 Macro ONNX 整板先验（含已钉死块 Lock Inpainting）及 Agent 给定坐标为主权基准，仅做最小位移 OBB 刚体避碰与异形板框/挖槽合法化（块级刚体旋转仅支持 0/90/180/270°；任意径向角度须在块内计算）。存在底面器件时自动渲染左右并排 TOP/BOTTOM 双面高清色块图（去全局电源蜘蛛网、标明精准碰撞编号 C1..CN），顶层返回 diagnostics（碰撞对/越界/正反面利用率/逐块位移 displacement_mm/降级铜皮明细）与暂存单号 staged_id。可用 joint_escape 分配共同出口、试布并保存完整信号网，传 joint_escape_id 续布或复验。物理草案在复验时加 accept_plan=true 统一切换。多方案比较时配合 routing_control，逐轮试布、保留最佳并在未改善时恢复。",
       parameters: buildEdaPcbBlockPackParams(canApplyPack),
       execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
         executeEdaPcbBlockPack(rt, params, signal, ctx, canApplyPack),
@@ -1159,7 +1182,7 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
         : "沙箱终审对照 / 原子落盘 / 实板 DRC 与导出（pcb_review 专属闸门）",
       description: isSilkOnly
         ? "pcb_silkscreen 专属的只读真板 2D/3D 截图与自身丝印检查点撤销工具：仅开放 screenshot（支持 mode_3d 与 zoom_region_mm）、list_undo 与 undo（硬锁保护铜皮与布局检查点，绝不允许改动电气图元）。"
-        : "pcb_review 专属的「沙箱→实板」唯一落盘闸门与验收工具：支持列出待审沙箱方案 (list_staged)、对照实际原理图与全板 Micro-Judge 审单并出高清色块图 (review_staged)、审毕经用户确认后按 staged_id 或 patch 原子落盘到实际 PCB (apply)、LIFO 一键撤销 (undo / list_undo)、3 次问题熔断追踪 (record_attempt / breaker_status)，以及实板官方详细分组 DRC (detailed_drc)、精准剩余飞线 (ratlines)、2D/3D 真板截图 (screenshot) 与制板文件导出 (export)。",
+        : "pcb_review 专属的「沙箱→实板」唯一落盘闸门与验收工具：支持列出待审沙箱方案 (list_staged)、对照实际原理图与全板 Micro-Judge 审单并出高清色块图 (review_staged)、审毕经用户确认后按 staged_id 或 patch 原子落盘到实际 PCB (apply)、落盘后实板回读核对与挂起解除 (reconcile_landing，支持 accept_observed_stamp)、LIFO 一键撤销 (undo / list_undo)、3 次问题熔断追踪 (record_attempt / breaker_status)，以及实板官方详细分组 DRC (detailed_drc)、精准剩余飞线 (ratlines)、2D/3D 真板截图 (screenshot) 与制板文件导出 (export)。",
       parameters: (isSilkOnly ? edaPcbSilkPatchParams : edaPcbPatchParams) as typeof edaPcbPatchParams,
       execute: (_toolCallId, params, signal, _onUpdate, ctx) =>
         executeEdaPcbPatch(rt, params, signal, ctx),
@@ -1244,12 +1267,12 @@ export default function edaToolsExtension(pi: ExtensionAPI) {
     const canApplyTool = AGENT_ROLE === "pcb_floorplan" || AGENT_ROLE === "pcb_silkscreen" || AGENT_ROLE === "general";
     const toolRunDesc =
       AGENT_ROLE === "pcb_layout"
-        ? "PCB 脚本工具库 L3 局部纯沙盒执行器（仅限 block 局部成块与 analyze 只读诊断，严禁生成整板补丁或写实板）：1) mode='tool'（传 tool_id）：运行 PCB 脚本工具库成块器（如 block.circular_array / block.ic_star_micro）或只读诊断（analyze.micro_judge，支持传 block_id）；2) mode='sandbox'（传 script）：在隔离纯 VM 沙盒用只读 pcb/geometry/blockBuilder 产出本绑定模块的 ModuleBlock（自动返回局部色块 PNG）或只读诊断。"
+        ? "PCB 脚本工具库 L3 局部纯沙盒执行器（严禁写实板，仅限 apply=false 纯沙箱成块、局部返工与只读诊断）：1) mode='tool'（传 tool_id）：运行成块器（block.ic_bus_bank / block.ic_star_micro / block.circular_array 等）、局部返工与对齐尺子（place.rework_region / place.relative / place.array / route.joint_reroute，限 apply=false）或只读诊断（analyze.micro_judge / analyze.part_escape_hints 等）；2) mode='sandbox'（传 script）：在隔离纯 VM 沙盒用只读 pcb/geometry/blockBuilder 产出本绑定模块的 ModuleBlock（自动返回局部色块 PNG）或只读诊断。"
         : AGENT_ROLE === "pcb_review"
-          ? "PCB 脚本工具库 L3 纯只读终审诊断与查板执行器（严禁微操改板！仅支持 mode='tool'）：仅限运行只读诊断工具（analyze.micro_judge / analyze.diagnose_bus / analyze.bottleneck）与白名单只读查板/切屏工具（cli.open_or_switch_pcb / cli.board_info / cli.board_outline_read / cli.layers_stackup_read / cli.design_rules_summary / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read）。严禁调用布线/铺铜/丝印/写板 CLI，发现问题一律结构化打回 pcb_floorplan！"
+          ? "PCB 脚本工具库 L3 纯只读终审诊断与查板执行器（严禁微操改板！仅支持 mode='tool'）：仅限运行只读诊断工具（analyze.micro_judge / analyze.diagnose_bus / analyze.bottleneck / analyze.routing_global）与白名单只读查板/切屏工具（cli.open_or_switch_pcb / cli.board_info / cli.board_outline_read / cli.layers_stackup_read / cli.design_rules_summary / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read）。严禁调用布线/铺铜/丝印/写板 CLI，发现问题一律结构化打回 pcb_floorplan！"
           : isSilkOnly
             ? "PCB 丝印与板面美工专属执行器（仅支持 mode='tool'，服务端强制铜皮不可变硬锁）：支持 silk.preview（只读双面丝印专图与空白区扫描）、silk.auto_designators（工业级分面摆位号）、silk.auto_annotations（排针引脚/交互/极性/铭牌标注）、silk.draw_svg（SVG 矢量/彩印绘图）、silk.annotate（声明式单件/文字/框线/填充/贴图精修，传 apply=true 原子写入实板或省略预演看图）以及白名单只读查板工具（cli.open_or_switch_pcb / cli.board_info / cli.board_outline_read / cli.components_summary_read / cli.components_geometry_read）。"
-            : "PCB 脚本工具库 L3、全板布线/铺铜/电气精修与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用全板电气施工工具（route.rust_3d / route.bus_plan / route.tune_* / coil.planar_spiral / route.gloss_tracks / route.ripup_nets / via.stitch_gnd / via.add / via.nudge_off_pad / via.resize / pour.gnd_plane，传 apply=true 原子写入实板或省略暂存为 staged_id）、高频 CLI JS 脚本（cli.open_or_switch_pcb / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read 及所有已沉淀微调脚本）、成块器（block.*）或诊断（analyze.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：三步渐进查本机权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放实机 EasyEDA CLI 接口（覆盖切屏/建板、叠层/规则与图元快速微调）；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
+            : "PCB 脚本工具库 L3、全板布线/铺铜/电气精修与全量开放 EasyEDA CLI 统一入口（自动推断 mode，临时脚本直接即写即跑、无需先 eda_pcb_tool_save）：1) mode='tool'（传 tool_id）：1 步调用全板电气施工与确定性尺子工具（place.array / place.relative / place.rework_region / route.qfn_escape / route.power_fanout / route.bus_river / route.rust_3d / route.joint_reroute / route.edit_explicit / route.prune_redundant / route.gloss_45 / route.bus_plan / route.tune_* / coil.planar_spiral / route.gloss_tracks / route.ripup_nets / via.stitch_gnd / via.add / via.nudge_off_pad / via.resize / pour.gnd_plane，传 apply=true 原子写入实板或省略暂存为 staged_id）、只读诊断（analyze.routing_global / analyze.congestion_probe / analyze.via_pockets / analyze.bundle_inspect / analyze.part_escape_hints / analyze.micro_judge）、高频 CLI JS 脚本（cli.open_or_switch_pcb / cli.import_changes / cli.board_info / cli.design_rules_summary / cli.board_outline_read / cli.layers_stackup_read / cli.components_summary_read / cli.components_geometry_read / cli.drc_ratlines_read 及已沉淀脚本）与成块器（block.*）；2) mode='cli_doc'（传 doc_search 或 doc_class+doc_method）：三步渐进查本机权威 API/格式文档；3) mode='cli_script'（传 script，即写即跑）：全量开放实机 EasyEDA CLI 接口；4) mode='sandbox'（传 script）：隔离纯 VM 沙盒编写局部成块或只读诊断脚本。";
     pi.registerTool({
       name: "eda_pcb_tool_run",
       label: "统一执行器（PCB 脚本工具库 / 沙盒脚本 / 全量 CLI 查文档与脚本）",

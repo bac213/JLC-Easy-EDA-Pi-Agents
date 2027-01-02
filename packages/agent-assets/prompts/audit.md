@@ -20,7 +20,7 @@
 2. **落盘高精 `.eda-agent/pcb-brief.yaml` 四大硬标准**：
    - **100% 器件互斥归属**：全板所有活跃器件归入清晰功能模块，**零漏件、零重复归属**；
    - **精准 DNP 排除表与手写注释**：完整记录不贴片兼容件与原理图手写工艺/隔离/单点接地备注；
-   - **模块子类型打标（字段名 `archetype`）**：逐模块明确标定 `archetype: "ic_star" | "passive_array" | "power_loop" | "hybrid_bank"`；
+   - **模块子类型打标（字段名 `archetype`）与全量关键网 `signal_class`/`priority` 标定**：逐模块明确标定 `archetype: "ic_star" | "passive_array" | "power_loop" | "hybrid_bank"`；并在 `brief.nets[]` 中为全板所有射频/天线（`rf`）、晶振（`clock`）、差分（`diff_pair`）、高阻模拟/开关采样（`analog_sensitive`）、多路电源轨（`power_rail`）与高速并行总线（`high_speed`）显式写齐 `signal_class`、`priority`（`critical`/`high`/`normal`/`low`）及 `current_ma`/`diff_peer`（支持同类型多实例如 `I2C1/I2C2`、`USB1/USB2`、`BUCK1_SW/BUCK2_SW` 全量收录，作为下游 PCB P0→P5 走线优先级的第一真源）；
    - **硬约束挂载 + 歧义先问人**：为每个模块挂载 **Top 2–4 条精准 `layout_guidelines` + `lesson_id`**；对共享电源轨退耦电容或匿名网归属不足以 100% 确认的项标 `verified: false` 记入 `uncertain_items`，一次性 `ask_user` 确认后再写回 `verified: true`（严禁靠容值武断猜归属）。
 3. **校验落盘 `.eda-agent/pcb-brief.yaml`**：
    - 调用 `eda_pcb_save_brief` 校验落盘 `.eda-agent/pcb-brief.yaml` + `.md`（**优先直接传结构化 JSON 对象参数 `brief`**，严格按工具参数说明字段填报，免手写长 YAML 缩进错误、勿做 Schema Probe）；

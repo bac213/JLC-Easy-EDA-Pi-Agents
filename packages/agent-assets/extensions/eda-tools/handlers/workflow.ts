@@ -102,6 +102,65 @@ export async function executeEdaSyncModuleBlueprint(
   return asTextResult(result, result?.ok === false);
 }
 
+export const edaEcoPinSwapParams = Type.Object({
+  action: Type.Union(
+    [
+      Type.Literal("list"),
+      Type.Literal("inspect"),
+      Type.Literal("apply_blueprint"),
+      Type.Literal("apply_schematic"),
+      Type.Literal("sync_to_pcb"),
+      Type.Literal("verify_pcb"),
+    ],
+    {
+      description:
+        "PCB↔SCH 等价引脚/排阻通道交换 ECO 操作（严格角色隔离）：list/inspect（查看提案与引脚映射）；apply_blueprint（仅 SCH 编排/audit：BOM 不可变同步 circuit.yaml）；apply_schematic（仅负责该页的 script/audit：在原理图页原子互换独立网络标号/端口，遇直连硬线自动零修改保护并输出 sch_handoff_brief 供脚本改线）；sync_to_pcb（仅 PCB 编排：通过官方 importChanges 从原理图导入同步 PCB 并逐脚复验）；verify_pcb（只读核验 PCB 焊盘网表）。PCB 编排发起换脚请走 subsession(action='request_sch_eco', eco_id=...)",
+    },
+  ),
+  eco_id: Type.Optional(
+    Type.String({
+      description: "inspect / apply_blueprint / apply_schematic / sync_to_pcb / verify_pcb 必填：由 analyze.pin_swap_candidates 生成的 eco_id",
+    }),
+  ),
+  target_page: Type.Optional(
+    Type.String({
+      description: "apply_schematic 可选：目标原理图页名称（如 P5_Time_Display），省略时操作当前打开的原理图页",
+    }),
+  ),
+  dry_run: Type.Optional(
+    Type.Boolean({
+      description: "apply_schematic 可选：设为 true 仅预检所有待换引脚是否为独立可交换标签/端口，不写原理图",
+    }),
+  ),
+  schematic_uuid: Type.Optional(
+    Type.String({ description: "sync_to_pcb 可选：显式原理图 UUID，省略时自动从当前板反查" }),
+  ),
+  force: Type.Optional(
+    Type.Boolean({ description: "sync_to_pcb 可选：传给 importChanges 的 force 参数，默认 true" }),
+  ),
+  session: Type.Optional(Type.String({ description: "sync_to_pcb / verify_pcb 可选：PCB 会话 ID" })),
+});
+
+export async function executeEdaEcoPinSwap(
+  rt: EdaToolRuntime,
+  params: Static<typeof edaEcoPinSwapParams>,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionToolContext,
+) {
+  const timeoutMs =
+    params.action === "apply_schematic" || params.action === "sync_to_pcb" ? 60000 : 25000;
+  const result = (await rt.postJson(
+    "/api/workflow/eco/pin-swap",
+    {
+      cwd: ctx.cwd,
+      ...params,
+    },
+    timeoutMs,
+    signal,
+  )) as { ok?: boolean };
+  return asTextResult(result, result?.ok === false);
+}
+
 export const updatePlanParams = Type.Object({
   plan_yaml: Type.String({
     description: "符合 PlanYamlSchema 的完整 YAML 1.2 文本（含 project / version / tasks）",
@@ -146,29 +205,58 @@ export function buildSubsessionParams(env: EdaToolEnv) {
         ? Type.Union(
             [
               Type.Literal("dispatch"),
+              Type.Literal("request_sch_eco"),
               Type.Literal("status"),
               Type.Literal("message"),
               Type.Literal("close"),
             ],
             {
               description:
-                "操作类型：dispatch（派发 pcb_layout / pcb_review 或缺失 brief 时的 project audit）、status（查子会话进度与回执，默认隐藏已关闭子会话）、message（向直属子会话发返工/跟进指令）、close（归档/关闭废弃或已完成子会话，避免污染列表）",
+                "操作类型：dispatch（派发 pcb_layout / pcb_review / pcb_silkscreen 或缺失 brief 时的 project audit）、request_sch_eco（将 analyze.pin_swap_candidates 生成的等价换脚 ECO 工单投递给同工程顶层 SCH 编排，由其同步蓝图并唤醒原负责脚本返工，完工后自动回调唤醒你执行 sync_to_pcb）、status（查子会话进度与回执，默认隐藏已关闭子会话）、message（向直属子会话发返工/跟进指令）、close（归档/关闭废弃或已完成子会话，避免污染列表）",
             },
           )
-        : Type.Union(
-            [
-              Type.Literal("dispatch"),
-              Type.Literal("handoff_to_pcb"),
-              Type.Literal("status"),
-              Type.Literal("message"),
-              Type.Literal("lock"),
-              Type.Literal("close"),
-            ],
-            {
-              description:
-                "操作类型：dispatch（派发子会话）、handoff_to_pcb（SCH 交棒 PCB：在 PCB 分组下新建独立顶层 PCB 编排主会话，SCH 编排随后退场）、status（查子会话进度与回执）、message（向直属子会话发返工/跟进指令）、lock（SCH 验收锁定选型）、close（归档/关闭废弃子会话）",
-            },
-          ),
+        : env.agentRole === "orchestrator"
+          ? Type.Union(
+              [
+                Type.Literal("dispatch"),
+                Type.Literal("handoff_to_pcb"),
+                Type.Literal("complete_sch_eco"),
+                Type.Literal("status"),
+                Type.Literal("message"),
+                Type.Literal("lock"),
+                Type.Literal("close"),
+              ],
+              {
+                description:
+                  "操作类型：dispatch（派发子会话）、handoff_to_pcb（SCH 交棒 PCB：在 PCB 分组下新建独立顶层 PCB 编排主会话，SCH 编排随后退场）、complete_sch_eco（等价换脚 ECO 的原负责脚本返工验收完工后，自动回调唤醒等待中的 PCB 编排执行 sync_to_pcb 官方原理图导入同步）、status（查子会话进度与回执）、message（向直属子会话发返工/跟进指令）、lock（SCH 验收锁定选型）、close（归档/关闭废弃子会话）",
+              },
+            )
+          : Type.Union(
+              [
+                Type.Literal("dispatch"),
+                Type.Literal("handoff_to_pcb"),
+                Type.Literal("request_sch_eco"),
+                Type.Literal("complete_sch_eco"),
+                Type.Literal("status"),
+                Type.Literal("message"),
+                Type.Literal("lock"),
+                Type.Literal("close"),
+              ],
+              {
+                description:
+                  "操作类型：dispatch（派发子会话）、handoff_to_pcb（SCH 交棒 PCB）、request_sch_eco（PCB 向 SCH 编排发起等价换脚 ECO）、complete_sch_eco（SCH 编排向 PCB 编排回调 ECO 完工）、status（查子会话进度与回执）、message（向直属子会话发返工/跟进指令）、lock（SCH 验收锁定选型）、close（归档/关闭废弃子会话）",
+              },
+            ),
+    eco_id: Type.Optional(
+      Type.String({
+        description: "request_sch_eco / complete_sch_eco 必填：由 analyze.pin_swap_candidates 生成的 ECO 编号",
+      }),
+    ),
+    summary: Type.Optional(
+      Type.String({
+        description: "complete_sch_eco 可选：向 PCB 编排汇报原理图换脚返工与页级验收结果摘要",
+      }),
+    ),
     task_id: Type.Optional(
       Type.String({
         description: "dispatch(selection/library/script) 与 lock 必填：plan.yaml 中的任务 ID，如 T1-power；dispatch(audit/pcb_*) 与 handoff_to_pcb 可省略",
@@ -352,6 +440,8 @@ export async function executeSubsession(
       action: params.action,
       parent_session_id: rt.env.currentSessionId || undefined,
       cwd: ctx.cwd,
+      eco_id: params.eco_id,
+      summary: params.summary,
       task_id: params.task_id,
       role: params.role,
       audit_scope: params.audit_scope,
@@ -463,13 +553,40 @@ export function buildSubmitArtifactParams(env: EdaToolEnv) {
           task_id: Type.String({
             description: "必填：plan.yaml 中的任务 ID，如 T1-power",
           }),
+          status: Type.Optional(
+            Type.Union([Type.Literal("completed"), Type.Literal("blocked")], {
+              description:
+                "提交状态：默认 'completed'（全页完工验收后交付）；当遇到蓝图 circuit.yaml 引脚/网表写错、库符号冲突、器件 UUID 失效或工具门禁阻断且脚本无权修改蓝图时，传 'blocked' 立即自动上报回调主会话（编排）裁决修正（跳过完工校验、不标记 completed、禁止用 ask_user 打断用户）",
+            }),
+          ),
+          blocker_kind: Type.Optional(
+            Type.Union(
+              [
+                Type.Literal("blueprint_net_conflict"),
+                Type.Literal("symbol_pin_mismatch"),
+                Type.Literal("part_uuid_invalid"),
+                Type.Literal("gate_deadlock"),
+                Type.Literal("other"),
+              ],
+              {
+                description:
+                  "仅 status='blocked' 时可选：阻断类别（blueprint_net_conflict 蓝图网表引脚冲突 / symbol_pin_mismatch 库符号引脚不符 / part_uuid_invalid 器件 UUID 或立创编号失效 / gate_deadlock 门禁死锁 / other）",
+              },
+            ),
+          ),
+          suggested_fix: Type.Optional(
+            Type.String({
+              description:
+                "仅 status='blocked' 时推荐必填：给主会话（编排）的具体一手实测证据与建议修法（如实测引脚号、建议 eda_sync_module_blueprint 改哪条网络，或需换哪颗料）",
+            }),
+          ),
           summary: Type.Optional(
-            Type.String({ description: "简明施工与回读验收摘要（finalize=true 时推荐必填）" }),
+            Type.String({ description: "简明施工与回读验收摘要（finalize=true 或 status='blocked' 时必填）" }),
           ),
           design_md: Type.Optional(
             Type.String({
               description:
-                "可选：要追加到 modules/<task_id>/design.md 末尾的详细施工与回读自检记录（严禁覆写正文或修改 circuit.yaml）",
+                "可选：要追加到 modules/<task_id>/design.md 末尾的详细施工/阻塞记录（严禁覆写正文或修改 circuit.yaml）",
             }),
           ),
           write_mode: Type.Optional(
@@ -479,7 +596,8 @@ export function buildSubmitArtifactParams(env: EdaToolEnv) {
           ),
           finalize: Type.Optional(
             Type.Boolean({
-              description: "是否标记任务 completed 并自动唤醒主会话：默认 true；分段追加时传 false",
+              description:
+                "是否标记任务 completed 并自动唤醒主会话：默认 true；分段追加时传 false（status='blocked' 时自动跳过 completed 标记但立即唤醒主会话）",
             }),
           ),
         })
@@ -581,7 +699,12 @@ export async function executeSubmitArtifact(
   signal: AbortSignal | undefined,
   ctx: ExtensionToolContext,
 ) {
-  const unfinished = params.finalize !== false && await rt.script?.beforeSubmit({ cwd: ctx.cwd, signal });
+  const isScriptBlockedEscalation =
+    rt.env.agentRole === "script" && params.status === "blocked";
+  const unfinished =
+    !isScriptBlockedEscalation &&
+    params.finalize !== false &&
+    (await rt.script?.beforeSubmit({ cwd: ctx.cwd, signal }));
   if (unfinished) return asTextResult(unfinished, true);
   let resolvedTaskId = typeof params.task_id === "string" ? params.task_id.trim() : "";
   if (!resolvedTaskId && rt.env.agentRole !== "audit") {
@@ -603,6 +726,14 @@ export async function executeSubmitArtifact(
   const normalizedElectricalReports = Array.isArray(params.electrical_reports)
     ? params.electrical_reports.map(normalizeElecRef).filter((x): x is Record<string, unknown> => Boolean(x))
     : undefined;
+  const blockerKind =
+    typeof params.blocker_kind === "string" && params.blocker_kind.trim()
+      ? params.blocker_kind.trim()
+      : undefined;
+  const suggestedFix =
+    typeof params.suggested_fix === "string" && params.suggested_fix.trim()
+      ? params.suggested_fix.trim()
+      : undefined;
   const result = (await rt.postJson(
     "/api/workflow/artifact",
     {
@@ -619,13 +750,20 @@ export async function executeSubmitArtifact(
       target_page: params.target_page,
       verdict: params.verdict,
       summary: typeof params.summary === "string" ? params.summary : "",
+      ...(isScriptBlockedEscalation
+        ? {
+            script_status: "blocked",
+            ...(blockerKind ? { blocker_kind: blockerKind } : {}),
+            ...(suggestedFix ? { suggested_fix: suggestedFix } : {}),
+          }
+        : {}),
       write_mode:
         rt.env.agentRole === "script"
           ? "append"
           : params.write_mode === "append"
             ? "append"
             : "replace",
-      finalize: params.finalize !== false,
+      finalize: isScriptBlockedEscalation ? false : params.finalize !== false,
       ...(normalizedElectricalReport ? { electrical_report: normalizedElectricalReport } : {}),
       ...(normalizedElectricalReports && normalizedElectricalReports.length > 0
         ? { electrical_reports: normalizedElectricalReports }
@@ -645,6 +783,7 @@ export async function executeSubmitArtifact(
   )) as {
     ok?: boolean;
     finalized?: boolean;
+    blocked?: boolean;
     task_id?: string;
     status?: string;
     verdict?: string;
@@ -657,14 +796,24 @@ export async function executeSubmitArtifact(
   };
 
   // Hook: when a selection/script/audit subsession finishes its FINAL deliverable
-  // (never on intermediate `finalize: false` staged chunks!), schedule parent wakeup.
-  if (
+  // OR when `script` escalates a blueprint/gate blocker (`status="blocked"`), schedule parent wakeup.
+  // Never trigger on intermediate `finalize: false` staged chunks!
+  const shouldNotifyParent =
     result?.ok === true &&
-    result?.finalized !== false &&
+    (result?.finalized !== false || (isScriptBlockedEscalation && result?.blocked === true)) &&
     (rt.env.agentRole === "selection" || rt.env.agentRole === "script" || rt.env.agentRole === "audit") &&
-    rt.env.currentSessionId
-  ) {
+    Boolean(rt.env.currentSessionId);
+
+  if (shouldNotifyParent) {
     try {
+      const escalationSummary = isScriptBlockedEscalation
+        ? [
+            typeof params.summary === "string" ? params.summary.trim() : "",
+            suggestedFix ? `建议修法：${suggestedFix}` : "",
+          ]
+            .filter(Boolean)
+            .join(" ｜ ")
+        : params.summary;
       const cb = (await rt.postPinionJson(
         "/api/eda/subsession",
         {
@@ -673,9 +822,12 @@ export async function executeSubmitArtifact(
           cwd: ctx.cwd,
           task_id: resolvedTaskId || result.task_id || "",
           role: rt.env.agentRole,
-          summary: params.summary,
-          new_status: result.status ?? result.new_status,
-          verdict: result.verdict ?? params.verdict,
+          summary: escalationSummary,
+          new_status: isScriptBlockedEscalation ? "blocked" : (result.status ?? result.new_status),
+          verdict: isScriptBlockedEscalation
+            ? (blockerKind ?? "blocked")
+            : (result.verdict ?? params.verdict),
+          ...(isScriptBlockedEscalation ? { gate_action: "script_blocked" } : {}),
           audit_scope: params.audit_scope,
           target_page: params.target_page,
           circuit_yaml_path: result.circuit_yaml_path,
@@ -685,11 +837,18 @@ export async function executeSubmitArtifact(
         },
         5000,
         signal,
-      )) as { ok?: boolean; notified?: boolean; parent_session_id?: string };
-      if (cb?.notified) {
+      )) as {
+        ok?: boolean;
+        notified?: boolean;
+        parent_session_id?: string;
+        data?: { ok?: boolean; notified?: boolean; parent_session_id?: string };
+      };
+      const notified = cb?.data?.notified === true || cb?.notified === true;
+      if (notified) {
         result.parent_callback_scheduled = true;
-        result.next_step =
-          "交付物已正式落盘并已登记自动回调主会话。请立即用简洁摘要结束本轮回复，严禁在 finalize 后继续调用审图/查坐标/画布写入工具（以免拖延回调或与下游任务竞争单画布）。";
+        result.next_step = isScriptBlockedEscalation
+          ? "施工阻塞已落盘并已登记自动回调唤醒主会话（编排）裁决修正。请立即简洁汇报当前阻塞与等待主会话修正后结束本轮，严禁弹 ask_user 打断用户或继续重试被拦截的画布写入工具。"
+          : "交付物已正式落盘并已登记自动回调主会话。请立即用简洁摘要结束本轮回复，严禁在 finalize 后继续调用审图/查坐标/画布写入工具（以免拖延回调或与下游任务竞争单画布）。";
       }
     } catch {
       // Non-fatal: artifact is already persisted on disk

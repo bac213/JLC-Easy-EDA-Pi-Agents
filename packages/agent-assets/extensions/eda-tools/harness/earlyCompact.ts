@@ -1,6 +1,7 @@
 // Adapted from MiniMax-AI/minimax-code (MIT License, Copyright (c) 2026 MiniMax Code)
 // 0.6 Lmax Early Compaction + External EDA Constraint Ledger integration.
 
+import { createHash } from "node:crypto";
 import type {
   ContextUsage,
   ExtensionContext,
@@ -20,8 +21,72 @@ import {
 } from "./constraintLedger";
 
 export const POST_COMPACT_REMINDER_CUSTOM_TYPE = "eda.harness.post_compact_ledger";
+export const REPEATED_READ_POLL_THRESHOLD = 3;
 
 const MAX_SESSION_DEAD_ENDS = 8;
+
+const NON_MUTATING_READ_POLL_TOOLS = new Set<string>([
+  "read",
+  "ls",
+  "find",
+  "grep",
+  "eda_pcb_overview",
+  "eda_project_overview",
+  "eda_schematic_summary",
+  "eda_netlist_query",
+  "eda_component_pins",
+  "eda_query",
+  "eda_pcb_tool_spec",
+  "eda_pcb_tool_search",
+  "eda_pcb_load_module_digests",
+  "eda_pcb_handoff_scan",
+  "eda_pcb_topology_matrix",
+  "eda_agent_whoami",
+]);
+
+function extractCombinedTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    if ((part as { type?: unknown }).type === "text") {
+      const text = (part as { text?: unknown }).text;
+      if (typeof text === "string") parts.push(text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function isMutatingToolBetweenReads(
+  toolName: string,
+  input: Record<string, unknown> | undefined,
+): boolean {
+  if (NON_MUTATING_READ_POLL_TOOLS.has(toolName)) return false;
+  if (toolName === "subsession") {
+    const action = typeof input?.action === "string" ? input.action.trim().toLowerCase() : "";
+    return action !== "status";
+  }
+  if (toolName === "eda_pcb_tool_run") {
+    const mode = typeof input?.mode === "string" ? input.mode.trim().toLowerCase() : "";
+    const toolId = typeof input?.tool_id === "string" ? input.tool_id.trim().toLowerCase() : "";
+    if (input?.read_only === true || mode === "cli_doc" || toolId.startsWith("analyze.")) {
+      return false;
+    }
+    if (input?.apply !== true && toolId.startsWith("cli.") && toolId.endsWith("_read")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function renderRepeatedReadPollWarning(filePath: string, repeatCount: number): string {
+  return [
+    "<system-reminder>",
+    `[anti-poll] 已连续 ${repeatCount} 次 \`read("${filePath}")\` 且输出内容完全未变化。严禁循环读取文件轮询外部或子会话进度；请立即停止重复 \`read\`，直接结束本轮回复等待系统自动回调唤醒，或改用实质性修改动作。`,
+    "</system-reminder>",
+  ].join("\n");
+}
 
 export interface EarlyCompactBeforeHookRecord {
   readonly refreshedAtMs: number;
@@ -171,6 +236,14 @@ export class EarlyCompactController {
   private pendingPostCompactReminder: string | undefined;
   private lastCompactedLedger: ConstraintLedgerWriteResult | null = null;
   private lastCompactedTranscriptPath: string | undefined;
+  private lastReadPoll:
+    | {
+        normalizedPath: string;
+        displayPath: string;
+        contentFingerprint: string;
+        count: number;
+      }
+    | undefined;
 
   constructor(opts: EarlyCompactControllerOptions) {
     this.role = (opts.role || "general").trim().toLowerCase() || "general";
@@ -188,6 +261,7 @@ export class EarlyCompactController {
     this.pendingPostCompactReminder = undefined;
     this.lastCompactedLedger = null;
     this.lastCompactedTranscriptPath = undefined;
+    this.lastReadPoll = undefined;
   }
 
   /** Record a failed route or dead-end note (deduplicated, bounded). */
@@ -202,11 +276,77 @@ export class EarlyCompactController {
     }
   }
 
-  /** Passive read-only observer on `tool_result` to capture routing dead-ends for the ledger. */
-  observeToolResult(toolName: string, content: unknown, isError: boolean): void {
+  /**
+   * Detect repeated unchanged-file `read` polling (e.g. reading `.eda-agent/pcb-review-contract.json`
+   * repeatedly while waiting for a subsession). Returns a concise `<system-reminder>` warning once
+   * the same file path is read >= 3 consecutive times with identical output hash/length and no
+   * mutating tool in between.
+   */
+  observeReadToolResult(
+    toolName: string,
+    input: Record<string, unknown> | undefined,
+    content: unknown,
+  ): string | undefined {
+    try {
+      if (toolName !== "read") {
+        if (isMutatingToolBetweenReads(toolName, input)) {
+          this.lastReadPoll = undefined;
+        }
+        return undefined;
+      }
+
+      const rawPath =
+        typeof input?.path === "string"
+          ? input.path
+          : typeof input?.file_path === "string"
+            ? input.file_path
+            : "";
+      const displayPath = rawPath.trim();
+      if (!displayPath) return undefined;
+
+      const normalizedPath = displayPath.replace(/\\/g, "/").replace(/\/+$/, "");
+      const text = extractCombinedTextFromContent(content);
+      const digest = createHash("sha256").update(text).digest("hex").slice(0, 16);
+      const contentFingerprint = `${text.length}:${digest}`;
+
+      if (
+        this.lastReadPoll &&
+        this.lastReadPoll.normalizedPath === normalizedPath &&
+        this.lastReadPoll.contentFingerprint === contentFingerprint
+      ) {
+        this.lastReadPoll.count += 1;
+      } else {
+        this.lastReadPoll = {
+          normalizedPath,
+          displayPath,
+          contentFingerprint,
+          count: 1,
+        };
+      }
+
+      if (this.lastReadPoll.count >= REPEATED_READ_POLL_THRESHOLD) {
+        return renderRepeatedReadPollWarning(this.lastReadPoll.displayPath, this.lastReadPoll.count);
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Passive observer on `tool_result` to capture routing dead-ends and guard repeated unchanged `read` polling. */
+  observeToolResult(
+    toolName: string,
+    content: unknown,
+    isError: boolean,
+    input?: Record<string, unknown>,
+  ): string | undefined {
+    const readPollWarning = this.observeReadToolResult(toolName, input, content);
+    if (toolName === "read") {
+      return readPollWarning;
+    }
     try {
       const parsed = extractJsonObjectFromContent(content);
-      if (!parsed) return;
+      if (!parsed) return undefined;
 
       const scopes: Record<string, unknown>[] = [parsed];
       for (const nestedKey of ["meta", "analysis"] as const) {
@@ -272,6 +412,7 @@ export class EarlyCompactController {
     } catch {
       // pure passive observer; never throws
     }
+    return undefined;
   }
 
   /** Refresh `.eda-agent/constraint-ledger.md` immediately. */

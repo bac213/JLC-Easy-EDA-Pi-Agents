@@ -722,6 +722,276 @@ export function buildOffloadedJsonSummary(
     ok: okVal,
     _offloaded: receipt,
   };
+  // Keep the bounded board report in context even when a large patch is offloaded.
+  if (["eda_pcb_tool_run", "eda_pcb_patch", "eda_pcb_block_pack"].includes(toolName) && asObj(parsed.routing_global)) {
+    const rg = asObj(parsed.routing_global)!;
+    const layout = asObj(rg.layout);
+    const needsLayoutTrim =
+      Boolean(layout) &&
+      ((Array.isArray(layout?.gaps) && layout.gaps.length > 8) ||
+        (Array.isArray(layout?.move_aside) && layout.move_aside.length > 8) ||
+        (Array.isArray(layout?.move_trials) && layout.move_trials.length > 6) ||
+        (Array.isArray(layout?.rotations) && layout.rotations.length > 6));
+    base.routing_global = needsLayoutTrim && layout
+      ? {
+          ...rg,
+          layout: {
+            ...layout,
+            ...(Array.isArray(layout.gaps) && layout.gaps.length > 8 ? { gaps: layout.gaps.slice(0, 8), gaps_count: layout.gaps.length } : {}),
+            ...(Array.isArray(layout.move_aside) && layout.move_aside.length > 8 ? { move_aside: layout.move_aside.slice(0, 8), move_aside_count: layout.move_aside.length } : {}),
+            ...(Array.isArray(layout.move_trials) && layout.move_trials.length > 6 ? { move_trials: layout.move_trials.slice(0, 6), move_trials_count: layout.move_trials.length } : {}),
+            ...(Array.isArray(layout.rotations) && layout.rotations.length > 6 ? { rotations: layout.rotations.slice(0, 6), rotations_count: layout.rotations.length } : {}),
+          },
+        }
+      : rg;
+  }
+  const pack = asObj(parsed.pack_connectivity);
+  const physical = asObj(parsed.physical_plan);
+  if (physical && (toolName === "eda_pcb_block_build" || toolName === "eda_pcb_block_pack")) {
+    const cov = asObj(physical.coverage);
+    const termRev = asObj(cov?.terminal_review);
+    const ordersArr = asArr(physical.orders);
+    const assignObj = asObj(physical.assignments);
+    base.physical_plan = {
+      phase: physical.phase, plan_revision: physical.plan_revision, eligible: physical.eligible,
+      plan_id: physical.plan_id, before: physical.before, tried: physical.tried,
+      openings: asArr(physical.openings).slice(0, 12),
+      ...(cov ? {
+        coverage: {
+          ok: cov.ok,
+          missing_count: asArr(cov.missing).length, missing: asArr(cov.missing).slice(0, 8),
+          extra_count: asArr(cov.extra).length, extra: asArr(cov.extra).slice(0, 8),
+          mismatches_count: asArr(cov.mismatches).length, mismatches: asArr(cov.mismatches).slice(0, 6),
+          decoupling_conflicts: asArr(cov.decoupling_conflicts).slice(0, 8),
+          ...(termRev ? {
+            terminal_review: {
+              unmatched_count: asArr(termRev.unmatched).length, unmatched: asArr(termRev.unmatched).slice(0, 8),
+              unaccounted_pcb_count: asArr(termRev.unaccounted_pcb).length, unaccounted_pcb: asArr(termRev.unaccounted_pcb).slice(0, 8),
+              aliases_count: asArr(termRev.aliases).length, aliases: asArr(termRev.aliases).slice(0, 6),
+            },
+          } : {}),
+        },
+      } : {}),
+      ...(ordersArr.length > 0 ? {
+        orders_count: ordersArr.length,
+        orders: ordersArr.slice(0, 10).map((o) => {
+          const item = asObj(o) ?? {};
+          return {
+            block_id: item.block_id ?? item.blockId,
+            ref_count: asArr(item.refs).length,
+            opening: item.opening,
+          };
+        }),
+      } : {}),
+      ...(assignObj ? { assignments_blocks: Object.keys(assignObj).slice(0, 16) } : {}),
+      candidates: asArr(physical.candidates).slice(0, 3).map((c) => {
+        const item = asObj(c) ?? {};
+        return {
+          ...(item.id !== undefined ? { id: item.id } : {}),
+          ...(item.candidate_id !== undefined ? { candidate_id: item.candidate_id } : {}),
+          ...(item.from !== undefined ? { from: item.from, to: item.to } : {}),
+          ...(item.label !== undefined ? { label: item.label } : {}),
+          ...(item.remote_connections !== undefined ? { remote_connections: item.remote_connections } : {}),
+          ...(item.cross_signals !== undefined ? { cross_signals: item.cross_signals } : {}),
+          ...(item.signals_before !== undefined ? { signals_before: item.signals_before, signals_after: item.signals_after } : {}),
+          ...(Array.isArray(item.changed) ? { changed: item.changed.slice(0, 6) } : {}),
+        };
+      }),
+      changed: physical.changed, pending: physical.pending,
+      required_nets_count: asArr(physical.required_nets).length,
+      detail: "完整位号、接口、约束缺口和工单请读取 _offloaded 文件。",
+    };
+  }
+  if (toolName === "eda_pcb_block_build") {
+    const blk = asObj(parsed.block);
+    if (blk) {
+      const deliv = asObj(blk.delivery);
+      base.block = {
+        block_id: blk.block_id ?? blk.blockId,
+        ref_count: blk.ref_count ?? asArr(blk.refs).length,
+        active_variant_id: blk.active_variant_id ?? blk.activeVariantId,
+        ...(deliv ? {
+          delivery: {
+            variant_id: deliv.variant_id,
+            local_groups_count: asArr(deliv.local_groups).length,
+            open_local_count: asArr(deliv.open_local).length,
+            open_local: asArr(deliv.open_local).slice(0, 10),
+            unverified_count: asArr(deliv.unverified).length,
+            unverified: asArr(deliv.unverified).slice(0, 8),
+            exits_count: asArr(deliv.exits).length,
+            exits: asArr(deliv.exits).slice(0, 10),
+          },
+        } : {}),
+      };
+    }
+    if (Array.isArray(parsed.blocks)) {
+      base.blocks_count = parsed.blocks.length;
+      base.blocks = parsed.blocks.slice(0, 12).map((b) => {
+        const item = asObj(b) ?? {};
+        const deliv = asObj(item.delivery);
+        return {
+          block_id: item.block_id ?? item.blockId,
+          ref_count: item.ref_count ?? asArr(item.refs).length,
+          ...(deliv ? {
+            delivery: {
+              ...(deliv.stage ? { stage: deliv.stage } : {}),
+              local_groups_count: asArr(deliv.local_groups).length,
+              open_local_count: asArr(deliv.open_local).length,
+              unverified_count: asArr(deliv.unverified).length,
+              exits_count: asArr(deliv.exits).length,
+              ...(deliv.metrics ? { metrics: deliv.metrics } : {}),
+              ...(Array.isArray(deliv.deferred_branches) ? { deferred_branches_count: deliv.deferred_branches.length } : {}),
+              ...(deliv.exit_channel_audit ? { exit_channel_audit: deliv.exit_channel_audit } : {}),
+              ...(Array.isArray(deliv.outlier_refs) && deliv.outlier_refs.length ? { outlier_refs: deliv.outlier_refs.slice(0, 6) } : {}),
+            },
+          } : {}),
+        };
+      });
+    }
+  }
+  if (pack && (toolName === "eda_pcb_block_pack" || toolName === "eda_pcb_patch")) {
+    base.pack_connectivity = {
+      status: pack.status, virtual: pack.virtual, stale: pack.stale, scope: pack.scope,
+      before: pack.before, after: pack.after,
+      required_groups: pack.required_groups, required_connections: pack.required_connections,
+      retained_connections: pack.retained_connections, live_groups: pack.live_groups,
+      preserved_live_groups: pack.preserved_live_groups,
+      failed_count: asArr(pack.failed_nets).length, failed_nets: asArr(pack.failed_nets).slice(0, 16),
+      dropped_count: asArr(pack.dropped).length, dropped: asArr(pack.dropped).slice(0, 3),
+      issues: asArr(pack.issues).slice(0, 3).map(item => {
+        const issue = asObj(item) ?? {};
+        return { net: issue.net, source: issue.source, blocks: asArr(issue.blocks).slice(0, 4),
+          missing: asArr(issue.missing).slice(0, 6), ambiguous: asArr(issue.ambiguous).slice(0, 6),
+          islands: asArr(issue.islands).slice(0, 4).map(group => asArr(group).slice(0, 6)) };
+      }),
+      shorts: pack.shorts, sealed: pack.sealed, protected_hits: pack.protected_hits,
+      warnings: pack.warnings, conflicts: asArr(pack.conflicts).slice(0, 2), followup: pack.followup,
+    };
+  }
+  if (toolName === "eda_pcb_block_pack") {
+    const diagnostics = asObj(parsed.diagnostics);
+    const joint = asObj(diagnostics?.joint_escape);
+    const control = asObj(diagnostics?.routing_control);
+    const macro = asObj(parsed.macro_prior);
+    const decision = asObj(macro?.decision);
+    if (macro) base.macro_prior = {
+      used: macro.used, selected: macro.selected, status: macro.status,
+      styleChosen: macro.styleChosen, model: macro.model, failure: macro.failure,
+      ...(decision ? {
+        decision: {
+          mode: decision.mode, selected: decision.selected, eligible: decision.eligible,
+          reason: decision.reason, budget_ms: decision.budget_ms,
+          candidates: asArr(decision.candidates).slice(0, 4).map((c) => {
+            const item = asObj(c) ?? {};
+            const ch = asObj(item.channels);
+            return {
+              candidate: item.candidate, style: item.style, eligible: item.eligible,
+              boundary: item.boundary, collisions: item.collisions,
+              rejection: asArr(item.rejection).slice(0, 6),
+              ...(ch ? { channels_worst: ch.worst } : {}),
+              trial: item.trial,
+            };
+          }),
+        },
+      } : {}),
+    };
+    const compactBudget=(value:unknown)=>{
+      const b=asObj(value);
+      return b?{...b,batches:asArr(b.batches).slice(0,4),batch_count:asArr(b.batches).length,
+        deferred:asArr(b.deferred).slice(0,8),deferred_count:asArr(b.deferred).length}:undefined;
+    };
+    const shortPowerReturn = (value: unknown) => {
+      const pr = asObj(value);
+      if (!pr) return undefined;
+      const p = asObj(pr.power);
+      const r = asObj(pr.gnd_return);
+      return {
+        ...(p ? {
+          power: {
+            status: p.status,
+            rails_requested_count: asArr(p.rails_requested).length,
+            rails_verified: asArr(p.rails_verified).slice(0, 8),
+            open_rails: asArr(p.open_rails).slice(0, 8),
+            open_connections: p.open_connections,
+            ...(p.trunk_verified_rails !== undefined ? { trunk_verified_rails: asArr(p.trunk_verified_rails).slice(0, 8) } : {}),
+            ...(p.trunk_open_connections !== undefined ? { trunk_open_connections: p.trunk_open_connections } : {}),
+            ...(p.full_verified_rails !== undefined ? { full_verified_rails: asArr(p.full_verified_rails).slice(0, 8) } : {}),
+            ...(p.full_open_connections !== undefined ? { full_open_connections: p.full_open_connections } : {}),
+            ...(asArr(p.unverified_rails).length ? { unverified_rails: asArr(p.unverified_rails).slice(0, 6) } : {}),
+            sealed_power_pads: asArr(p.sealed_power_pads).slice(0, 6),
+            added_segments: p.added_segments,
+            added_vias: p.added_vias,
+            timed_out: p.timed_out,
+          },
+        } : {}),
+        ...(r ? {
+          gnd_return: {
+            mode: r.mode,
+            status: r.status,
+            ...(r.evidence_level ? { evidence_level: r.evidence_level } : {}),
+            gnd_net: r.gnd_net,
+            gnd_islands: r.gnd_islands,
+            disconnected_modules: asArr(r.disconnected_modules).slice(0, 8),
+            missing_return_via_pockets: asArr(r.missing_return_via_pockets).slice(0, 6),
+            isolated_gnd_pads: asArr(r.isolated_gnd_pads).slice(0, 6),
+            plane_slot_cuts: r.plane_slot_cuts,
+            ...(r.persisted_segments !== undefined ? { persisted_segments: r.persisted_segments, persisted_vias: r.persisted_vias } : {}),
+          },
+        } : {}),
+        hard_errors: asArr(pr.hard_errors).slice(0, 4),
+        elapsed_ms: pr.elapsed_ms,
+      };
+    };
+    const shortTrial=(value:unknown)=>{
+      const t=asObj(value);
+      return t ? {
+        ...t,
+        nets:asArr(t.nets).slice(0,12),
+        unverified:asArr(t.unverified).slice(0,8),
+        blockers:asArr(t.blockers).slice(0,6),
+        ...(t.power_return ? { power_return: shortPowerReturn(t.power_return) } : {}),
+      } : undefined;
+    };
+    const icAudit = asObj(diagnostics?.ic_street_audit);
+    const ifaceTrial = asObj(diagnostics?.interface_trial);
+    const powerRet = shortPowerReturn(diagnostics?.power_return);
+    base.diagnostics = {
+      ...(diagnostics?.collisions !== undefined ? { collisions_count: asArr(diagnostics.collisions).length, collisions: asArr(diagnostics.collisions).slice(0, 8) } : {}),
+      ...(diagnostics?.board_violations !== undefined ? { board_violations_count: asArr(diagnostics.board_violations).length, board_violations: asArr(diagnostics.board_violations).slice(0, 8) } : {}),
+      ...(diagnostics?.side_utilization !== undefined ? { side_utilization: diagnostics.side_utilization } : {}),
+      ...(diagnostics?.displacements !== undefined ? { displacements_count: asArr(diagnostics.displacements).length, displacements: asArr(diagnostics.displacements).slice(0, 12) } : {}),
+      ...(diagnostics?.inherited_copper_dropped !== undefined ? { inherited_copper_dropped_count: asArr(diagnostics.inherited_copper_dropped).length, inherited_copper_dropped: asArr(diagnostics.inherited_copper_dropped).slice(0, 8) } : {}),
+      ...(diagnostics?.auto_nudged_blocks !== undefined ? { auto_nudged_blocks: asArr(diagnostics.auto_nudged_blocks).slice(0, 8) } : {}),
+      ...(diagnostics?.allocated_streets !== undefined ? { allocated_streets: asArr(diagnostics.allocated_streets).slice(0, 10) } : {}),
+      copper_budget:compactBudget(diagnostics?.copper_budget),
+      ...(powerRet ? { power_return: powerRet } : {}),
+      ...(control?{routing_control:{
+        ...control,
+        history:undefined,
+        current:shortTrial(control.current),
+        best:shortTrial(control.best),
+        ...(control.outline_comparison ? { outline_comparison: control.outline_comparison } : {}),
+        ...(control.intra_block_plan ? { intra_block_plan: control.intra_block_plan } : {}),
+        ...(Array.isArray(control.delivery_batches) ? { delivery_batches: control.delivery_batches.slice(0, 6) } : {}),
+      }}:{}),
+      ...(joint ? {joint_escape:{
+        status:joint.status,checkpoint_id:joint.checkpoint_id,reused:joint.reused,
+        inheritance:compactBudget(joint.inheritance),search_budget:joint.search_budget,
+        requested_count:asArr(joint.requested).length,verified_count:asArr(joint.verified).length,
+        retained_connections:joint.retained_connections,added_segments:joint.added_segments,added_vias:joint.added_vias,
+        seams_count:asArr(joint.seams).length,seams:asArr(joint.seams).slice(0,8),
+        unfinished_count:asArr(joint.unfinished).length,unfinished:asArr(joint.unfinished).slice(0,12),
+        deferred_by_limit_count:asArr(joint.deferred_by_limit).length,
+        deferred_by_limit:asArr(joint.deferred_by_limit).slice(0,12),
+        unverified_count:asArr(joint.unverified).length,unverified:asArr(joint.unverified).slice(0,6),
+        sealed:asArr(joint.sealed).slice(0,6),rejected:asArr(joint.rejected).slice(0,6),
+        windows:asArr(joint.windows).slice(0,6),timed_out:asArr(joint.attempts).some(a=>asObj(a)?.timeout===true),
+      }} : {}),
+      ...(diagnostics?.rotation_candidates !== undefined ? { rotation_candidates: asArr(diagnostics.rotation_candidates).slice(0, 6) } : {}),
+      ...(ifaceTrial ? { interface_trial: { status: ifaceTrial.status, routed: ifaceTrial.routed, unresolved_count: asArr(ifaceTrial.unresolved).length, unresolved: asArr(ifaceTrial.unresolved).slice(0, 8), reason: ifaceTrial.reason } } : {}),
+      ...(icAudit ? { ic_street_audit: { shouldRelaxLayout: icAudit.shouldRelaxLayout, tightStreetCount: icAudit.tightStreetCount, passivesBlockingStreetCount: icAudit.passivesBlockingStreetCount, boardAreaUsagePct: icAudit.boardAreaUsagePct, warning: icAudit.warning } } : {}),
+    };
+  }
   if (parsed.error !== undefined && parsed.error !== null && parsed.error !== "") {
     base.error = summarizeErrorField(parsed.error);
   }
@@ -1185,6 +1455,13 @@ export function buildOffloadedJsonSummary(
       const summary: Record<string, unknown> = { ...base };
       let budget = 1400;
       for (const [k, v] of Object.entries(parsed)) {
+        if (k === "routing_global" && base.routing_global) continue;
+        if (k === "pack_connectivity" && base.pack_connectivity) continue;
+        if (k === "physical_plan" && base.physical_plan) continue;
+        if (k === "macro_prior" && base.macro_prior) continue;
+        if (k === "block" && base.block) continue;
+        if (k === "blocks" && base.blocks) continue;
+        if (k === "diagnostics" && base.diagnostics) continue;
         if (k === "ok" || k === "error" || k === "errors" || k === "warning" || k === "tip" || k === "_offloaded") {
           continue;
         }

@@ -329,18 +329,21 @@ export function resolveBoundPageForEnv(
 export function createFetchSignal(
   timeoutMs: number,
   signal?: AbortSignal,
-): { signal: AbortSignal; cleanup: () => void } {
+): { signal: AbortSignal; isTimedOut: () => boolean; cleanup: () => void } {
   const ac = new AbortController();
+  let timedOut = false;
   const onOuterAbort = () => {
-    const reason = signal?.reason;
-    ac.abort(reason instanceof Error ? reason : new Error("操作已被用户停止"));
+    // Avoid passing cross-realm Error objects into AbortController.abort() in Bun/jiti extensions,
+    // which can trigger JSC's "First argument must be an Error object" inside Error.prepareStackTrace.
+    ac.abort();
   };
   if (signal?.aborted) {
     onOuterAbort();
-    return { signal: ac.signal, cleanup: () => {} };
+    return { signal: ac.signal, isTimedOut: () => false, cleanup: () => {} };
   }
   const timer = setTimeout(() => {
-    ac.abort(new Error(`请求超时 (${timeoutMs}ms)`));
+    timedOut = true;
+    ac.abort();
   }, timeoutMs);
   (timer as unknown as { unref?: () => void }).unref?.();
   if (signal) {
@@ -348,6 +351,7 @@ export function createFetchSignal(
   }
   return {
     signal: ac.signal,
+    isTimedOut: () => timedOut,
     cleanup: () => {
       clearTimeout(timer);
       if (signal) {
@@ -386,6 +390,9 @@ export async function getJsonForEnv(
   } catch (err) {
     if (signal?.aborted) {
       return { ok: false, aborted: true, error: "操作已被用户停止" };
+    }
+    if (fetchScope.isTimedOut()) {
+      return { ok: false, timed_out: true, error: `请求超时 (${timeoutMs}ms): ${endpoint}` };
     }
     return {
       ok: false,
@@ -428,6 +435,9 @@ export async function postJsonForEnv(
     if (signal?.aborted) {
       return { ok: false, aborted: true, error: "操作已被用户停止" };
     }
+    if (fetchScope.isTimedOut()) {
+      return { ok: false, timed_out: true, error: `请求超时 (${timeoutMs}ms): ${endpoint}` };
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
@@ -468,6 +478,9 @@ export async function postPinionJsonForEnv(
   } catch (err) {
     if (signal?.aborted) {
       return { ok: false, aborted: true, error: "操作已被用户停止" };
+    }
+    if (fetchScope.isTimedOut()) {
+      return { ok: false, timed_out: true, error: `请求超时 (${timeoutMs}ms): ${endpoint}` };
     }
     return {
       ok: false,
@@ -734,8 +747,14 @@ export function createToolRuntime(
           },
           5000,
           signal,
-        )) as { ok?: boolean; notified?: boolean };
-        if (cb?.notified) {
+        )) as
+          | { ok?: boolean; notified?: boolean; data?: { ok?: boolean; notified?: boolean } }
+          | null
+          | undefined;
+        const cbData = (
+          cb && typeof cb === "object" && cb.data && typeof cb.data === "object" ? cb.data : cb
+        ) as { notified?: boolean } | null | undefined;
+        if (cbData?.notified === true) {
           pcbTurn.parentNotified = true;
           return true;
         }

@@ -44,10 +44,17 @@ import {
 } from "./transcript";
 
 const MAX_REASON_LENGTH = 200;
+const DEFAULT_TRANSIENT_RETRY_DELAY_MS = 1_200;
 export const ADVISOR_TIMEOUT_REASON = "AdvisorCallTimeout";
 export const ADVISOR_STEER_REASON = "AdvisorSteerInterrupt";
 
 const VALID_REASONING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
+
+const TRANSIENT_NETWORK_ERROR_RE =
+  /ECONNRESET|ETIMEDOUT|socket disconnected|fetch failed|network/i;
+
+const NON_RETRYABLE_ERROR_RE =
+  /\b(?:400|401|402|403|404|422|429)\b|unauthorized|forbidden|invalid[_\s-]*api[_\s-]*key|auth(?:entication|orization)?\s*(?:fail|failed|error|invalid)|quota|rate[_\s-]*limit|insufficient[_\s-]*(?:balance|quota|credit)|abort(?:ed)?|AdvisorCallTimeout|AdvisorSteerInterrupt/i;
 
 const EXPLICIT_OVERFLOW_RE =
   /context[_\s-]*length|maximum context|prompt is too long|input is too long|too many tokens|exceeds? (?:the )?(?:model'?s? )?(?:maximum )?(?:context|token|input) (?:length|limit|window)|request too large|token limit exceeded/iu;
@@ -111,6 +118,8 @@ export interface RunAdvisorConsultationInput {
   readonly lagMessages?: number;
   readonly nowMs?: () => number;
   readonly logger?: AdvisorLogger;
+  /** Optional backoff delay (ms) before 1 transient network retry; defaults to 1200ms. */
+  readonly retryDelayMs?: number;
   /** When true, maps exact `NO_CONCERNS` advice responses to `outcome: "no_concerns"`. */
   readonly detectNoConcerns?: boolean;
 }
@@ -435,6 +444,8 @@ export async function runAdvisorConsultation(
         thinkingLevel: input.config.thinkingLevel,
         timeoutMs: effectiveTimeoutMs,
         signal: callSignal,
+        retryDelayMs: input.retryDelayMs,
+        logger: input.logger,
       });
 
       const settled = settleFinalMessage(final, advisorModel, callSignal, input.detectNoConcerns);
@@ -580,6 +591,8 @@ async function invokeAdvisorStream(input: {
   readonly thinkingLevel?: string;
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
+  readonly retryDelayMs?: number;
+  readonly logger?: AdvisorLogger;
 }): Promise<AdvisorAssistantMessage> {
   const reasoning = normalizeReasoningLevel(input.thinkingLevel);
   const streamOptions: Record<string, unknown> = {
@@ -589,20 +602,125 @@ async function invokeAdvisorStream(input: {
     onPayload: (params: unknown) => markTranscriptCachePrefix(params),
     ...(reasoning ? { reasoning } : {}),
   };
+  const retryDelayMs =
+    typeof input.retryDelayMs === "number" && Number.isFinite(input.retryDelayMs) && input.retryDelayMs >= 0
+      ? input.retryDelayMs
+      : DEFAULT_TRANSIENT_RETRY_DELAY_MS;
 
-  // Strictly read-only, zero tools passed in Context.
-  const stream = input.ctx.modelRegistry.streamSimple(
-    input.advisorModel as Parameters<ExtensionContext["modelRegistry"]["streamSimple"]>[0],
-    {
-      systemPrompt: input.systemPrompt,
-      messages: input.messages as Parameters<
-        ExtensionContext["modelRegistry"]["streamSimple"]
-      >[1]["messages"],
-    },
-    streamOptions as Parameters<ExtensionContext["modelRegistry"]["streamSimple"]>[2],
-  );
-  const result = await stream.result();
-  return result as unknown as AdvisorAssistantMessage;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      // Strictly read-only, zero tools passed in Context.
+      const stream = input.ctx.modelRegistry.streamSimple(
+        input.advisorModel as Parameters<ExtensionContext["modelRegistry"]["streamSimple"]>[0],
+        {
+          systemPrompt: input.systemPrompt,
+          messages: input.messages as Parameters<
+            ExtensionContext["modelRegistry"]["streamSimple"]
+          >[1]["messages"],
+        },
+        streamOptions as Parameters<ExtensionContext["modelRegistry"]["streamSimple"]>[2],
+      );
+      const result = (await stream.result()) as unknown as AdvisorAssistantMessage;
+      if (
+        attempt === 0 &&
+        !input.signal.aborted &&
+        result?.stopReason === "error" &&
+        typeof result.errorMessage === "string" &&
+        isTransientAdvisorNetworkError(result.errorMessage)
+      ) {
+        input.logger?.warn?.(
+          {
+            advisor_model: `${input.advisorModel.provider}/${input.advisorModel.id}`,
+            error: shortReason(result.errorMessage),
+            retry_delay_ms: retryDelayMs,
+          },
+          "[advisor] transient network stream error; retrying once",
+        );
+        await sleepAbortable(retryDelayMs, input.signal);
+        if (input.signal.aborted) return result;
+        continue;
+      }
+      return result;
+    } catch (error) {
+      if (attempt === 0 && !input.signal.aborted && isTransientAdvisorNetworkError(error)) {
+        input.logger?.warn?.(
+          {
+            advisor_model: `${input.advisorModel.provider}/${input.advisorModel.id}`,
+            error: shortReason(error),
+            retry_delay_ms: retryDelayMs,
+          },
+          "[advisor] transient network error; retrying once",
+        );
+        await sleepAbortable(retryDelayMs, input.signal);
+        if (input.signal.aborted) throw error;
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  throw new Error("Advisor stream retry exhausted");
+}
+
+function collectErrorTextWithCause(error: unknown, depth = 0): string {
+  if (depth > 3 || error === null || error === undefined) return "";
+  if (typeof error === "string") return error;
+  if (typeof error !== "object") return "";
+  const parts: string[] = [];
+  const name = Reflect.get(error, "name");
+  const status = Reflect.get(error, "status");
+  const code = Reflect.get(error, "code");
+  const message = Reflect.get(error, "message");
+  const errorMessage = Reflect.get(error, "errorMessage");
+  if (typeof name === "string" && name) parts.push(name);
+  if (typeof status === "number" && Number.isFinite(status)) parts.push(String(status));
+  if (typeof code === "string" && code) parts.push(code);
+  if (typeof message === "string" && message) parts.push(message);
+  if (typeof errorMessage === "string" && errorMessage) parts.push(errorMessage);
+  const cause = Reflect.get(error, "cause");
+  if (cause !== undefined && cause !== error) {
+    const causeText = collectErrorTextWithCause(cause, depth + 1);
+    if (causeText) parts.push(causeText);
+  }
+  return parts.join(" ");
+}
+
+export function isTransientAdvisorNetworkError(error: unknown): boolean {
+  if (!error) return false;
+  if (error instanceof Error) {
+    if (
+      error.name === "AbortError" ||
+      error.name === ADVISOR_TIMEOUT_REASON ||
+      error.name === ADVISOR_STEER_REASON
+    ) {
+      return false;
+    }
+  }
+  const combined = collectErrorTextWithCause(error);
+  if (!combined) return false;
+  if (isExplicitInputTooLargeError(combined) || isContentReviewError(combined)) {
+    return false;
+  }
+  if (NON_RETRYABLE_ERROR_RE.test(combined)) {
+    return false;
+  }
+  return TRANSIENT_NETWORK_ERROR_RE.test(combined);
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function normalizeReasoningLevel(level: string | undefined): string | undefined {
